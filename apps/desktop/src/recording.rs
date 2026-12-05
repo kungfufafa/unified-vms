@@ -13,18 +13,18 @@ const SEEK_SLICES: u32 = 200;
 /// Minimum painted marker width (fraction of the timeline) so short clips stay clickable.
 const MIN_MARKER: f32 = 0.004;
 
-/// Seek position for a click at `at`: real footage plays from `at`; the painted tail of a
-/// short marker plays its recording from the start; gaps fall through to `seek_range`.
+/// Playback range for a click at `at`: real footage plays from `at`; the painted tail of a
+/// short marker plays that whole recording; gaps fall through to `seek_range`.
 fn seek_target(
     spans: &[RecordingSpan],
     painted: &[RecordingSpan],
     at: chrono::DateTime<Utc>,
-) -> chrono::DateTime<Utc> {
+) -> Option<TimeRange> {
     if spans
         .iter()
         .any(|s| s.range.start <= at && at < s.range.end)
     {
-        return at;
+        return vms_domain::seek_range(spans, at);
     }
     spans
         .iter()
@@ -32,7 +32,8 @@ fn seek_target(
         // Later markers are painted on top.
         .rev()
         .find(|(_, p)| p.range.start <= at && at < p.range.end)
-        .map_or(at, |(s, _)| s.range.start)
+        .map(|(s, _)| s.range)
+        .or_else(|| vms_domain::seek_range(spans, at))
 }
 
 fn kind_color(k: RecordingKind) -> u32 {
@@ -104,8 +105,8 @@ impl Root {
         cx.notify();
     }
 
-    fn seek(&mut self, at: chrono::DateTime<Utc>, window: &mut Window, cx: &mut Context<Self>) {
-        match vms_domain::seek_range(&self.rec.spans, at) {
+    fn seek(&mut self, target: Option<TimeRange>, window: &mut Window, cx: &mut Context<Self>) {
+        match target {
             Some(range) => self.play(range, window, cx),
             None => {
                 self.set_status("No recording at or after that time.", true);
