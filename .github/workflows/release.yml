@@ -25,8 +25,7 @@ jobs:
         include:
           - { name: windows-x86_64, os: windows-2022 }
           - { name: linux-x86_64, os: ubuntu-22.04 }
-          - { name: macos-arm64, os: macos-15 }
-          - { name: macos-x86_64, os: macos-15-intel }
+          - { name: macos-universal, os: macos-15 }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -55,17 +54,117 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstrtspserver-1.0-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libx11-xcb-dev \
             libxcb1-dev libfontconfig1-dev libfreetype6-dev libssl-dev libzstd-dev
+      # The official universal GStreamer.framework is relocatable and is bundled into the .app.
       - name: Install GStreamer (macOS)
         if: runner.os == 'macOS'
-        run: brew install gstreamer pkgconf
+        env:
+          GST_MAC_RUNTIME_SHA256: 05d27c8e9b4374bbcf1788cf1604bb4b1a4bdcbdc13bc37b67d3a225c8aa86a6
+          GST_MAC_DEVEL_SHA256: 54e27ccc9af096f7f12cff32b6111b7f1b867d968cb8888e80719ad46a97c777
+        run: |
+          base="https://gstreamer.freedesktop.org/data/pkg/osx/$GST_VERSION"
+          for kind in runtime devel; do
+            name="gstreamer-1.0-$GST_VERSION-universal.pkg"
+            [ "$kind" = devel ] && name="gstreamer-1.0-devel-$GST_VERSION-universal.pkg"
+            sum_var="GST_MAC_$(echo $kind | tr a-z A-Z)_SHA256"
+            curl -fsSL "$base/$name" -o "$RUNNER_TEMP/$kind.pkg"
+            echo "${!sum_var}  $RUNNER_TEMP/$kind.pkg" | shasum -a 256 -c -
+            sudo installer -pkg "$RUNNER_TEMP/$kind.pkg" -target /
+          done
+          brew install pkgconf
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          echo "PKG_CONFIG_PATH=/Library/Frameworks/GStreamer.framework/Versions/1.0/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_ALLOW_CROSS=1" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked -p unified-vms
+      - name: Build
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" != macOS ]; then
+            cargo build --release --locked -p unified-vms
+            exit 0
+          fi
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p unified-vms --target "$t"
+          done
+          mkdir -p target/universal/release
+          lipo -create -output target/universal/release/unified-vms             target/aarch64-apple-darwin/release/unified-vms target/x86_64-apple-darwin/release/unified-vms
+      # With the repository's Apple secrets (the same ones as kungfufafa/tabler) the app is signed
+      # with the Developer ID certificate and the .dmg is notarized, so it opens without Gatekeeper
+      # steps. Without them the build stays ad-hoc signed.
+      #   APPLE_CERTIFICATE           the "Developer ID Application" certificate, .p12 in base64
+      #   APPLE_CERTIFICATE_PASSWORD  the password of that .p12
+      #   APPLE_SIGNING_IDENTITY      "Developer ID Application: <name> (<team id>)"
+      #   APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID   notarization (an app-specific password)
+      - name: Apple signing certificate
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "::notice::No Apple signing secrets: the macOS build is ad-hoc signed and not notarized"
+            exit 0
+          fi
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          pw="$(uuidgen)"
+          security create-keychain -p "$pw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$pw" "$kc"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$APPLE_CERTIFICATE_PASSWORD" -t cert -f pkcs12 -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$pw" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          echo "MACOS_SIGN_IDENTITY=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
       - name: Package
         shell: bash
         run: |
           version="${GITHUB_REF_NAME}"
           [[ "$GITHUB_REF" == refs/tags/v* ]] || version="dev-${GITHUB_SHA::7}"
-          python3 scripts/package.py --version "$version" --out dist || python scripts/package.py --version "$version" --out dist
+          target=target
+          [ "$RUNNER_OS" = macOS ] && target=target/universal
+          python3 scripts/package.py --version "$version" --target-dir "$target" --out dist || python scripts/package.py --version "$version" --target-dir "$target" --out dist
+      - name: Smoke-test the app without GStreamer installed (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          sudo mv /Library/Frameworks/GStreamer.framework "$RUNNER_TEMP/GStreamer.framework.away"
+          app="$(ls -d dist/*/"Unified VMS.app")"
+          gst="$app/Contents/Frameworks/GStreamer"
+          lipo -archs "$app/Contents/MacOS/unified-vms"
+          export GST_PLUGIN_SYSTEM_PATH_1_0="$gst/lib/gstreamer-1.0"
+          export GST_PLUGIN_SCANNER_1_0="$gst/libexec/gstreamer-1.0/gst-plugin-scanner"
+          export GST_REGISTRY_1_0="$RUNNER_TEMP/gst-registry.bin"
+          for e in rtspsrc uridecodebin rtph264depay rtph265depay h264parse h265parse mp4mux filesink videoconvert videoscale videorate appsink avdec_h264 avdec_h265 vtdec; do
+            "$gst/bin/gst-inspect-1.0" --exists "$e" || { echo "::error::bundled GStreamer is missing $e"; exit 1; }
+          done
+          unset GST_PLUGIN_SYSTEM_PATH_1_0 GST_PLUGIN_SCANNER_1_0 GST_REGISTRY_1_0
+          VMS_DATA_DIR="$RUNNER_TEMP/vms-smoke" "$app/Contents/MacOS/unified-vms" > "$RUNNER_TEMP/app.log" 2>&1 &
+          pid=$!
+          sleep 15
+          cat "$RUNNER_TEMP/app.log"
+          kill -0 "$pid" || { echo "::error::the app exited during startup"; exit 1; }
+          kill "$pid"
+          test -f "$RUNNER_TEMP/vms-smoke/gstreamer-registry.bin"
+          sudo mv "$RUNNER_TEMP/GStreamer.framework.away" /Library/Frameworks/GStreamer.framework
+      # A browser download of an unnotarized .dmg is quarantined and Gatekeeper refuses it.
+      - name: Notarize the .dmg
+        if: runner.os == 'macOS' && env.MACOS_SIGN_IDENTITY != ''
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "$APPLE_ID" ] || [ -z "$APPLE_PASSWORD" ] || [ -z "$APPLE_TEAM_ID" ]; then
+            echo "::warning::Signed but not notarized: APPLE_ID, APPLE_PASSWORD or APPLE_TEAM_ID is missing"
+            exit 0
+          fi
+          for dmg in dist/*.dmg; do
+            xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD"               --team-id "$APPLE_TEAM_ID" --wait --timeout 30m
+            xcrun stapler staple "$dmg"
+            xcrun stapler validate "$dmg"
+            spctl --assess --type open --context context:primary-signature -v "$dmg"
+          done
       - name: Smoke-test bundled GStreamer (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -85,6 +184,7 @@ jobs:
           name: unified-vms-${{ matrix.name }}
           path: |
             dist/*.zip
+            dist/*.dmg
             dist/*.tar.gz
           if-no-files-found: error
 
