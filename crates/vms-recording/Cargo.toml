@@ -5,8 +5,22 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+description = "Recording export: MP4 remux without re-encoding, SHA-256 and metadata sidecar"
 
 [dependencies]
+vms-domain.workspace = true
+vms-media.workspace = true
+gstreamer.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+vms-simulator = { path = "../../tools/vms-simulator" }
+tempfile.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

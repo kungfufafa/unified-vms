@@ -435,7 +435,7 @@ fn build_pipeline(
     Ok((pipeline, sink))
 }
 
-fn configure_rtspsrc(
+pub fn configure_rtspsrc(
     src: &gst::Element,
     user: Option<&str>,
     pass: Option<&str>,

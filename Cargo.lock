@@ -6716,6 +6716,18 @@ dependencies = [
 [[package]]
 name = "vms-recording"
 version = "0.1.0"
+dependencies = [
+ "gstreamer",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tracing",
+ "vms-domain",
+ "vms-media",
+ "vms-simulator",
+]
 
 [[package]]
 name = "vms-security"
