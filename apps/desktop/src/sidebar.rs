@@ -304,8 +304,14 @@ impl Root {
     fn add_simulator(&mut self, cx: &mut Context<Self>) {
         let result = (|| {
             let site = self.ensure_site("Simulator Lab", "Asia/Jakarta")?;
-            let mut d = Device::new(site.id, "vms-simulator", Vendor::GenericRtsp, "127.0.0.1");
-            d.rtsp_port = 8554;
+            // Re-running setup only adds what is missing.
+            let existing: Vec<String> = self
+                .app
+                .devices(Some(&site.id))?
+                .into_iter()
+                .map(|d| d.name)
+                .collect();
+            let has = |name: &str| existing.iter().any(|n| n == name);
             let cred = match (
                 std::env::var("VMS_SIM_USER"),
                 std::env::var("VMS_SIM_PASSWORD"),
@@ -313,11 +319,26 @@ impl Root {
                 (Ok(u), Ok(p)) => Some(DeviceCredential::new(u, p)),
                 _ => None,
             };
-            self.app.save_device(&mut d, cred.as_ref())?;
-            if let Some(cred) = &cred {
+            if !has("vms-simulator") {
+                let mut d = Device::new(
+                    site.id.clone(),
+                    "vms-simulator",
+                    Vendor::GenericRtsp,
+                    "127.0.0.1",
+                );
+                d.rtsp_port = 8554;
+                self.app.save_device(&mut d, cred.as_ref())?;
+                for i in 1..=4u32 {
+                    let mut ch = Channel::new(d.id.clone(), i, format!("Sim Camera {i}"))?;
+                    ch.live_path_override = Some(format!("/ch{i}/main"));
+                    ch.sub_path_override = Some(format!("/ch{i}/sub"));
+                    self.app.save_channel(&ch)?;
+                }
+            }
+            if let Some(cred) = cred.as_ref().filter(|_| !has("vms-simulator NVR")) {
                 // The simulator's mock ISAPI recorder needs Digest credentials.
                 let mut nvr = Device::new(
-                    d.site_id.clone(),
+                    site.id.clone(),
                     "vms-simulator NVR",
                     Vendor::Hikvision,
                     "127.0.0.1",
@@ -325,12 +346,6 @@ impl Root {
                 nvr.http_port = 8580;
                 nvr.rtsp_port = 8554;
                 self.app.save_device(&mut nvr, Some(cred))?;
-            }
-            for i in 1..=4u32 {
-                let mut ch = Channel::new(d.id.clone(), i, format!("Sim Camera {i}"))?;
-                ch.live_path_override = Some(format!("/ch{i}/main"));
-                ch.sub_path_override = Some(format!("/ch{i}/sub"));
-                self.app.save_channel(&ch)?;
             }
             Ok::<_, vms_domain::VmsError>(())
         })();
