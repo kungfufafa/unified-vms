@@ -1,6 +1,7 @@
 //! Synthetic end-to-end recorder flow: Hikvision adapter → mock ISAPI (Digest) →
 //! search → replay URI on the RTSP simulator (Digest) → MP4 export with hash + audit.
 //! No real Hikvision hardware is involved.
+#![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
