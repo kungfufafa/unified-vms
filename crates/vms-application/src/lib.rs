@@ -1,2 +1,524 @@
+//! Application services (PRD §7.1): the only layer the UI talks to.
+//!
+//! Every operation authenticates, authorizes (deny by default), and writes an audit event
+//! for security-relevant outcomes. Device credentials go to the OS secret store; SQLite only
+//! keeps the opaque [`CredentialRef`].
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+use std::sync::Arc;
+
+use chrono::Utc;
+use parking_lot::{Mutex, RwLock};
+use vms_domain::*;
+use vms_security::{
+    DeviceCredential, SecretStore, hash_password, validate_password_policy, verify_password,
+};
+use vms_storage::{AuditEvent, AuditOutcome, Database, NewAuditEvent};
+use vms_vendors::{DeviceContext, HttpClient, ProbeResult, StreamDescriptor, adapter_for};
+
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub user: User,
+    pub grants: Vec<Grant>,
+}
+
+pub struct AppService {
+    db: Mutex<Database>,
+    secrets: Arc<dyn SecretStore>,
+    http: HttpClient,
+    session: RwLock<Option<Session>>,
+}
+
+impl AppService {
+    pub fn new(db: Database, secrets: Arc<dyn SecretStore>) -> Self {
+        Self {
+            db: Mutex::new(db),
+            secrets,
+            http: HttpClient::new(vms_vendors::DEFAULT_HTTP_TIMEOUT),
+            session: RwLock::new(None),
+        }
+    }
+
+    pub fn secret_backend(&self) -> &'static str {
+        self.secrets.backend_name()
+    }
+
+    fn audit(
+        &self,
+        user: Option<&User>,
+        action: &str,
+        target: &str,
+        outcome: AuditOutcome,
+        detail: &str,
+    ) {
+        let event = NewAuditEvent {
+            user_id: user.map(|u| u.id.clone()),
+            username: user.map(|u| u.username.clone()),
+            action: action.into(),
+            target: target.into(),
+            outcome,
+            detail: vms_security::redact_text(detail),
+        };
+        if let Err(e) = self.db.lock().append_audit(&event) {
+            tracing::error!(error = %e, "failed to append audit event");
+        }
+    }
+
+    pub fn needs_bootstrap(&self) -> VmsResult<bool> {
+        Ok(self.db.lock().user_count()? == 0)
+    }
+
+    /// Create the first administrator. Only allowed while no users exist.
+    pub fn bootstrap_admin(
+        &self,
+        username: &str,
+        display: &str,
+        password: &str,
+    ) -> VmsResult<User> {
+        if !self.needs_bootstrap()? {
+            return Err(VmsError::Validation(
+                "an administrator already exists".into(),
+            ));
+        }
+        validate_password_policy(password)?;
+        let user = User::new(username, display, Role::Administrator)?;
+        self.db
+            .lock()
+            .insert_user(&user, &hash_password(password)?)?;
+        self.audit(
+            Some(&user),
+            "user.bootstrap",
+            "system",
+            AuditOutcome::Success,
+            "first administrator created",
+        );
+        Ok(user)
+    }
+
+    pub fn login(&self, username: &str, password: &str) -> VmsResult<Session> {
+        let stored = self.db.lock().user_by_name(username.trim())?;
+        let ok = stored
+            .as_ref()
+            .is_some_and(|s| !s.user.disabled && verify_password(password, &s.password_hash));
+        let Some(stored) = stored.filter(|_| ok) else {
+            self.audit(
+                None,
+                "auth.login",
+                username.trim(),
+                AuditOutcome::Failed,
+                "invalid credentials or disabled",
+            );
+            return Err(VmsError::Unauthenticated);
+        };
+        let grants = self.db.lock().grants(&stored.user.id)?;
+        let session = Session {
+            user: stored.user,
+            grants,
+        };
+        self.audit(
+            Some(&session.user),
+            "auth.login",
+            "system",
+            AuditOutcome::Success,
+            "",
+        );
+        *self.session.write() = Some(session.clone());
+        Ok(session)
+    }
+
+    pub fn logout(&self) {
+        if let Some(s) = self.session.write().take() {
+            self.audit(
+                Some(&s.user),
+                "auth.logout",
+                "system",
+                AuditOutcome::Success,
+                "",
+            );
+        }
+    }
+
+    pub fn current_user(&self) -> Option<User> {
+        self.session.read().as_ref().map(|s| s.user.clone())
+    }
+
+    /// Check permission for the signed-in user; denials are audited.
+    pub fn authorize(&self, action: Action, target: &AccessTarget) -> VmsResult<User> {
+        let guard = self.session.read();
+        let s = guard.as_ref().ok_or(VmsError::Unauthenticated)?;
+        match vms_domain::authorize(&s.user, &s.grants, action, target) {
+            Ok(()) => Ok(s.user.clone()),
+            Err(e) => {
+                let user = s.user.clone();
+                drop(guard);
+                self.audit(
+                    Some(&user),
+                    action.as_str(),
+                    &target.to_string(),
+                    AuditOutcome::Denied,
+                    "",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    pub fn create_user(&self, user: &User, password: &str, grants: &[Grant]) -> VmsResult<()> {
+        let admin = self.authorize(Action::ManageUsers, &AccessTarget::global())?;
+        validate_password_policy(password)?;
+        let mut db = self.db.lock();
+        db.insert_user(user, &hash_password(password)?)?;
+        db.set_grants(&user.id, grants)?;
+        drop(db);
+        let detail = format!("role={} grants={}", user.role.as_str(), grants.len());
+        self.audit(
+            Some(&admin),
+            "user.create",
+            &user.username,
+            AuditOutcome::Success,
+            &detail,
+        );
+        Ok(())
+    }
+
+    pub fn audit_events(&self, limit: usize) -> VmsResult<Vec<AuditEvent>> {
+        self.authorize(Action::ViewAudit, &AccessTarget::global())?;
+        self.db.lock().audit_events(limit)
+    }
+
+    pub fn sites(&self) -> VmsResult<Vec<Site>> {
+        self.db.lock().sites()
+    }
+
+    pub fn save_site(&self, site: &Site) -> VmsResult<()> {
+        let user = self.authorize(Action::ManageDevice, &AccessTarget::site(site.id.clone()))?;
+        site.validate()?;
+        self.db.lock().upsert_site(site)?;
+        self.audit(
+            Some(&user),
+            "site.save",
+            site.id.as_str(),
+            AuditOutcome::Success,
+            &site.name,
+        );
+        Ok(())
+    }
+
+    pub fn devices(&self, site: Option<&SiteId>) -> VmsResult<Vec<Device>> {
+        self.db.lock().devices(site)
+    }
+
+    /// Save a device and (optionally) replace its credential in the OS secret store.
+    pub fn save_device(
+        &self,
+        device: &mut Device,
+        credential: Option<&DeviceCredential>,
+    ) -> VmsResult<()> {
+        let user = self.authorize(
+            Action::ManageDevice,
+            &AccessTarget::site(device.site_id.clone()),
+        )?;
+        device.validate()?;
+        if let Some(cred) = credential {
+            let key = CredentialRef::for_device(&device.id);
+            self.secrets.put(&key, cred)?;
+            device.credential_ref = Some(key);
+        }
+        self.db.lock().upsert_device(device)?;
+        let detail = format!(
+            "vendor={} host={} credential_updated={}",
+            device.vendor.as_str(),
+            device.host,
+            credential.is_some()
+        );
+        self.audit(
+            Some(&user),
+            "device.save",
+            device.id.as_str(),
+            AuditOutcome::Success,
+            &detail,
+        );
+        Ok(())
+    }
+
+    pub fn delete_device(&self, id: &DeviceId) -> VmsResult<()> {
+        let device = self.db.lock().device(id)?;
+        let user = self.authorize(
+            Action::ManageDevice,
+            &AccessTarget::site(device.site_id.clone()),
+        )?;
+        self.db.lock().delete_device(id)?;
+        if let Some(key) = &device.credential_ref {
+            self.secrets.delete(key)?;
+        }
+        self.audit(
+            Some(&user),
+            "device.delete",
+            id.as_str(),
+            AuditOutcome::Success,
+            &device.name,
+        );
+        Ok(())
+    }
+
+    fn with_context<T>(
+        &self,
+        device: &Device,
+        f: impl FnOnce(&DeviceContext) -> VmsResult<T>,
+    ) -> VmsResult<T> {
+        let cred = match &device.credential_ref {
+            Some(key) => self.secrets.get(key)?,
+            None => None,
+        };
+        let ctx = DeviceContext {
+            device,
+            credential: cred.as_ref(),
+            http: &self.http,
+        };
+        f(&ctx)
+    }
+
+    /// Probe a device, persist identity, clock offset, channels and capability evidence.
+    pub fn probe_device(&self, id: &DeviceId) -> VmsResult<ProbeResult> {
+        let mut device = self.db.lock().device(id)?;
+        let user = self.authorize(
+            Action::ManageDevice,
+            &AccessTarget::site(device.site_id.clone()),
+        )?;
+        let adapter = adapter_for(device.vendor);
+        let result = match self.with_context(&device, |ctx| adapter.probe(ctx)) {
+            Ok(r) => r,
+            Err(e) => {
+                self.audit(
+                    Some(&user),
+                    "device.probe",
+                    id.as_str(),
+                    AuditOutcome::Failed,
+                    &e.to_string(),
+                );
+                return Err(e);
+            }
+        };
+        device.kind = result.kind;
+        device.model = result.model.clone().or(device.model);
+        device.firmware = result.firmware.clone().or(device.firmware);
+        device.serial = result.serial.clone().or(device.serial);
+        device.clock_offset_ms = result.clock_offset_ms().or(device.clock_offset_ms);
+        device.last_probed_at = Some(result.probed_at);
+        let mut db = self.db.lock();
+        db.upsert_device(&device)?;
+        let existing = db.channels(id)?;
+        for pc in &result.channels {
+            let mut ch = match existing.iter().find(|c| c.index == pc.index) {
+                Some(c) => c.clone(),
+                None => Channel::new(id.clone(), pc.index, &pc.name)?,
+            };
+            if ch.name.trim().is_empty() {
+                ch.name = pc.name.clone();
+            }
+            db.upsert_channel(&ch)?;
+        }
+        db.replace_capabilities(id, &result.capabilities)?;
+        drop(db);
+        let detail = format!(
+            "kind={} channels={}",
+            result.kind.as_str(),
+            result.channels.len()
+        );
+        self.audit(
+            Some(&user),
+            "device.probe",
+            id.as_str(),
+            AuditOutcome::Success,
+            &detail,
+        );
+        Ok(result)
+    }
+
+    pub fn channels(&self, device: &DeviceId) -> VmsResult<Vec<Channel>> {
+        self.db.lock().channels(device)
+    }
+
+    pub fn capabilities(&self, device: &DeviceId) -> VmsResult<CapabilitySet> {
+        self.db.lock().capabilities(device)
+    }
+
+    /// Resolve channel → device and authorize `action` on it.
+    fn channel_access(&self, id: &ChannelId, action: Action) -> VmsResult<(User, Channel, Device)> {
+        let (channel, device) = {
+            let db = self.db.lock();
+            let ch = db.channel(id)?;
+            let dev = db.device(&ch.device_id)?;
+            (ch, dev)
+        };
+        let user = self.authorize(
+            action,
+            &AccessTarget::channel(device.site_id.clone(), id.clone()),
+        )?;
+        Ok((user, channel, device))
+    }
+
+    pub fn live_stream(
+        &self,
+        id: &ChannelId,
+        quality: StreamQuality,
+    ) -> VmsResult<StreamDescriptor> {
+        let (_, channel, device) = self.channel_access(id, Action::ViewLive)?;
+        let adapter = adapter_for(device.vendor);
+        self.with_context(&device, |ctx| adapter.live_stream(ctx, &channel, quality))
+    }
+
+    pub fn search_recordings(
+        &self,
+        id: &ChannelId,
+        range: TimeRange,
+    ) -> VmsResult<Vec<RecordingSpan>> {
+        let (user, channel, device) = self.channel_access(id, Action::ViewRecording)?;
+        let adapter = adapter_for(device.vendor);
+        let result = self.with_context(&device, |ctx| {
+            adapter.search_recordings(ctx, &channel, range)
+        });
+        let (outcome, detail) = match &result {
+            Ok(s) => (AuditOutcome::Success, format!("spans={}", s.len())),
+            Err(e) => (AuditOutcome::Failed, e.to_string()),
+        };
+        self.audit(
+            Some(&user),
+            "recording.search",
+            id.as_str(),
+            outcome,
+            &detail,
+        );
+        result
+    }
+
+    pub fn playback_stream(&self, id: &ChannelId, range: TimeRange) -> VmsResult<StreamDescriptor> {
+        let (user, channel, device) = self.channel_access(id, Action::ViewRecording)?;
+        let adapter = adapter_for(device.vendor);
+        let d = self.with_context(&device, |ctx| adapter.playback_stream(ctx, &channel, range))?;
+        let detail = format!("{}..{}", range.start.to_rfc3339(), range.end.to_rfc3339());
+        self.audit(
+            Some(&user),
+            "recording.playback",
+            id.as_str(),
+            AuditOutcome::Success,
+            &detail,
+        );
+        Ok(d)
+    }
+
+    pub fn now(&self) -> chrono::DateTime<Utc> {
+        Utc::now()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vms_security::MemorySecretStore;
+
+    const PW: &str = "Str0ng-Passw0rd!";
+
+    fn service() -> AppService {
+        let svc = AppService::new(
+            Database::open_in_memory().unwrap(),
+            Arc::new(MemorySecretStore::default()),
+        );
+        svc.bootstrap_admin("admin", "Admin", PW).unwrap();
+        svc.login("admin", PW).unwrap();
+        svc
+    }
+
+    fn add_device(svc: &AppService, vendor: Vendor) -> (Site, Device) {
+        let site = Site::new("Jakarta HQ", "Asia/Jakarta").unwrap();
+        svc.save_site(&site).unwrap();
+        let mut d = Device::new(site.id.clone(), "Gate", vendor, "192.168.1.20");
+        svc.save_device(&mut d, Some(&DeviceCredential::new("viewer", "s3cret-pw")))
+            .unwrap();
+        (site, d)
+    }
+
+    #[test]
+    fn bootstrap_only_once_and_login_audited() {
+        let svc = service();
+        assert!(svc.bootstrap_admin("other", "Other", PW).is_err());
+        svc.logout();
+        assert!(matches!(
+            svc.login("admin", "wrong"),
+            Err(VmsError::Unauthenticated)
+        ));
+        let events = svc.db.lock().audit_events(50).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.action == "auth.login" && e.outcome == "failed")
+        );
+        assert_eq!(svc.db.lock().verify_audit_chain().unwrap(), events.len());
+    }
+
+    #[test]
+    fn device_password_never_reaches_sqlite_or_audit() {
+        let svc = service();
+        let (_, d) = add_device(&svc, Vendor::Hikvision);
+        let stored = svc.db.lock().device(&d.id).unwrap();
+        let key = stored.credential_ref.clone().unwrap();
+        assert_eq!(
+            svc.secrets.get(&key).unwrap().unwrap().password.expose(),
+            "s3cret-pw"
+        );
+        let dump = format!("{stored:?} {:?}", svc.db.lock().audit_events(100).unwrap());
+        assert!(!dump.contains("s3cret-pw"));
+        svc.delete_device(&d.id).unwrap();
+        assert!(svc.secrets.get(&key).unwrap().is_none());
+    }
+
+    #[test]
+    fn generic_probe_creates_channel_and_unsupported_is_typed() {
+        let svc = service();
+        let (_, mut d) = add_device(&svc, Vendor::GenericRtsp);
+        svc.probe_device(&d.id).unwrap();
+        let mut ch = svc.channels(&d.id).unwrap().remove(0);
+        assert!(svc.live_stream(&ch.id, StreamQuality::Main).is_err());
+        ch.live_path_override = Some("/live/main".into());
+        svc.db.lock().upsert_channel(&ch).unwrap();
+        let s = svc.live_stream(&ch.id, StreamQuality::Main).unwrap();
+        assert_eq!(s.uri, "rtsp://192.168.1.20:554/live/main");
+        assert!(!s.uri.contains("s3cret"));
+        let range = TimeRange::new(Utc::now() - chrono::Duration::hours(1), Utc::now()).unwrap();
+        assert!(matches!(
+            svc.search_recordings(&ch.id, range),
+            Err(VmsError::UnsupportedCapability { .. })
+        ));
+        d.vendor = Vendor::Ezviz;
+        svc.save_device(&mut d, None).unwrap();
+        assert!(matches!(
+            svc.playback_stream(&ch.id, range),
+            Err(VmsError::UnsupportedCapability { .. })
+        ));
+    }
+
+    #[test]
+    fn operator_scoped_to_site_is_denied_elsewhere() {
+        let svc = service();
+        let (site, d) = add_device(&svc, Vendor::GenericRtsp);
+        svc.probe_device(&d.id).unwrap();
+        let ch = svc.channels(&d.id).unwrap().remove(0);
+        let other = Site::new("Bandung", "Asia/Jakarta").unwrap();
+        svc.save_site(&other).unwrap();
+        let op = User::new("op", "Operator", Role::Operator).unwrap();
+        let grants = vec![Grant {
+            user_id: op.id.clone(),
+            scope: Scope::Site(other.id.clone()),
+            action: Action::ViewLive,
+        }];
+        svc.create_user(&op, PW, &grants).unwrap();
+        svc.logout();
+        svc.login("op", PW).unwrap();
+        assert!(matches!(
+            svc.live_stream(&ch.id, StreamQuality::Main),
+            Err(VmsError::PermissionDenied { .. })
+        ));
+        assert!(svc.save_site(&site).is_err());
+        assert!(svc.audit_events(10).is_err());
+    }
+}
