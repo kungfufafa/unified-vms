@@ -5,6 +5,7 @@
 
 mod grid;
 mod login;
+mod organize;
 mod recording;
 mod root;
 mod sidebar;

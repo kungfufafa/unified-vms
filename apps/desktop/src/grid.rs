@@ -92,6 +92,7 @@ impl Root {
         self.rec.note = None;
         self.selected = idx;
         self.open_live(idx, ch, window, cx);
+        self.persist_view();
     }
 
     pub fn set_grid(&mut self, g: GridSize, window: &mut Window, cx: &mut Context<Self>) {
@@ -114,6 +115,7 @@ impl Root {
                 self.open_live(i, &ch, window, cx);
             }
         }
+        self.persist_view();
         cx.notify();
     }
 
@@ -205,6 +207,7 @@ impl Root {
                 d.child(div().absolute().top_1().right_1().child(
                     button(("close", i), "x").on_click(cx.listener(move |this, _, window, cx| {
                         this.tiles[i].clear(window);
+                        this.persist_view();
                         cx.notify();
                     })),
                 ))

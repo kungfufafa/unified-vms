@@ -6,10 +6,12 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use vms_application::AppService;
 use vms_domain::{
-    Channel, Device, DeviceId, GridSize, RecordingSpan, SessionState, Site, TimeRange, Vendor,
+    CameraGroup, Channel, Device, DeviceId, GridSize, RecordingSpan, SavedLayout, SessionState,
+    Site, TimeRange, Vendor,
 };
 use vms_storage::AuditEvent;
 
+use crate::organize::ChannelEditor;
 use crate::text_input::TextInput;
 use crate::theme::*;
 use crate::tile::Tile;
@@ -63,6 +65,15 @@ pub struct Root {
     pub rec: RecState,
     pub show_audit: bool,
     pub audit: Vec<AuditEvent>,
+    pub groups: Vec<CameraGroup>,
+    pub layouts: Vec<SavedLayout>,
+    pub search: Entity<TextInput>,
+    pub group_name: Entity<TextInput>,
+    pub layout_name: Entity<TextInput>,
+    pub layout_shared: bool,
+    pub editor: Option<ChannelEditor>,
+    /// Restore the user's last view on the next frame (needs a `Window`).
+    pub pending_restore: bool,
 }
 
 fn input(
@@ -119,6 +130,8 @@ impl Root {
             user: input(cx, "username", false, ""),
             pass: input(cx, "password", true, ""),
         };
+        let search = input(cx, "Search cameras", false, "");
+        cx.observe(&search, |_, _, cx| cx.notify()).detach();
         Self {
             screen: Screen::Login,
             bootstrap,
@@ -141,6 +154,14 @@ impl Root {
             },
             show_audit: false,
             audit: Vec::new(),
+            groups: Vec::new(),
+            layouts: Vec::new(),
+            search,
+            group_name: input(cx, "new group name", false, ""),
+            layout_name: input(cx, "layout name", false, ""),
+            layout_shared: false,
+            editor: None,
+            pending_restore: false,
             app,
         }
     }
@@ -168,6 +189,7 @@ impl Root {
                 self.sites = s;
                 self.devices = d;
                 self.channels = c;
+                self.reload_organize();
             }
             Err(e) => self.set_status(format!("Failed to load catalog: {e}"), true),
         }
@@ -205,6 +227,10 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for t in &mut self.tiles {
             t.refresh(window);
+        }
+        if self.pending_restore && self.screen == Screen::Main {
+            self.pending_restore = false;
+            self.restore_last_view(window, cx);
         }
         div()
             .size_full()

@@ -83,6 +83,7 @@ impl Root {
                     false,
                 );
                 self.reload();
+                self.pending_restore = true;
             }
             Err(e) => self.set_status(e.to_string(), true),
         }
@@ -99,6 +100,10 @@ impl Root {
         self.devices.clear();
         self.channels.clear();
         self.audit.clear();
+        self.groups.clear();
+        self.layouts.clear();
+        self.editor = None;
+        self.pending_restore = false;
         self.show_audit = false;
         self.set_status("Signed out", false);
         cx.notify();

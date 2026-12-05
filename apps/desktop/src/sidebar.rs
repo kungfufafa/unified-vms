@@ -82,6 +82,8 @@ impl Root {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let q = self.search.read(cx).text().trim().to_lowercase();
+        let hit = |s: &str| q.is_empty() || s.to_lowercase().contains(&q);
         let mut list = div()
             .id("tree")
             .flex_1()
@@ -91,6 +93,23 @@ impl Root {
             .gap_1()
             .overflow_y_scroll();
         for site in &self.sites {
+            let site_hit = hit(&site.name);
+            let shown: Vec<(&Device, Vec<&Channel>)> = self
+                .devices
+                .iter()
+                .filter(|d| d.site_id == site.id)
+                .map(|d| {
+                    let all = self.channels.get(&d.id).map(Vec::as_slice).unwrap_or(&[]);
+                    let dev_hit = site_hit || hit(&d.name);
+                    (d, all.iter().filter(|c| dev_hit || hit(&c.name)).collect())
+                })
+                .filter(|(d, chans): &(&Device, Vec<&Channel>)| {
+                    site_hit || hit(&d.name) || !chans.is_empty()
+                })
+                .collect();
+            if !q.is_empty() && shown.is_empty() {
+                continue;
+            }
             list = list.child(
                 div()
                     .mt_2()
@@ -98,7 +117,7 @@ impl Root {
                     .font_weight(FontWeight::BOLD)
                     .child(format!("{}  ({})", site.name, site.timezone)),
             );
-            for dev in self.devices.iter().filter(|d| d.site_id == site.id) {
+            for (dev, chans) in shown {
                 let did = dev.id.clone();
                 list = list.child(
                     div()
@@ -118,21 +137,26 @@ impl Root {
                                 ),
                         ),
                 );
-                for ch in self.channels.get(&dev.id).into_iter().flatten() {
+                for ch in chans {
                     let c = ch.clone();
-                    list = list.child(
-                        div()
-                            .id(SharedString::from(format!("ch-{}", ch.id)))
-                            .pl_4()
-                            .rounded_sm()
-                            .text_sm()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0x252a33)))
-                            .child(format!("- {}", ch.name))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.assign_channel(&c, window, cx)
-                            })),
-                    );
+                    let e = ch.clone();
+                    let row = div()
+                        .id(SharedString::from(format!("ch-{}", ch.id)))
+                        .flex_1()
+                        .pl_4()
+                        .rounded_sm()
+                        .text_sm()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x252a33)))
+                        .child(format!("- {}", ch.name))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.assign_channel(&c, window, cx)
+                        }));
+                    list = list.child(div().flex().items_center().child(row).child(
+                        button(SharedString::from(format!("edit-{}", ch.id)), "Edit").on_click(
+                            cx.listener(move |this, _, _, cx| this.open_editor(e.clone(), cx)),
+                        ),
+                    ));
                 }
             }
         }
@@ -161,8 +185,10 @@ impl Root {
                             })),
                     ),
             )
+            .child(self.search.clone())
             .when(self.form.open, |d| d.child(self.render_form(cx)))
-            .child(list)
+            .when_some(self.render_editor(cx), |d, e| d.child(e))
+            .child(list.child(self.render_organize(cx)))
             .child(
                 button("demo", "Add simulator site")
                     .on_click(cx.listener(|this, _, _, cx| this.add_simulator(cx))),
