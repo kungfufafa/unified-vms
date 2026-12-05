@@ -44,6 +44,8 @@ dependency" notices for crates reserved for later milestones).
 | Failed export leaves no `.partial`/output files | `unreachable_source_leaves_no_files` | Verified |
 | `Export` permission, job lifecycle persisted, audit `recording.export` | `vms-application` test `export_without_playback_capability_fails_and_is_persisted` | Verified (failure path) |
 | Interrupted exports marked failed on restart | `Database::fail_interrupted_exports` called at desktop startup | Implemented, storage-tested |
+| Hikvision adapter against mock ISAPI recorder (Digest): probe → 2 channels, search → 2 spans with gap, replay URI `/Streaming/tracks/101?starttime=…` on RTSP simulator (Digest) → MP4 export Completed with SHA-256 | `tools/vms-simulator/tests/isapi_recorder.rs` (`vms_simulator::isapi` mock) | Verified (synthetic only) |
+| Wrong device password is rejected by the mock and probe fails | `isapi_mock_rejects_wrong_password` | Verified (synthetic only) |
 | Export of real NVR/DVR playback (Dahua/Hikvision) | Needs hardware | **Blocked: no device** |
 
 Exports are written to `%LOCALAPPDATA%\UnifiedVMS\exports\` (or `$VMS_DATA_DIR/exports`) with a

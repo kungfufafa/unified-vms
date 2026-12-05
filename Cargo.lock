@@ -6746,12 +6746,18 @@ dependencies = [
 name = "vms-simulator"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "gstreamer",
  "gstreamer-rtsp",
  "gstreamer-rtsp-server",
+ "hex",
+ "md-5",
+ "tempfile",
+ "vms-application",
  "vms-domain",
  "vms-media",
  "vms-security",
+ "vms-storage",
 ]
 
 [[package]]

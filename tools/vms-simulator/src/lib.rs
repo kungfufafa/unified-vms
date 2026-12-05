@@ -5,6 +5,8 @@
 
 use std::thread::JoinHandle;
 
+pub mod isapi;
+
 use gstreamer as gst;
 use gstreamer::glib;
 
@@ -45,6 +47,16 @@ impl Default for SimConfig {
 /// Main and sub stream of channel N are served at `/chN/main` and `/chN/sub`.
 pub fn path(channel: u32, sub: bool) -> String {
     format!("/ch{channel}/{}", if sub { "sub" } else { "main" })
+}
+
+/// Generic `/chN/main|sub` paths plus Hikvision-style live and replay paths.
+fn mount_paths(ch: u32, sub: bool) -> Vec<String> {
+    let track = ch * 100 + if sub { 2 } else { 1 };
+    let mut v = vec![path(ch, sub), format!("/Streaming/Channels/{track}")];
+    if !sub {
+        v.push(format!("/Streaming/tracks/{track}"));
+    }
+    v
 }
 
 fn launch(pattern: &str, w: u32, h: u32, fps: u32) -> String {
@@ -99,7 +111,9 @@ impl SimServer {
                             .build(),
                     );
                 }
-                mounts.add_factory(&path(ch, sub), factory);
+                for p in mount_paths(ch, sub) {
+                    mounts.add_factory(&p, factory.clone());
+                }
             }
         }
         server
