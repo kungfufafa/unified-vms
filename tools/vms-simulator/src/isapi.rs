@@ -6,7 +6,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -15,6 +15,9 @@ use md5::{Digest, Md5};
 
 const REALM: &str = "vms-sim";
 const MAX_BODY: usize = 1 << 20;
+const MAX_LINE: u64 = 8 * 1024;
+const MAX_HEADERS: usize = 64;
+const MAX_CONNECTIONS: usize = 32;
 
 pub struct IsapiConfig {
     /// Loopback port; 0 picks a free one.
@@ -38,15 +41,21 @@ impl IsapiServer {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let cfg = Arc::new(cfg);
+        let active = Arc::new(AtomicUsize::new(0));
         let thread = std::thread::Builder::new()
             .name("vms-sim-isapi".into())
             .spawn(move || {
                 while !flag.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let cfg = cfg.clone();
+                            if active.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+                                continue;
+                            }
+                            active.fetch_add(1, Ordering::Relaxed);
+                            let (cfg, active) = (cfg.clone(), active.clone());
                             std::thread::spawn(move || {
                                 let _ = serve(stream, &cfg);
+                                active.fetch_sub(1, Ordering::Relaxed);
                             });
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -90,9 +99,18 @@ impl Request {
     }
 }
 
+/// Reads one line of at most `MAX_LINE` bytes; longer lines end the connection.
+fn read_line(r: &mut BufReader<TcpStream>, buf: &mut String) -> std::io::Result<usize> {
+    let n = r.by_ref().take(MAX_LINE).read_line(buf)?;
+    if n as u64 == MAX_LINE && !buf.ends_with('\n') {
+        return Ok(0);
+    }
+    Ok(n)
+}
+
 fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<Request>> {
     let mut line = String::new();
-    if r.read_line(&mut line)? == 0 {
+    if read_line(r, &mut line)? == 0 {
         return Ok(None);
     }
     let mut parts = line.split_whitespace();
@@ -103,7 +121,7 @@ fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<Request>
     let mut headers = Vec::new();
     loop {
         let mut h = String::new();
-        if r.read_line(&mut h)? == 0 {
+        if read_line(r, &mut h)? == 0 || headers.len() >= MAX_HEADERS {
             return Ok(None);
         }
         let h = h.trim_end();
