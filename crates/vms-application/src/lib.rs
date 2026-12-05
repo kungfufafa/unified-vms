@@ -678,6 +678,11 @@ impl AppService {
     }
 
     pub fn save_layout(&self, layout: &SavedLayout) -> VmsResult<()> {
+        if layout.name.eq_ignore_ascii_case(LAST_VIEW) {
+            return Err(VmsError::Validation(format!(
+                "\"{LAST_VIEW}\" is reserved for the auto-saved view"
+            )));
+        }
         let user = self.authorize_layout(layout)?;
         self.require_visible(Action::ViewLive, layout.slots().iter().flatten())?;
         self.db.lock().save_layout(layout)?;
@@ -1021,6 +1026,11 @@ mod tests {
             ]
         );
         assert!(svc.layouts().unwrap().is_empty(), "last view is not listed");
+        let reserved = SavedLayout::new("last VIEW", None, GridSize::One).unwrap();
+        assert!(matches!(
+            svc.save_layout(&reserved),
+            Err(VmsError::Validation(_))
+        ));
     }
 
     #[test]
