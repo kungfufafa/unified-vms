@@ -3,6 +3,7 @@
 //! The UI only talks to `vms-application`; it never builds stream URIs or touches
 //! credentials itself. Slow device calls run on the background executor.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod grid;
 mod login;
