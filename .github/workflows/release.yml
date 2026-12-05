@@ -48,6 +48,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
+          # The runner image ships libunwind-14-dev, which conflicts with libgstreamer1.0-dev's libunwind-dev.
+          sudo apt-get remove -y libunwind-14-dev || true
           sudo apt-get install -y --no-install-recommends pkg-config \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstrtspserver-1.0-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libx11-xcb-dev \
