@@ -6,6 +6,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
@@ -30,7 +31,12 @@ pub struct AppService {
     secrets: Arc<dyn SecretStore>,
     http: HttpClient,
     session: RwLock<Option<Session>>,
+    /// When the session's account and grants were last re-read; `None` forces a re-read.
+    session_checked: Mutex<Option<Instant>>,
 }
+
+/// How long a sign-in may run on cached grants before revocations are picked up.
+const SESSION_REFRESH: Duration = Duration::from_secs(2);
 
 impl AppService {
     pub fn new(db: Database, secrets: Arc<dyn SecretStore>) -> Self {
@@ -39,6 +45,7 @@ impl AppService {
             secrets,
             http: HttpClient::new(vms_vendors::DEFAULT_HTTP_TIMEOUT),
             session: RwLock::new(None),
+            session_checked: Mutex::new(None),
         }
     }
 
@@ -135,6 +142,7 @@ impl AppService {
             "",
         );
         *self.session.write() = Some(session.clone());
+        *self.session_checked.lock() = Some(Instant::now());
         Ok(session)
     }
 
@@ -150,12 +158,47 @@ impl AppService {
         }
     }
 
+    /// Re-read the signed-in account and its grants so a disabled account or revoked access
+    /// takes effect in open sessions (another workstation may share the catalog).
+    fn refresh_session(&self) {
+        {
+            let mut last = self.session_checked.lock();
+            if last.is_some_and(|t| t.elapsed() < SESSION_REFRESH) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let Some(id) = self.session.read().as_ref().map(|s| s.user.id.clone()) else {
+            return;
+        };
+        let fresh = {
+            let db = self.db.lock();
+            let user = db
+                .users()
+                .ok()
+                .and_then(|us| us.into_iter().map(|s| s.user).find(|u| u.id == id));
+            match user {
+                Some(user) if !user.disabled => db
+                    .grants(&user.id)
+                    .ok()
+                    .map(|grants| Session { user, grants }),
+                _ => None,
+            }
+        };
+        let mut s = self.session.write();
+        if s.as_ref().is_some_and(|x| x.user.id == id) {
+            *s = fresh;
+        }
+    }
+
     pub fn current_user(&self) -> Option<User> {
+        self.refresh_session();
         self.session.read().as_ref().map(|s| s.user.clone())
     }
 
     /// Check permission for the signed-in user; denials are audited.
     pub fn authorize(&self, action: Action, target: &AccessTarget) -> VmsResult<User> {
+        self.refresh_session();
         let guard = self.session.read();
         let s = guard.as_ref().ok_or(VmsError::Unauthenticated)?;
         match vms_domain::authorize(&s.user, &s.grants, action, target) {
@@ -259,6 +302,7 @@ impl AppService {
         db.update_user(&updated)?;
         db.set_grants(&user.id, grants)?;
         drop(db);
+        *self.session_checked.lock() = None;
         let detail = format!(
             "role={} disabled={} grants={}",
             updated.role.as_str(),
@@ -282,6 +326,7 @@ impl AppService {
 
     /// True when the signed-in user may view or manage `target`.
     fn can_view(&self, target: &AccessTarget) -> VmsResult<bool> {
+        self.refresh_session();
         let guard = self.session.read();
         let s = guard.as_ref().ok_or(VmsError::Unauthenticated)?;
         Ok([
@@ -302,6 +347,7 @@ impl AppService {
         let Ok(site) = site.map(|d| d.site_id) else {
             return false;
         };
+        self.refresh_session();
         let guard = self.session.read();
         guard.as_ref().is_some_and(|s| {
             vms_domain::is_allowed(
@@ -1214,5 +1260,40 @@ mod tests {
         svc.logout();
         svc.login("op2", PW).unwrap();
         assert!(svc.users().is_err(), "supervisors cannot manage users");
+    }
+
+    #[test]
+    fn revoked_access_applies_to_open_sessions() {
+        let svc = service();
+        let (site, _) = add_device(&svc, Vendor::GenericRtsp);
+        let op = User::new("op3", "Op", Role::Operator).unwrap();
+        let grant = Grant {
+            user_id: op.id.clone(),
+            scope: Scope::Site(site.id.clone()),
+            action: Action::ViewLive,
+        };
+        svc.create_user(&op, PW, std::slice::from_ref(&grant))
+            .unwrap();
+        svc.logout();
+        svc.login("op3", PW).unwrap();
+        let target = AccessTarget {
+            site_id: Some(site.id.clone()),
+            channel_id: None,
+        };
+        svc.authorize(Action::ViewLive, &target).unwrap();
+
+        // Another workstation revokes the grant, then disables the account.
+        svc.db.lock().set_grants(&op.id, &[]).unwrap();
+        *svc.session_checked.lock() = None;
+        assert!(svc.authorize(Action::ViewLive, &target).is_err());
+        let mut disabled = op.clone();
+        disabled.disabled = true;
+        svc.db.lock().update_user(&disabled).unwrap();
+        *svc.session_checked.lock() = None;
+        assert!(svc.current_user().is_none());
+        assert!(matches!(
+            svc.authorize(Action::ViewLive, &target),
+            Err(VmsError::Unauthenticated)
+        ));
     }
 }
