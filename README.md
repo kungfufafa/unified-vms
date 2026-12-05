@@ -19,13 +19,19 @@ crates/vms-security   zeroized secrets, Windows Credential Manager store, Argon2
 tools/vms-simulator   loopback RTSP server with synthetic cameras (optional Digest auth)
 ```
 
+## Download
+Prebuilt Windows, macOS and Linux packages are on the [Releases](https://github.com/kungfufafa/unified-vms/releases)
+page; setup steps per platform are in [`docs/INSTALL.md`](docs/INSTALL.md). Maintainers publish a release by
+pushing a `v*` tag, which runs `.github/workflows/release.yml`.
+
 ## Build (Windows)
 1. Install Rust 1.92+ and GStreamer 1.24+ MSVC x86_64 **runtime and development** packages.
 2. Load the environment: `. scripts/env.ps1` (PowerShell) or `source scripts/env.sh` (Git Bash).
 3. `cargo build --release -p unified-vms`
 
 Data is stored in `%LOCALAPPDATA%\UnifiedVMS\vms.sqlite3` (override with `VMS_DATA_DIR`). Device
-passwords are stored in Windows Credential Manager under `unified-vms/device/<id>`, never in SQLite.
+passwords are stored in the OS keyring (Windows Credential Manager, macOS Keychain or Linux Secret
+Service) under service `unified-vms`, never in SQLite.
 
 ## Try it without cameras
 ```

@@ -46,9 +46,13 @@ pub fn platform_store() -> Arc<dyn SecretStore> {
     {
         Arc::new(crate::WindowsCredentialStore)
     }
-    #[cfg(not(windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        // Non-Windows targets are outside the pilot; fail closed rather than persist to disk.
+        Arc::new(crate::OsKeyringStore)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        // No supported OS secret store: fail closed rather than persist to disk.
         Arc::new(MemorySecretStore::default())
     }
 }

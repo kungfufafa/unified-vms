@@ -71,6 +71,7 @@ parking_lot = "0.12"
 zeroize = { version = "1", features = ["derive"] }
 tempfile = "3"
 anyhow = "1"
+keyring = { version = "3.6", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_Security_Credentials", "Win32_Foundation"] }
 
 [workspace.lints.rust]
