@@ -29,6 +29,8 @@ fn seek_target(
     spans
         .iter()
         .zip(painted)
+        // Later markers are painted on top.
+        .rev()
         .find(|(_, p)| p.range.start <= at && at < p.range.end)
         .map_or(at, |(s, _)| s.range.start)
 }
