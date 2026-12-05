@@ -2,6 +2,7 @@
 //!
 //! The UI only talks to `vms-application`; it never builds stream URIs or touches
 //! credentials itself. Slow device calls run on the background executor.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod grid;
 mod login;
@@ -28,9 +29,48 @@ fn data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("VMS_DATA_DIR") {
         return PathBuf::from(d);
     }
-    std::env::var_os("LOCALAPPDATA")
-        .map(|p| PathBuf::from(p).join("UnifiedVMS"))
+    let var = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let base = if cfg!(windows) {
+        var("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|h| h.join("Library/Application Support"))
+    } else {
+        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|h| h.join(".local/share")))
+    };
+    base.map(|p| p.join("UnifiedVMS"))
         .unwrap_or_else(|| PathBuf::from(".unified-vms"))
+}
+
+/// Points GStreamer at plugins shipped next to the executable (`../lib/gstreamer-1.0`), as in
+/// the portable Windows release, unless the environment already chooses a plugin path.
+fn use_bundled_gstreamer(data_dir: &std::path::Path) {
+    let Some(prefix) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent()?.parent().map(PathBuf::from))
+    else {
+        return;
+    };
+    let plugins = prefix.join("lib").join("gstreamer-1.0");
+    if !cfg!(windows)
+        || !plugins.is_dir()
+        || std::env::var_os("GST_PLUGIN_SYSTEM_PATH_1_0").is_some()
+    {
+        return;
+    }
+    let scanner = prefix
+        .join("libexec")
+        .join("gstreamer-1.0")
+        .join("gst-plugin-scanner.exe");
+    // SAFETY: called at the start of `main`, before any other thread exists.
+    unsafe {
+        std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", &plugins);
+        std::env::set_var("GST_PLUGIN_SCANNER_1_0", scanner);
+        std::env::set_var("GST_REGISTRY_1_0", data_dir.join("gstreamer-registry.bin"));
+    }
 }
 
 fn fatal(msg: String) -> ! {
@@ -40,6 +80,8 @@ fn fatal(msg: String) -> ! {
 }
 
 fn main() {
+    let dir = data_dir();
+    use_bundled_gstreamer(&dir);
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -48,7 +90,6 @@ fn main() {
     if let Err(e) = vms_media::init() {
         fatal(format!("GStreamer is not available: {e}"));
     }
-    let dir = data_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         fatal(format!(
             "cannot create data directory {}: {e}",

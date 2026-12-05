@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  GST_VERSION: "1.28.9"
+  GST_SHA256: ce4008705e8c6fe92803535b82fb3d6551e183f438e6ef26682ac4d0aca61076
+
+jobs:
+  build:
+    name: package (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x86_64, os: windows-2022 }
+          - { name: linux-x86_64, os: ubuntu-22.04 }
+          - { name: macos-arm64, os: macos-14 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install GStreamer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $url = "https://gstreamer.freedesktop.org/data/pkg/windows/$env:GST_VERSION/msvc/gstreamer-1.0-msvc-x86_64-$env:GST_VERSION.exe"
+          $exe = Join-Path $env:RUNNER_TEMP 'gstreamer.exe'
+          Invoke-WebRequest $url -OutFile $exe -UseBasicParsing
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() -ne $env:GST_SHA256) { throw 'GStreamer installer checksum mismatch' }
+          $p = Start-Process $exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TYPE=devel' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "GStreamer installer exited with $($p.ExitCode)" }
+          $root = 'C:\Program Files\gstreamer\1.0\msvc_x86_64'
+          "GSTREAMER_1_0_ROOT_MSVC_X86_64=$root\" >> $env:GITHUB_ENV
+          "PKG_CONFIG=$root\bin\pkg-config.exe" >> $env:GITHUB_ENV
+          "PKG_CONFIG_PATH=$root\lib\pkgconfig" >> $env:GITHUB_ENV
+          "$root\bin" >> $env:GITHUB_PATH
+      - name: Install GStreamer and GPUI libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstrtspserver-1.0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libx11-xcb-dev \
+            libxcb1-dev libfontconfig1-dev libfreetype6-dev libssl-dev libzstd-dev
+      - name: Install GStreamer (macOS)
+        if: runner.os == 'macOS'
+        run: brew install gstreamer pkgconf
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p unified-vms
+      - name: Package
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME}"
+          [[ "$GITHUB_REF" == refs/tags/v* ]] || version="dev-${GITHUB_SHA::7}"
+          python3 scripts/package.py --version "$version" --out dist || python scripts/package.py --version "$version" --out dist
+      - name: Smoke-test bundled GStreamer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $stage = Get-ChildItem dist -Directory | Select-Object -First 1
+          $env:PATH = "$($stage.FullName)\bin;C:\Windows\System32;C:\Windows"
+          Remove-Item Env:GSTREAMER_1_0_ROOT_MSVC_X86_64
+          $env:GST_PLUGIN_SYSTEM_PATH_1_0 = "$($stage.FullName)\lib\gstreamer-1.0"
+          $env:GST_PLUGIN_SCANNER_1_0 = "$($stage.FullName)\libexec\gstreamer-1.0\gst-plugin-scanner.exe"
+          $env:GST_REGISTRY_1_0 = "$env:RUNNER_TEMP\gst-registry.bin"
+          foreach ($e in 'rtspsrc','uridecodebin','rtph264depay','rtph265depay','h264parse','h265parse','mp4mux','filesink','videoconvert','videoscale','videorate','appsink','avdec_h264','avdec_h265') {
+            & "$($stage.FullName)\bin\gst-inspect-1.0.exe" --exists $e
+            if ($LASTEXITCODE -ne 0) { throw "bundled GStreamer is missing $e" }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unified-vms-${{ matrix.name }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          body_path: docs/INSTALL.md
+          generate_release_notes: true
+          prerelease: ${{ startsWith(github.ref_name, 'v0.') || contains(github.ref_name, '-') }}

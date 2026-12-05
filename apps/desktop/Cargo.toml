@@ -26,5 +26,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 unicode-segmentation = "1"
 
+# Compile Metal shaders at runtime so builds do not need Xcode's offline Metal toolchain.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { workspace = true, features = ["runtime_shaders"] }
+
 [lints]
 workspace = true
