@@ -195,29 +195,46 @@ impl AppService {
         self.db.lock().audit_events(limit)
     }
 
-    /// True when the signed-in user may view live video somewhere in `site`.
-    fn can_view_site(&self, site: &SiteId) -> VmsResult<bool> {
+    /// True when the signed-in user may view or manage `target`.
+    fn can_view(&self, target: &AccessTarget) -> VmsResult<bool> {
         let guard = self.session.read();
         let s = guard.as_ref().ok_or(VmsError::Unauthenticated)?;
-        let target = AccessTarget::site(site.clone());
         Ok([
             Action::ViewLive,
             Action::ViewRecording,
             Action::ManageDevice,
         ]
         .into_iter()
-        .any(|a| vms_domain::is_allowed(&s.user, &s.grants, a, &target)))
+        .any(|a| vms_domain::is_allowed(&s.user, &s.grants, a, target)))
+    }
+
+    /// Channels of `device` the user may see: all of them with a site grant, else per-channel.
+    fn visible_channels(&self, device: &Device) -> VmsResult<Vec<Channel>> {
+        let all = self.db.lock().channels(&device.id)?;
+        if self.can_view(&AccessTarget::site(device.site_id.clone()))? {
+            return Ok(all);
+        }
+        let mut out = Vec::new();
+        for c in all {
+            if self.can_view(&AccessTarget::channel(device.site_id.clone(), c.id.clone()))? {
+                out.push(c);
+            }
+        }
+        Ok(out)
     }
 
     pub fn sites(&self) -> VmsResult<Vec<Site>> {
         let sites = self.db.lock().sites()?;
-        let mut out = Vec::with_capacity(sites.len());
-        for s in sites {
-            if self.can_view_site(&s.id)? {
-                out.push(s);
-            }
-        }
-        Ok(out)
+        let devices = self.devices(None)?;
+        Ok(sites
+            .into_iter()
+            .filter(|s| {
+                devices.iter().any(|d| d.site_id == s.id)
+                    || self
+                        .can_view(&AccessTarget::site(s.id.clone()))
+                        .unwrap_or(false)
+            })
+            .collect())
     }
 
     pub fn save_site(&self, site: &Site) -> VmsResult<()> {
@@ -238,7 +255,9 @@ impl AppService {
         let devices = self.db.lock().devices(site)?;
         let mut out = Vec::with_capacity(devices.len());
         for d in devices {
-            if self.can_view_site(&d.site_id)? {
+            if !self.visible_channels(&d)?.is_empty()
+                || self.can_view(&AccessTarget::site(d.site_id.clone()))?
+            {
                 out.push(d);
             }
         }
@@ -379,14 +398,8 @@ impl AppService {
     }
 
     pub fn channels(&self, device: &DeviceId) -> VmsResult<Vec<Channel>> {
-        let site = self.db.lock().device(device)?.site_id;
-        if !self.can_view_site(&site)? {
-            return Err(VmsError::PermissionDenied {
-                action: Action::ViewLive,
-                target: device.to_string(),
-            });
-        }
-        self.db.lock().channels(device)
+        let device = self.db.lock().device(device)?;
+        self.visible_channels(&device)
     }
 
     pub fn capabilities(&self, device: &DeviceId) -> VmsResult<CapabilitySet> {
@@ -687,5 +700,36 @@ mod tests {
         ));
         assert!(svc.save_site(&site).is_err());
         assert!(svc.audit_events(10).is_err());
+    }
+
+    #[test]
+    fn catalog_follows_site_and_channel_grants() {
+        let svc = service();
+        let (site, d) = add_device(&svc, Vendor::GenericRtsp);
+        svc.probe_device(&d.id).unwrap();
+        let ch = svc.channels(&d.id).unwrap().remove(0);
+        let other = Site::new("Bandung", "Asia/Jakarta").unwrap();
+        svc.save_site(&other).unwrap();
+        let mk = |name: &str, scope: Scope| {
+            let u = User::new(name, name, Role::Operator).unwrap();
+            let g = vec![Grant {
+                user_id: u.id.clone(),
+                scope,
+                action: Action::ViewLive,
+            }];
+            svc.create_user(&u, PW, &g).unwrap();
+        };
+        mk("chop", Scope::Channel(ch.id.clone()));
+        mk("otherop", Scope::Site(other.id.clone()));
+        svc.logout();
+        svc.login("chop", PW).unwrap();
+        assert!(svc.sites().unwrap().iter().any(|s| s.id == site.id));
+        assert!(svc.devices(None).unwrap().iter().any(|x| x.id == d.id));
+        assert_eq!(svc.channels(&d.id).unwrap(), vec![ch.clone()]);
+        svc.logout();
+        svc.login("otherop", PW).unwrap();
+        assert!(svc.sites().unwrap().iter().all(|s| s.id != site.id));
+        assert!(svc.devices(None).unwrap().is_empty());
+        assert!(svc.channels(&d.id).unwrap().is_empty());
     }
 }
