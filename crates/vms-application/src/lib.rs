@@ -24,6 +24,9 @@ pub struct Session {
 }
 
 /// Name of the per-user auto-saved live view.
+/// Longest clip one export may capture (PRD §8 resource caps); RTSP capture runs in real time.
+pub const MAX_EXPORT: chrono::Duration = chrono::Duration::hours(1);
+
 pub const LAST_VIEW: &str = "Last view";
 
 pub struct AppService {
@@ -638,6 +641,12 @@ impl AppService {
     ) -> VmsResult<vms_storage::ExportJob> {
         use vms_storage::{ExportJob, ExportState};
         let (user, channel, device) = self.channel_access(id, Action::Export)?;
+        if range.duration() > MAX_EXPORT {
+            return Err(VmsError::Validation(format!(
+                "export is limited to {} minutes per clip; mark a shorter range",
+                MAX_EXPORT.num_minutes()
+            )));
+        }
         let mut job = ExportJob::new(id.clone(), Some(user.id.clone()), range);
         job.state = ExportState::Running;
         self.db.lock().save_export_job(&job)?;
@@ -1051,6 +1060,22 @@ mod tests {
         assert!(job.sha256.is_none());
         let stored = svc.db.lock().export_job(&job.id).unwrap();
         assert_eq!(stored.state, vms_storage::ExportState::Failed);
+    }
+
+    #[test]
+    fn export_longer_than_cap_is_rejected_before_starting() {
+        let svc = service();
+        let (_, d) = add_device(&svc, Vendor::GenericRtsp);
+        svc.probe_device(&d.id).unwrap();
+        let ch = svc.channels(&d.id).unwrap().remove(0);
+        let end = Utc::now();
+        let range = TimeRange::new(end - MAX_EXPORT - chrono::Duration::seconds(1), end).unwrap();
+        let dir = std::env::temp_dir().join("vms-export-too-long");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert!(matches!(
+            svc.export_recording(&ch.id, range, &dir, &cancel),
+            Err(VmsError::Validation(_))
+        ));
     }
 
     #[test]

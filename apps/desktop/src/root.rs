@@ -45,6 +45,21 @@ pub struct RecState {
     pub note: Option<String>,
     /// Channel the current results belong to.
     pub channel: Option<vms_domain::ChannelId>,
+    /// Clip start marked by the last timeline seek / play.
+    pub mark: Option<chrono::DateTime<chrono::Utc>>,
+    pub clip_secs: i64,
+    /// Cancel flag of the running export, if any.
+    pub export_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl RecState {
+    pub fn new() -> Self {
+        Self {
+            hours: 6,
+            clip_secs: 60,
+            ..Self::default()
+        }
+    }
 }
 
 pub struct Root {
@@ -150,10 +165,7 @@ impl Root {
                 .collect(),
             selected: 0,
             form,
-            rec: RecState {
-                hours: 6,
-                ..RecState::default()
-            },
+            rec: RecState::new(),
             show_audit: false,
             show_users: false,
             admin: crate::users::UserAdmin {

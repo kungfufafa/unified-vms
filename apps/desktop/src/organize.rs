@@ -110,7 +110,10 @@ impl Root {
                 self.app.save_group(&g)
             });
         match result {
-            Ok(()) => self.group_name.update(cx, |t, cx| t.set_text("", cx)),
+            Ok(()) => {
+                self.group_name.update(cx, |t, cx| t.set_text("", cx));
+                self.set_status("Group created", false);
+            }
             Err(e) => self.set_status(e.to_string(), true),
         }
         self.reload_organize();
@@ -148,7 +151,10 @@ impl Root {
             self.app.save_layout(&l)
         });
         match result {
-            Ok(()) => self.layout_name.update(cx, |t, cx| t.set_text("", cx)),
+            Ok(()) => {
+                self.layout_name.update(cx, |t, cx| t.set_text("", cx));
+                self.set_status("Layout saved", false);
+            }
             Err(e) => self.set_status(e.to_string(), true),
         }
         self.reload_organize();

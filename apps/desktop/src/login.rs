@@ -109,10 +109,18 @@ impl Root {
         self.admin.users.clear();
         self.admin.edit = None;
         self.admin.new_role = vms_domain::Role::Operator;
+        if let Some(c) = self.rec.export_cancel.take() {
+            c.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.rec = crate::root::RecState::new();
+        self.layout_shared = false;
         for i in [
             &self.admin.new_name,
             &self.admin.new_display,
             &self.admin.new_pass,
+            &self.search,
+            &self.group_name,
+            &self.layout_name,
         ] {
             i.update(cx, |t, cx| t.set_text("", cx));
         }

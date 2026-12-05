@@ -4,8 +4,27 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use vms_domain::{ChannelId, RecordingKind, RecordingSpan, TimeRange, VmsError};
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::root::Root;
 use crate::theme::*;
+
+/// Export clip lengths offered in the panel (RTSP capture runs in real time).
+const CLIP_SECS: [(i64, &str); 4] = [(30, "30s"), (60, "1m"), (300, "5m"), (900, "15m")];
+
+/// Clip to export from `span`: `secs` long, starting at the marked time when it falls inside
+/// the span (otherwise at the span start), clamped to the span end.
+fn clip_range(
+    span: TimeRange,
+    mark: Option<chrono::DateTime<Utc>>,
+    secs: i64,
+) -> Option<TimeRange> {
+    let start = mark
+        .filter(|m| span.start <= *m && *m < span.end)
+        .unwrap_or(span.start);
+    TimeRange::new(start, (start + Duration::seconds(secs)).min(span.end)).ok()
+}
 
 /// Timeline click resolution (1 h range → 18 s steps).
 const SEEK_SLICES: u32 = 200;
@@ -70,6 +89,8 @@ impl Root {
         };
         self.rec = crate::root::RecState {
             hours: self.rec.hours,
+            clip_secs: self.rec.clip_secs,
+            export_cancel: self.rec.export_cancel.take(),
             range: Some(range),
             channel: Some(cid.clone()),
             busy: true,
@@ -125,6 +146,7 @@ impl Root {
         }
         match self.app.playback_stream(&ch.0, range) {
             Ok(d) => {
+                self.rec.mark = Some(range.start);
                 let cfg = self.live_config();
                 self.tiles[idx].start(ch, d, cfg, window);
             }
@@ -162,16 +184,39 @@ impl Root {
         if !self.results_match(&cid) {
             return;
         }
+        if self.rec.export_cancel.is_some() {
+            self.set_status("An export is already running; cancel it or wait.", true);
+            return cx.notify();
+        }
+        let Some(range) = clip_range(span.range, self.rec.mark, self.rec.clip_secs) else {
+            return;
+        };
         let dir = crate::data_dir().join("exports");
         let app = self.app.clone();
-        self.set_status("Exporting…", false);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.rec.export_cancel = Some(cancel.clone());
+        self.set_status(
+            format!(
+                "Exporting {} s clip (takes about as long as the clip)…",
+                range.duration().num_seconds()
+            ),
+            false,
+        );
         cx.spawn(async move |this, cx| {
-            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let flag = cancel.clone();
             let res = cx
                 .background_executor()
-                .spawn(async move { app.export_recording(&cid, span.range, &dir, &cancel) })
+                .spawn(async move { app.export_recording(&cid, range, &dir, &flag) })
                 .await;
             let _ = this.update(cx, |root, cx| {
+                if root
+                    .rec
+                    .export_cancel
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &cancel))
+                {
+                    root.rec.export_cancel = None;
+                }
                 match res {
                     Ok(j) if j.state == vms_storage::ExportState::Completed => root.set_status(
                         format!(
@@ -210,7 +255,20 @@ impl Root {
             .bg(rgb(PANEL))
             .border_l_1()
             .border_color(rgb(BORDER))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            // Shown on every panel view so a running export can always be cancelled.
+            .when(self.rec.export_cancel.is_some(), |d| {
+                d.child(
+                    button("cancel-export", "Cancel export").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if let Some(c) = &this.rec.export_cancel {
+                                c.store(true, Ordering::SeqCst);
+                            }
+                            cx.notify();
+                        },
+                    )),
+                )
+            });
         if self.show_users {
             return panel.child(self.render_users(cx));
         }
@@ -302,6 +360,8 @@ impl Root {
                                     .w(relative(width))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        // Adjacent slices share an edge; only one may act.
+                                        cx.stop_propagation();
                                         this.seek(at, window, cx)
                                     }))
                             }),
@@ -333,6 +393,27 @@ impl Root {
                 d.child(div().text_sm().text_color(rgb(WARN)).child(n))
             })
             .when_some(timeline, |d, t| d.child(t))
+            .when(!self.rec.spans.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .child("Clip")
+                        .children(CLIP_SECS.map(|(secs, label)| {
+                            toggle(("clip", secs as usize), label, self.rec.clip_secs == secs)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.rec.clip_secs = secs;
+                                    cx.notify();
+                                }))
+                        }))
+                        .child(match self.rec.mark {
+                            Some(m) => format!("from {}", fmt(m)),
+                            None => "from span start".to_string(),
+                        }),
+                )
+            })
             .when(tile.playback.is_some(), |d| {
                 d.child(
                     button("live", "Back to live")
@@ -360,5 +441,26 @@ impl Root {
                             .on_click(cx.listener(move |this, _, _, cx| this.export(span, cx))),
                     )
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clip_range;
+    use chrono::{TimeZone, Utc};
+    use vms_domain::TimeRange;
+
+    #[test]
+    fn clip_starts_at_mark_inside_span_and_is_clamped() {
+        let t = |m: i64| Utc.timestamp_opt(1_800_000_000 + m * 60, 0).unwrap();
+        let span = TimeRange::new(t(0), t(10)).unwrap();
+        let c = clip_range(span, Some(t(4)), 60).unwrap();
+        assert_eq!((c.start, c.end), (t(4), t(5)));
+        let c = clip_range(span, Some(t(9)), 300).unwrap();
+        assert_eq!((c.start, c.end), (t(9), t(10)));
+        let c = clip_range(span, Some(t(20)), 60).unwrap();
+        assert_eq!((c.start, c.end), (t(0), t(1)));
+        let c = clip_range(span, None, 30).unwrap();
+        assert_eq!(c.start, t(0));
     }
 }
