@@ -288,12 +288,32 @@ pub fn validate_rtsp_path(path: &str) -> VmsResult<()> {
         ));
     }
     let lower = path.to_ascii_lowercase();
-    if ["password=", "pwd=", "passwd=", "user=", "username="]
-        .iter()
-        .any(|k| lower.contains(k))
+    let query = lower.split_once('?').map_or("", |(_, q)| q);
+    let secret_key = |k: &str| {
+        ["token", "secret", "pass", "auth"]
+            .iter()
+            .any(|s| k.contains(s))
+            || [
+                "user",
+                "username",
+                "pwd",
+                "key",
+                "apikey",
+                "api_key",
+                "sig",
+                "signature",
+                "session",
+                "sessionid",
+            ]
+            .contains(&k)
+    };
+    if query
+        .split(['&', ';'])
+        .map(|kv| kv.split_once('=').map_or(kv, |(k, _)| k).trim())
+        .any(secret_key)
     {
         return Err(VmsError::Validation(
-            "RTSP path must not contain credentials; store them in the device credential".into(),
+            "RTSP path must not contain credentials or access tokens; store them in the device credential".into(),
         ));
     }
     Ok(())
@@ -376,6 +396,10 @@ mod tests {
         validate_rtsp_path("/cam/realmonitor?channel=1&subtype=0").unwrap();
         assert!(validate_rtsp_path("rtsp://x/y").is_err());
         assert!(validate_rtsp_path("/live?user=admin&password=x").is_err());
+        assert!(validate_rtsp_path("/live?channel=1&token=abc").is_err());
+        assert!(validate_rtsp_path("/live?Access_Token=abc").is_err());
+        assert!(validate_rtsp_path("/live?sig=abc&subtype=1").is_err());
+        validate_rtsp_path("/Streaming/tracks/101?starttime=20260101T000000Z").unwrap();
         assert!(validate_rtsp_path("live").is_err());
     }
 
