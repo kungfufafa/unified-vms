@@ -138,6 +138,7 @@ impl Root {
         }
         div()
             .w(px(300.))
+            .flex_none()
             .h_full()
             .flex()
             .flex_col()

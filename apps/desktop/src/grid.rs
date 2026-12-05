@@ -108,6 +108,8 @@ impl Root {
         let cols = self.grid.columns();
         div()
             .flex_1()
+            .min_w_0()
+            .overflow_hidden()
             .h_full()
             .p_1()
             .flex()
@@ -116,6 +118,8 @@ impl Root {
             .children((0..cols).map(|r| {
                 div()
                     .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
                     .flex()
                     .gap_1()
                     .children((0..cols).map(|c| self.render_tile(r * cols + c, cx)))
@@ -152,6 +156,8 @@ impl Root {
         div()
             .id(("tile", i))
             .flex_1()
+            .min_w_0()
+            .min_h_0()
             .h_full()
             .relative()
             .overflow_hidden()
@@ -165,6 +171,9 @@ impl Root {
             .when_some(t.image.clone(), |d, image| {
                 d.child(
                     img(ImageSource::Render(image))
+                        .absolute()
+                        .top_0()
+                        .left_0()
                         .size_full()
                         .object_fit(ObjectFit::Contain),
                 )

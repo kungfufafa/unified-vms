@@ -105,6 +105,7 @@ impl Root {
         let panel = div()
             .id("right")
             .w(px(340.))
+            .flex_none()
             .h_full()
             .flex()
             .flex_col()
@@ -145,32 +146,37 @@ impl Root {
         let tz = self.site_tz(&cid);
         let fmt =
             |t: chrono::DateTime<Utc>| t.with_timezone(&tz).format("%m-%d %H:%M:%S").to_string();
-        let timeline = self.rec.range.map(|r| {
-            let total = r.duration().num_milliseconds().max(1) as f32;
-            div()
-                .h(px(28.))
-                .w_full()
-                .relative()
-                .bg(rgb(0x0b0d10))
-                .rounded_sm()
-                .children(self.rec.spans.iter().enumerate().map(|(i, s)| {
-                    let left = (s.range.start - r.start).num_milliseconds() as f32 / total;
-                    let width = (s.range.duration().num_milliseconds() as f32 / total).max(0.004);
-                    let span = *s;
-                    div()
-                        .id(("span", i))
-                        .absolute()
-                        .top_0()
-                        .h_full()
-                        .left(relative(left))
-                        .w(relative(width))
-                        .bg(rgb(kind_color(s.kind)))
-                        .cursor_pointer()
-                        .on_click(
-                            cx.listener(move |this, _, window, cx| this.play(span, window, cx)),
-                        )
-                }))
-        });
+        let timeline = self
+            .rec
+            .range
+            .filter(|_| !self.rec.spans.is_empty())
+            .map(|r| {
+                let total = r.duration().num_milliseconds().max(1) as f32;
+                div()
+                    .h(px(28.))
+                    .w_full()
+                    .relative()
+                    .bg(rgb(0x0b0d10))
+                    .rounded_sm()
+                    .children(self.rec.spans.iter().enumerate().map(|(i, s)| {
+                        let left = (s.range.start - r.start).num_milliseconds() as f32 / total;
+                        let width =
+                            (s.range.duration().num_milliseconds() as f32 / total).max(0.004);
+                        let span = *s;
+                        div()
+                            .id(("span", i))
+                            .absolute()
+                            .top_0()
+                            .h_full()
+                            .left(relative(left))
+                            .w(relative(width))
+                            .bg(rgb(kind_color(s.kind)))
+                            .cursor_pointer()
+                            .on_click(
+                                cx.listener(move |this, _, window, cx| this.play(span, window, cx)),
+                            )
+                    }))
+            });
         panel
             .child(heading("RECORDINGS"))
             .child(div().text_sm().child(format!("{name}  ·  times in {tz}")))

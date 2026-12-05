@@ -12,28 +12,38 @@ pub const DANGER: u32 = 0xef4444;
 pub const OK: u32 = 0x22c55e;
 pub const WARN: u32 = 0xf59e0b;
 
-pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+fn base(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    bg: u32,
+    hover: u32,
+) -> Stateful<Div> {
     div()
         .id(id)
         .px_3()
         .py_1()
         .rounded_md()
-        .bg(rgb(0x2a2f3a))
-        .hover(|s| s.bg(rgb(0x353b48)))
+        .bg(rgb(bg))
+        .hover(move |s| s.bg(rgb(hover)))
         .cursor_pointer()
         .text_sm()
         .child(label.into())
 }
 
+pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    base(id, label, 0x2a2f3a, 0x353b48)
+}
+
 pub fn primary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
-    button(id, label)
-        .bg(rgb(ACCENT))
-        .hover(|s| s.bg(rgb(0x2563eb)))
+    base(id, label, ACCENT, 0x2563eb)
 }
 
 pub fn toggle(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
-    let b = button(id, label);
-    if on { b.bg(rgb(ACCENT)) } else { b }
+    if on {
+        base(id, label, ACCENT, 0x2563eb)
+    } else {
+        button(id, label)
+    }
 }
 
 pub fn heading(text: impl Into<SharedString>) -> Div {

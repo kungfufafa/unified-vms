@@ -1,0 +1,36 @@
+# Verification log
+
+Environment: Windows Server 2022 VM, Rust 1.88, GStreamer 1.x MSVC x86_64, GPUI 0.2.2 rendering on
+"Microsoft Basic Render Driver" (an NVIDIA T4 is present but has no driver, so everything is CPU).
+No physical cameras, NVRs or DVRs are reachable from this VM.
+
+## Automated (`cargo test --workspace`, all passing)
+| Crate | Tests | What they prove |
+|---|---|---|
+| vms-domain | 20 | Device/channel invariants, host & RTSP-path validation (rejects schemes, `@`, credential params), half-open ranges, reconnect backoff, RBAC scopes |
+| vms-storage | 10 | Migrations, FK enforcement, repositories, audit hash chain, audit rows cannot be updated/deleted |
+| vms-security | 7 | Argon2id hashing, password policy, `***` redaction, zeroizing secret types, Credential Manager round-trip |
+| vms-vendors | 10 | Dahua/Hikvision parsers and URI builders, device-local time conversion, typed `UnsupportedCapability` for EZVIZ/generic recordings |
+| vms-application | 4 | Bootstrap/login audit, password never in SQLite/audit, credential deleted with device, operator site scoping |
+| vms-media | 5 | Synthetic playback produces frames, unreachable RTSP → `Reconnecting` with backoff, independent sessions |
+| vms-simulator (`tests/live_rtsp.rs`) | 1 | RTSP Digest auth main+sub stream play through `vms-media`; wrong password → `AuthFailed`, other sessions unaffected |
+
+`cargo fmt --all --check` and `cargo clippy --workspace --all-targets` are clean (only "unused workspace
+dependency" notices for crates reserved for later milestones).
+
+## Manual GUI run against `vms-simulator` (synthetic only)
+- First run shows administrator bootstrap; password field is masked and copy/cut are disabled.
+- Restart → normal sign-in (state persisted in SQLite); status bar shows `secrets: Windows Credential Manager`.
+- "Add simulator site" creates site *Simulator Lab (Asia/Jakarta)*, a generic RTSP device and 4 channels.
+- 2×2 grid: 4 tiles `Playing · 426x240 · 15 fps` on sub-streams.
+- 1×1 grid: switches to main stream `Playing · 1280x720 · 25 fps`.
+- Recording search on a generic RTSP channel shows "Recording search not supported for this camera:
+  generic RTSP sources expose no recording API" and the attempt is audited as `failed`.
+- Audit panel lists `auth.login`, `channel.save`, `recording.search` entries.
+
+## Not verified (blocked on hardware or configuration)
+- Any Dahua, Hikvision or EZVIZ device: probe, channel discovery, live, recording search, playback.
+- Real NVR/DVR timeline playback and seeking; export of real recordings.
+- EZVIZ cloud (Open Platform) features: no AppKey/Secret.
+- GPU decode/render and the PRD 16-tile performance target: no NVIDIA driver installed.
+- Pilot gates G0–G2 (PRD §11) require hardware evidence.
