@@ -6677,6 +6677,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "parking_lot",
+ "tempfile",
  "tracing",
  "vms-domain",
  "vms-media",

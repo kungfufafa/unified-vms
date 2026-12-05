@@ -1,4 +1,6 @@
-use crate::{ChannelId, GroupId, LayoutId, SiteId, VmsError, VmsResult, model::require_name};
+use crate::{
+    ChannelId, GroupId, LayoutId, SiteId, UserId, VmsError, VmsResult, model::require_name,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -39,6 +41,8 @@ pub struct SavedLayout {
     pub name: String,
     pub site_id: Option<SiteId>,
     pub grid: GridSize,
+    /// `None` for shared layouts; `Some` for a user's personal layout.
+    pub owner: Option<UserId>,
     slots: Vec<Option<ChannelId>>,
 }
 
@@ -55,6 +59,7 @@ impl SavedLayout {
             name,
             site_id,
             grid,
+            owner: None,
             slots: vec![None; grid.cells()],
         })
     }
@@ -64,6 +69,7 @@ impl SavedLayout {
         name: String,
         site_id: Option<SiteId>,
         grid: GridSize,
+        owner: Option<UserId>,
         mut slots: Vec<Option<ChannelId>>,
     ) -> Self {
         slots.resize(grid.cells(), None);
@@ -72,6 +78,7 @@ impl SavedLayout {
             name,
             site_id,
             grid,
+            owner,
             slots,
         }
     }

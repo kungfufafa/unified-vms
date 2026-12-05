@@ -22,6 +22,9 @@ pub struct Session {
     pub grants: Vec<Grant>,
 }
 
+/// Name of the per-user auto-saved live view.
+pub const LAST_VIEW: &str = "Last view";
+
 pub struct AppService {
     db: Mutex<Database>,
     secrets: Arc<dyn SecretStore>,
@@ -589,6 +592,220 @@ impl AppService {
         Ok(())
     }
 
+    fn scope_target(site: Option<&SiteId>) -> AccessTarget {
+        site.map_or_else(AccessTarget::global, |s| AccessTarget::site(s.clone()))
+    }
+
+    fn signed_in(&self) -> VmsResult<User> {
+        self.current_user().ok_or(VmsError::Unauthenticated)
+    }
+
+    fn channel_visible(&self, id: &ChannelId) -> VmsResult<bool> {
+        let site = {
+            let db = self.db.lock();
+            let ch = db.channel(id)?;
+            db.device(&ch.device_id)?.site_id
+        };
+        self.can_view(&AccessTarget::channel(site, id.clone()))
+    }
+
+    /// Reject references to channels that are missing or hidden from the signed-in user.
+    fn require_visible<'a>(
+        &self,
+        action: Action,
+        ids: impl IntoIterator<Item = &'a ChannelId>,
+    ) -> VmsResult<()> {
+        for id in ids {
+            if !self.channel_visible(id).unwrap_or(false) {
+                return Err(VmsError::PermissionDenied {
+                    action,
+                    target: id.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Shared layouts need `ManageDevice` on their scope; personal ones only their owner.
+    fn authorize_layout(&self, layout: &SavedLayout) -> VmsResult<User> {
+        let user = self.signed_in()?;
+        let existing = match self.db.lock().layout(&layout.id) {
+            Ok(l) => Some(l),
+            Err(VmsError::NotFound { .. }) => None,
+            Err(e) => return Err(e),
+        };
+        let denied = || VmsError::PermissionDenied {
+            action: Action::ManageDevice,
+            target: format!("layout:{}", layout.id),
+        };
+        if existing.as_ref().is_some_and(|e| e.owner != layout.owner) {
+            return Err(denied());
+        }
+        match &layout.owner {
+            None => self.authorize(
+                Action::ManageDevice,
+                &Self::scope_target(layout.site_id.as_ref()),
+            ),
+            Some(owner) if *owner == user.id => Ok(user),
+            Some(_) => Err(denied()),
+        }
+    }
+
+    fn hide_invisible_slots(&self, mut layout: SavedLayout) -> SavedLayout {
+        for i in 0..layout.slots().len() {
+            let hidden = layout.slots()[i]
+                .as_ref()
+                .is_some_and(|c| !self.channel_visible(c).unwrap_or(false));
+            if hidden {
+                let _ = layout.set_slot(i, None);
+            }
+        }
+        layout
+    }
+
+    /// Shared layouts plus the user's own (excluding the auto-saved last view).
+    pub fn layouts(&self) -> VmsResult<Vec<SavedLayout>> {
+        let user = self.signed_in()?;
+        let all = self.db.lock().layouts()?;
+        Ok(all
+            .into_iter()
+            .filter(|l| match &l.owner {
+                None => true,
+                Some(o) => *o == user.id && l.name != LAST_VIEW,
+            })
+            .map(|l| self.hide_invisible_slots(l))
+            .collect())
+    }
+
+    pub fn save_layout(&self, layout: &SavedLayout) -> VmsResult<()> {
+        let user = self.authorize_layout(layout)?;
+        self.require_visible(Action::ViewLive, layout.slots().iter().flatten())?;
+        self.db.lock().save_layout(layout)?;
+        self.audit(
+            Some(&user),
+            "layout.save",
+            layout.id.as_str(),
+            AuditOutcome::Success,
+            &layout.name,
+        );
+        Ok(())
+    }
+
+    pub fn delete_layout(&self, id: &LayoutId) -> VmsResult<()> {
+        let layout = self.db.lock().layout(id)?;
+        let user = self.authorize_layout(&layout)?;
+        self.db.lock().delete_layout(id)?;
+        self.audit(
+            Some(&user),
+            "layout.delete",
+            id.as_str(),
+            AuditOutcome::Success,
+            &layout.name,
+        );
+        Ok(())
+    }
+
+    /// The signed-in user's auto-saved live view, restored after sign-in.
+    pub fn last_view(&self) -> VmsResult<Option<SavedLayout>> {
+        let user = self.signed_in()?;
+        let found = self
+            .db
+            .lock()
+            .layouts()?
+            .into_iter()
+            .find(|l| l.owner.as_ref() == Some(&user.id) && l.name == LAST_VIEW);
+        Ok(found.map(|l| self.hide_invisible_slots(l)))
+    }
+
+    /// Persist the current grid as the user's last view (not audited: it changes constantly).
+    pub fn save_last_view(&self, grid: GridSize, slots: &[Option<ChannelId>]) -> VmsResult<()> {
+        let user = self.signed_in()?;
+        let mut layout = match self.last_view()? {
+            Some(l) => l,
+            None => {
+                let mut l = SavedLayout::new(LAST_VIEW, None, grid)?;
+                l.owner = Some(user.id.clone());
+                l
+            }
+        };
+        layout.resize(grid);
+        layout.fill(std::iter::empty());
+        for (i, c) in slots.iter().enumerate().take(grid.cells()) {
+            layout.set_slot(i, c.clone())?;
+        }
+        self.authorize_layout(&layout)?;
+        self.require_visible(Action::ViewLive, layout.slots().iter().flatten())?;
+        self.db.lock().save_layout(&layout)
+    }
+
+    /// Groups whose scope the user can see, or that contain a camera visible to them;
+    /// members the user cannot see are omitted.
+    pub fn groups(&self) -> VmsResult<Vec<CameraGroup>> {
+        let all = self.db.lock().groups()?;
+        let mut out = Vec::new();
+        for mut g in all {
+            let scope_visible = self.can_view(&Self::scope_target(g.site_id.as_ref()))?;
+            g.members
+                .retain(|c| self.channel_visible(c).unwrap_or(false));
+            if scope_visible || !g.members.is_empty() {
+                out.push(g);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_group(&self, group: &CameraGroup) -> VmsResult<()> {
+        let existing = self
+            .db
+            .lock()
+            .groups()?
+            .into_iter()
+            .find(|g| g.id == group.id);
+        if let Some(e) = &existing {
+            self.authorize(
+                Action::ManageDevice,
+                &Self::scope_target(e.site_id.as_ref()),
+            )?;
+        }
+        let user = self.authorize(
+            Action::ManageDevice,
+            &Self::scope_target(group.site_id.as_ref()),
+        )?;
+        self.require_visible(Action::ManageDevice, &group.members)?;
+        self.db.lock().save_group(group)?;
+        self.audit(
+            Some(&user),
+            "group.save",
+            group.id.as_str(),
+            AuditOutcome::Success,
+            &format!("{} ({} cameras)", group.name, group.members.len()),
+        );
+        Ok(())
+    }
+
+    pub fn delete_group(&self, id: &GroupId) -> VmsResult<()> {
+        let group = self
+            .db
+            .lock()
+            .groups()?
+            .into_iter()
+            .find(|g| &g.id == id)
+            .ok_or_else(|| VmsError::not_found("group", id))?;
+        let user = self.authorize(
+            Action::ManageDevice,
+            &Self::scope_target(group.site_id.as_ref()),
+        )?;
+        self.db.lock().delete_group(id)?;
+        self.audit(
+            Some(&user),
+            "group.delete",
+            id.as_str(),
+            AuditOutcome::Success,
+            &group.name,
+        );
+        Ok(())
+    }
+
     pub fn now(&self) -> chrono::DateTime<Utc> {
         Utc::now()
     }
@@ -751,5 +968,115 @@ mod tests {
         assert!(svc.sites().unwrap().iter().all(|s| s.id != site.id));
         assert!(svc.devices(None).unwrap().is_empty());
         assert!(svc.channels(&d.id).unwrap().is_empty());
+    }
+
+    fn sim_channels(svc: &AppService, d: &Device, n: u32) -> Vec<Channel> {
+        (1..=n)
+            .map(|i| {
+                let ch = Channel::new(d.id.clone(), i, format!("Cam {i}")).unwrap();
+                svc.save_channel(&ch).unwrap();
+                ch
+            })
+            .collect()
+    }
+
+    #[test]
+    fn names_groups_and_last_view_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vms.db");
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+        let (group_id, chans) = {
+            let svc = AppService::new(Database::open(&path).unwrap(), secrets.clone());
+            svc.bootstrap_admin("admin", "Admin", PW).unwrap();
+            svc.login("admin", PW).unwrap();
+            let (site, d) = add_device(&svc, Vendor::GenericRtsp);
+            let mut chans = sim_channels(&svc, &d, 3);
+            chans[2].name = "Kasir 1".into();
+            svc.save_channel(&chans[2]).unwrap();
+            let mut g = CameraGroup::new("Cabang A", Some(site.id)).unwrap();
+            g.add(chans[2].id.clone());
+            g.add(chans[0].id.clone());
+            svc.save_group(&g).unwrap();
+            let slots = [None, Some(chans[2].id.clone()), Some(chans[1].id.clone())];
+            svc.save_last_view(GridSize::Nine, &slots).unwrap();
+            svc.save_last_view(GridSize::Four, &slots).unwrap();
+            (g.id, chans)
+        };
+        let svc = AppService::new(Database::open(&path).unwrap(), secrets);
+        svc.login("admin", PW).unwrap();
+        let g = svc.groups().unwrap().remove(0);
+        assert_eq!(g.id, group_id);
+        assert_eq!(g.name, "Cabang A");
+        assert_eq!(g.members, vec![chans[2].id.clone(), chans[0].id.clone()]);
+        assert_eq!(svc.db.lock().channel(&chans[2].id).unwrap().name, "Kasir 1");
+        let v = svc.last_view().unwrap().unwrap();
+        assert_eq!(v.grid, GridSize::Four);
+        assert_eq!(
+            v.slots(),
+            &[
+                None,
+                Some(chans[2].id.clone()),
+                Some(chans[1].id.clone()),
+                None
+            ]
+        );
+        assert!(svc.layouts().unwrap().is_empty(), "last view is not listed");
+    }
+
+    #[test]
+    fn layouts_and_groups_respect_grants() {
+        let svc = service();
+        let (site, d) = add_device(&svc, Vendor::GenericRtsp);
+        let chans = sim_channels(&svc, &d, 2);
+        let mut g = CameraGroup::new("Perimeter", Some(site.id.clone())).unwrap();
+        g.add(chans[0].id.clone());
+        g.add(chans[1].id.clone());
+        svc.save_group(&g).unwrap();
+        let mut shared = SavedLayout::new("Pagi", None, GridSize::Four).unwrap();
+        shared.fill([chans[1].id.clone(), chans[0].id.clone()]);
+        svc.save_layout(&shared).unwrap();
+        svc.save_last_view(GridSize::One, &[Some(chans[1].id.clone())])
+            .unwrap();
+        let admin_view = svc.last_view().unwrap().unwrap();
+
+        let op = User::new("op", "Op", Role::Operator).unwrap();
+        let grants = vec![Grant {
+            user_id: op.id.clone(),
+            scope: Scope::Channel(chans[0].id.clone()),
+            action: Action::ViewLive,
+        }];
+        svc.create_user(&op, PW, &grants).unwrap();
+        svc.logout();
+        svc.login("op", PW).unwrap();
+
+        let gs = svc.groups().unwrap();
+        assert_eq!(gs.len(), 1);
+        assert_eq!(gs[0].members, vec![chans[0].id.clone()]);
+        assert!(svc.save_group(&g).is_err());
+        assert!(svc.delete_group(&g.id).is_err());
+
+        let ls = svc.layouts().unwrap();
+        assert_eq!(ls.len(), 1);
+        assert_eq!(ls[0].slots()[..2], [None, Some(chans[0].id.clone())]);
+        assert!(
+            svc.save_layout(&shared).is_err(),
+            "shared needs ManageDevice"
+        );
+        assert!(svc.delete_layout(&shared.id).is_err());
+
+        assert!(svc.last_view().unwrap().is_none());
+        assert!(
+            svc.save_last_view(GridSize::One, &[Some(chans[1].id.clone())])
+                .is_err()
+        );
+        svc.save_last_view(GridSize::One, &[Some(chans[0].id.clone())])
+            .unwrap();
+        let mut hijack = admin_view.clone();
+        hijack.owner = Some(op.id.clone());
+        assert!(svc.save_layout(&hijack).is_err());
+        assert!(svc.save_layout(&admin_view).is_err());
+        svc.logout();
+        svc.login("admin", PW).unwrap();
+        assert_eq!(svc.last_view().unwrap().unwrap(), admin_view);
     }
 }

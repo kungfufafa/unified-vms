@@ -7,16 +7,18 @@ impl Database {
     pub fn save_layout(&mut self, layout: &SavedLayout) -> VmsResult<()> {
         let tx = self.conn_mut().transaction().map_err(db_err)?;
         tx.execute(
-            "INSERT INTO layouts (id, name, site_id, grid_cells, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO layouts (id, name, site_id, grid_cells, updated_at, owner_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, site_id = excluded.site_id,
-               grid_cells = excluded.grid_cells, updated_at = excluded.updated_at",
+               grid_cells = excluded.grid_cells, updated_at = excluded.updated_at,
+               owner_id = excluded.owner_id",
             params![
                 layout.id.as_str(),
                 layout.name,
                 layout.site_id.as_ref().map(|s| s.as_str()),
                 layout.grid.cells() as i64,
                 ts(Utc::now()),
+                layout.owner.as_ref().map(|u| u.as_str()),
             ],
         )
         .map_err(db_err)?;
@@ -56,16 +58,17 @@ impl Database {
     }
 
     pub fn layout(&self, id: &LayoutId) -> VmsResult<SavedLayout> {
-        let head: Option<(String, Option<String>, i64)> = self
+        type Head = (String, Option<String>, i64, Option<String>);
+        let head: Option<Head> = self
             .conn()
             .query_row(
-                "SELECT name, site_id, grid_cells FROM layouts WHERE id = ?1",
+                "SELECT name, site_id, grid_cells, owner_id FROM layouts WHERE id = ?1",
                 [id.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(db_err)?;
-        let (name, site, cells) = head.ok_or_else(|| VmsError::not_found("layout", id))?;
+        let (name, site, cells, owner) = head.ok_or_else(|| VmsError::not_found("layout", id))?;
         let grid = GridSize::from_cells(cells as usize)
             .ok_or_else(|| VmsError::Storage(format!("invalid grid size {cells}")))?;
         let mut slots = vec![None; grid.cells()];
@@ -89,6 +92,7 @@ impl Database {
             name,
             site.map(SiteId::from_raw),
             grid,
+            owner.map(UserId::from_raw),
             slots,
         ))
     }
