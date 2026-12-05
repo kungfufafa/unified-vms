@@ -205,7 +205,10 @@ fn remux(
         if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(200)) {
             match msg.view() {
                 gst::MessageView::Eos(_) => break Ok(()),
-                gst::MessageView::Error(e) => break Err(media_err(e.error().to_string())),
+                gst::MessageView::Error(e) => {
+                    let debug = e.debug().map(|d| d.to_string()).unwrap_or_default();
+                    break Err(media_err(format!("{} ({debug})", e.error())));
+                }
                 _ => {}
             }
         }
