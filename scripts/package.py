@@ -117,7 +117,10 @@ def package_windows(version, target, out):
 
 
 def run(*cmd):
-    return subprocess.run([str(c) for c in cmd], check=True, capture_output=True, text=True).stdout
+    r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit(f"{' '.join(map(str, cmd))} failed ({r.returncode}):\n{r.stdout}{r.stderr}")
+    return r.stdout
 
 
 def macho_deps(path):
@@ -196,7 +199,10 @@ def package_macos(version, target, out):
     shutil.copy2(ROOT / "packaging" / "icons" / f"{APP}.icns", app / "Resources" / f"{APP}.icns")
     plist = (ROOT / "packaging" / "Info.plist").read_text(encoding="utf-8")
     (app / "Info.plist").write_text(plist.replace("@VERSION@", version.lstrip("v")), encoding="utf-8")
-    for f in bundle_gstreamer_macos(app):
+    nested = bundle_gstreamer_macos(app)
+    # Extended attributes copied from the installed framework break the code signature seal.
+    run("xattr", "-cr", app.parent)
+    for f in nested:
         codesign(f, identity)
     codesign(app.parent, identity)
     run("codesign", "--verify", "--deep", "--strict", app.parent)
