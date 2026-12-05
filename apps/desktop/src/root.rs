@@ -41,6 +41,8 @@ pub struct RecState {
     pub range: Option<TimeRange>,
     pub busy: bool,
     pub note: Option<String>,
+    /// Channel the current results belong to.
+    pub channel: Option<vms_domain::ChannelId>,
 }
 
 pub struct Root {

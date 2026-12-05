@@ -42,6 +42,7 @@ impl Root {
         self.rec = crate::root::RecState {
             hours: self.rec.hours,
             range: Some(range),
+            channel: Some(cid.clone()),
             busy: true,
             ..Default::default()
         };
@@ -80,6 +81,9 @@ impl Root {
         let Some(ch) = self.tiles[idx].channel.clone() else {
             return;
         };
+        if !self.results_match(&ch.0) {
+            return;
+        }
         match self.app.playback_stream(&ch.0, span.range) {
             Ok(d) => {
                 let cfg = self.live_config();
@@ -101,10 +105,24 @@ impl Root {
         }
     }
 
+    fn results_match(&mut self, cid: &vms_domain::ChannelId) -> bool {
+        let ok = self.rec.channel.as_ref() == Some(cid);
+        if !ok {
+            self.set_status(
+                "These results belong to another camera; search again.",
+                true,
+            );
+        }
+        ok
+    }
+
     fn export(&mut self, span: RecordingSpan, cx: &mut Context<Self>) {
         let Some((cid, _)) = self.tiles[self.selected].channel.clone() else {
             return;
         };
+        if !self.results_match(&cid) {
+            return;
+        }
         let dir = crate::data_dir().join("exports");
         let app = self.app.clone();
         self.set_status("Exporting…", false);
