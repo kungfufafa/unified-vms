@@ -208,6 +208,26 @@ impl AppService {
         .any(|a| vms_domain::is_allowed(&s.user, &s.grants, a, target)))
     }
 
+    /// Whether `action` is allowed on channel `id`, without auditing a denial.
+    pub fn authorize_quiet(&self, id: &ChannelId, action: Action) -> bool {
+        let site = {
+            let db = self.db.lock();
+            db.channel(id).and_then(|c| db.device(&c.device_id))
+        };
+        let Ok(site) = site.map(|d| d.site_id) else {
+            return false;
+        };
+        let guard = self.session.read();
+        guard.as_ref().is_some_and(|s| {
+            vms_domain::is_allowed(
+                &s.user,
+                &s.grants,
+                action,
+                &AccessTarget::channel(site, id.clone()),
+            )
+        })
+    }
+
     /// Channels of `device` the user may see: all of them with a site grant, else per-channel.
     fn visible_channels(&self, device: &Device) -> VmsResult<Vec<Channel>> {
         let all = self.db.lock().channels(&device.id)?;
