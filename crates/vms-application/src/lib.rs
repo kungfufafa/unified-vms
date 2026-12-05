@@ -597,6 +597,24 @@ mod tests {
     }
 
     #[test]
+    fn export_without_playback_capability_fails_and_is_persisted() {
+        let svc = service();
+        let (_, d) = add_device(&svc, Vendor::GenericRtsp);
+        svc.probe_device(&d.id).unwrap();
+        let ch = svc.channels(&d.id).unwrap().remove(0);
+        let range = TimeRange::new(Utc::now() - chrono::Duration::minutes(5), Utc::now()).unwrap();
+        let dir = std::env::temp_dir().join("vms-export-unsupported");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let job = svc.export_recording(&ch.id, range, &dir, &cancel).unwrap();
+        assert_eq!(job.state, vms_storage::ExportState::Failed);
+        let err = job.error.clone().unwrap_or_default().to_lowercase();
+        assert!(err.contains("not supported"), "{err}");
+        assert!(job.sha256.is_none());
+        let stored = svc.db.lock().export_job(&job.id).unwrap();
+        assert_eq!(stored.state, vms_storage::ExportState::Failed);
+    }
+
+    #[test]
     fn operator_scoped_to_site_is_denied_elsewhere() {
         let svc = service();
         let (site, d) = add_device(&svc, Vendor::GenericRtsp);
