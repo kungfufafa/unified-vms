@@ -35,7 +35,18 @@ impl Root {
 
     fn reload_users(&mut self) {
         match self.app.users() {
-            Ok(u) => self.admin.users = u,
+            Ok(u) => {
+                // Re-read the selected user so a save never replays stale grants.
+                let selected = self
+                    .admin
+                    .edit
+                    .take()
+                    .and_then(|(e, _)| u.iter().find(|x| x.id == e.id).cloned());
+                self.admin.users = u;
+                if let Some(user) = selected {
+                    self.select_user(user);
+                }
+            }
             Err(e) => {
                 self.show_users = false;
                 self.set_status(e.to_string(), true);
