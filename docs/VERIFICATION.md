@@ -45,6 +45,8 @@ dependency" notices for crates reserved for later milestones).
 | `Export` permission, job lifecycle persisted, audit `recording.export` | `vms-application` test `export_without_playback_capability_fails_and_is_persisted` | Verified (failure path) |
 | Interrupted exports marked failed on restart | `Database::fail_interrupted_exports` called at desktop startup | Implemented, storage-tested |
 | Hikvision adapter against mock ISAPI recorder (Digest): probe → 2 channels, search → 2 spans with gap, replay URI `/Streaming/tracks/101?starttime=…` on RTSP simulator (Digest) → MP4 export Completed with SHA-256 | `tools/vms-simulator/tests/isapi_recorder.rs` (`vms_simulator::isapi` mock) | Verified (synthetic only) |
+| Timeline seek: click position → `seek_range` (rest of containing recording, or next recording after a gap) → replay from that instant | `vms-domain` test `seek_range_inside_gap_and_after`; desktop timeline has 200 click slices | Unit-verified; GUI seek not yet exercised |
+| Desktop "Simulator Lab" also registers `vms-simulator NVR` (Hikvision, mock ISAPI on 127.0.0.1:8580) when `VMS_SIM_USER`/`VMS_SIM_PASSWORD` are set | `apps/desktop/src/sidebar.rs`, `tools/vms-simulator/src/main.rs` | Builds; GUI not yet exercised |
 | Wrong device password is rejected by the mock and probe fails | `isapi_mock_rejects_wrong_password` | Verified (synthetic only) |
 | Export of real NVR/DVR playback (Dahua/Hikvision) | Needs hardware | **Blocked: no device** |
 

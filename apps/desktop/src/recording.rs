@@ -7,6 +7,9 @@ use vms_domain::{ChannelId, RecordingKind, RecordingSpan, TimeRange, VmsError};
 use crate::root::Root;
 use crate::theme::*;
 
+/// Timeline click resolution (1 h range → 18 s steps).
+const SEEK_SLICES: usize = 200;
+
 fn kind_color(k: RecordingKind) -> u32 {
     match k {
         RecordingKind::Continuous => ACCENT,
@@ -76,7 +79,17 @@ impl Root {
         cx.notify();
     }
 
-    fn play(&mut self, span: RecordingSpan, window: &mut Window, cx: &mut Context<Self>) {
+    fn seek(&mut self, at: chrono::DateTime<Utc>, window: &mut Window, cx: &mut Context<Self>) {
+        match vms_domain::seek_range(&self.rec.spans, at) {
+            Some(range) => self.play(range, window, cx),
+            None => {
+                self.set_status("No recording at or after that time.", true);
+                cx.notify();
+            }
+        }
+    }
+
+    fn play(&mut self, range: TimeRange, window: &mut Window, cx: &mut Context<Self>) {
         let idx = self.selected;
         let Some(ch) = self.tiles[idx].channel.clone() else {
             return;
@@ -84,7 +97,7 @@ impl Root {
         if !self.results_match(&ch.0) {
             return;
         }
-        match self.app.playback_stream(&ch.0, span.range) {
+        match self.app.playback_stream(&ch.0, range) {
             Ok(d) => {
                 let cfg = self.live_config();
                 self.tiles[idx].start(ch, d, cfg, window);
@@ -219,7 +232,6 @@ impl Root {
                         let left = (s.range.start - r.start).num_milliseconds() as f32 / total;
                         let width =
                             (s.range.duration().num_milliseconds() as f32 / total).max(0.004);
-                        let span = *s;
                         div()
                             .id(("span", i))
                             .absolute()
@@ -228,9 +240,23 @@ impl Root {
                             .left(relative(left))
                             .w(relative(width))
                             .bg(rgb(kind_color(s.kind)))
+                    }))
+                    // Click anywhere to seek; gaps jump to the next recording.
+                    .children((0..SEEK_SLICES).map(|i| {
+                        let at = r.start
+                            + chrono::Duration::milliseconds(
+                                r.duration().num_milliseconds() * i as i64 / SEEK_SLICES as i64,
+                            );
+                        div()
+                            .id(("seek", i))
+                            .absolute()
+                            .top_0()
+                            .h_full()
+                            .left(relative(i as f32 / SEEK_SLICES as f32))
+                            .w(relative(1.0 / SEEK_SLICES as f32))
                             .cursor_pointer()
                             .on_click(
-                                cx.listener(move |this, _, window, cx| this.play(span, window, cx)),
+                                cx.listener(move |this, _, window, cx| this.seek(at, window, cx)),
                             )
                     }))
             });
@@ -280,7 +306,7 @@ impl Root {
                         s.kind
                     ))
                     .child(button(("play", i), "Play").on_click(
-                        cx.listener(move |this, _, window, cx| this.play(span, window, cx)),
+                        cx.listener(move |this, _, window, cx| this.play(span.range, window, cx)),
                     ))
                     .child(
                         button(("export", i), "Export")

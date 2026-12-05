@@ -260,6 +260,18 @@ impl Root {
             let cred =
                 (!user.is_empty()).then(|| DeviceCredential::new(user.clone(), pass.clone()));
             self.app.save_device(&mut d, cred.as_ref())?;
+            if let Some(cred) = &cred {
+                // The simulator's mock ISAPI recorder needs Digest credentials.
+                let mut nvr = Device::new(
+                    d.site_id.clone(),
+                    "vms-simulator NVR",
+                    Vendor::Hikvision,
+                    "127.0.0.1",
+                );
+                nvr.http_port = 8580;
+                nvr.rtsp_port = 8554;
+                self.app.save_device(&mut nvr, Some(cred))?;
+            }
             Ok::<_, vms_domain::VmsError>(d.id)
         })();
         self.form.pass.update(cx, |t, cx| t.set_text("", cx));
@@ -324,7 +336,7 @@ impl Root {
         })();
         match result {
             Ok(()) => self.set_status(
-                "Simulator site added. Start `vms-simulator` to stream.",
+                "Simulator site added. Start `vms-simulator`, then probe \"vms-simulator NVR\" (if added) for recordings.",
                 false,
             ),
             Err(e) => self.set_status(e.to_string(), true),

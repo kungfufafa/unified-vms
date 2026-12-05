@@ -17,6 +17,8 @@ const REALM: &str = "vms-sim";
 const MAX_BODY: usize = 1 << 20;
 
 pub struct IsapiConfig {
+    /// Loopback port; 0 picks a free one.
+    pub port: u16,
     pub cameras: u32,
     pub username: String,
     pub password: String,
@@ -30,7 +32,7 @@ pub struct IsapiServer {
 
 impl IsapiServer {
     pub fn start(cfg: IsapiConfig) -> Result<Self, String> {
-        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let listener = TcpListener::bind(("127.0.0.1", cfg.port)).map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));

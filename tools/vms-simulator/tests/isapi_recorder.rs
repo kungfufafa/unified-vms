@@ -30,6 +30,7 @@ fn hikvision_mock_search_and_export() {
     })
     .unwrap();
     let isapi = IsapiServer::start(IsapiConfig {
+        port: 0,
         cameras: 2,
         username: USER.into(),
         password: PASS.into(),
@@ -82,6 +83,7 @@ fn hikvision_mock_search_and_export() {
 #[test]
 fn isapi_mock_rejects_wrong_password() {
     let isapi = IsapiServer::start(IsapiConfig {
+        port: 0,
         cameras: 1,
         username: USER.into(),
         password: PASS.into(),

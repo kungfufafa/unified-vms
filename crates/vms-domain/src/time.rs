@@ -117,6 +117,16 @@ pub struct RecordingSpan {
     pub kind: RecordingKind,
 }
 
+/// Playback range for a timeline position: from `at` to the end of the recording that
+/// contains it, or the whole next recording when `at` falls in a gap. `spans` must be
+/// sorted by start, as returned by recording search.
+pub fn seek_range(spans: &[RecordingSpan], at: DateTime<Utc>) -> Option<TimeRange> {
+    spans
+        .iter()
+        .find(|s| s.range.end > at)
+        .and_then(|s| TimeRange::new(at.max(s.range.start), s.range.end).ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,5 +174,18 @@ mod tests {
             Utc.with_ymd_and_hms(2026, 12, 5, 17, 0, 0).unwrap()
         );
         assert_eq!(day.duration(), Duration::hours(24));
+    }
+
+    #[test]
+    fn seek_range_inside_gap_and_after() {
+        let t = |m: u32| Utc.with_ymd_and_hms(2026, 12, 5, 1, m, 0).unwrap();
+        let span = |a, b| RecordingSpan {
+            range: TimeRange::new(t(a), t(b)).unwrap(),
+            kind: RecordingKind::Continuous,
+        };
+        let spans = [span(0, 10), span(20, 30)];
+        assert_eq!(seek_range(&spans, t(5)), TimeRange::new(t(5), t(10)).ok());
+        assert_eq!(seek_range(&spans, t(15)), TimeRange::new(t(20), t(30)).ok());
+        assert_eq!(seek_range(&spans, t(30)), None);
     }
 }
