@@ -52,7 +52,6 @@ impl Root {
             Ok(d) => {
                 let cfg = self.live_config();
                 self.tiles[idx].start((ch.id.clone(), ch.name.clone()), d, cfg, window);
-                self.selected = idx;
             }
             // Recording-only grants: bind the camera without live video so playback works.
             Err(vms_domain::VmsError::PermissionDenied { .. })
@@ -62,7 +61,6 @@ impl Root {
             {
                 self.tiles[idx].stop(window);
                 self.tiles[idx].channel = Some((ch.id.clone(), ch.name.clone()));
-                self.selected = idx;
                 self.set_status(
                     format!("{}: recordings only (no live permission)", ch.name),
                     false,
@@ -92,6 +90,7 @@ impl Root {
         };
         self.rec.spans.clear();
         self.rec.note = None;
+        self.selected = idx;
         self.open_live(idx, ch, window, cx);
     }
 
