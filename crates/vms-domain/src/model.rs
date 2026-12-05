@@ -288,7 +288,6 @@ pub fn validate_rtsp_path(path: &str) -> VmsResult<()> {
         ));
     }
     let lower = path.to_ascii_lowercase();
-    let query = lower.split_once('?').map_or("", |(_, q)| q);
     let secret_key = |k: &str| {
         ["token", "secret", "pass", "auth"]
             .iter()
@@ -307,9 +306,10 @@ pub fn validate_rtsp_path(path: &str) -> VmsResult<()> {
             ]
             .contains(&k)
     };
-    if query
-        .split(['&', ';'])
-        .map(|kv| kv.split_once('=').map_or(kv, |(k, _)| k).trim())
+    // Key/value pairs can appear in the query or as `;`-separated path parameters.
+    if lower
+        .split(['?', '&', ';', '/'])
+        .filter_map(|kv| kv.split_once('=').map(|(k, _)| k.trim()))
         .any(secret_key)
     {
         return Err(VmsError::Validation(
@@ -399,6 +399,8 @@ mod tests {
         assert!(validate_rtsp_path("/live?channel=1&token=abc").is_err());
         assert!(validate_rtsp_path("/live?Access_Token=abc").is_err());
         assert!(validate_rtsp_path("/live?sig=abc&subtype=1").is_err());
+        assert!(validate_rtsp_path("/live;user=admin;password=x").is_err());
+        assert!(validate_rtsp_path("/token=abc/live").is_err());
         validate_rtsp_path("/Streaming/tracks/101?starttime=20260101T000000Z").unwrap();
         assert!(validate_rtsp_path("live").is_err());
     }
