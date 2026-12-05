@@ -36,10 +36,11 @@ impl Tile {
         &mut self,
         channel: (ChannelId, String),
         d: StreamDescriptor,
-        cfg: LiveConfig,
+        mut cfg: LiveConfig,
         window: &mut Window,
     ) {
         self.stop(window);
+        cfg.end_on_eos = d.range.is_some();
         self.quality = Some(d.quality);
         self.playback = d.range;
         self.channel = Some(channel);

@@ -25,6 +25,8 @@ pub struct LiveConfig {
     pub connect_timeout: Duration,
     pub stall_timeout: Duration,
     pub policy: ReconnectPolicy,
+    /// Finite sources (recording playback) end on EOS instead of reconnecting.
+    pub end_on_eos: bool,
     /// Called from the worker thread after each new frame or state change.
     pub notify: Option<Notifier>,
 }
@@ -39,6 +41,7 @@ impl Default for LiveConfig {
             connect_timeout: Duration::from_secs(10),
             stall_timeout: Duration::from_secs(6),
             policy: ReconnectPolicy::default(),
+            end_on_eos: false,
             notify: None,
         }
     }
@@ -182,6 +185,10 @@ fn run(shared: Arc<Shared>, source: MediaSource, cfg: LiveConfig) {
                 detail,
                 had_frames,
             } => {
+                if cfg.end_on_eos && kind == FailureKind::EndOfStream && had_frames {
+                    shared.set_state(SessionState::Ended);
+                    return;
+                }
                 let detail = vms_security::redact_text(&detail);
                 tracing::warn!(failure = ?kind, %detail, "live session failed");
                 shared.stats.lock().last_error = Some(detail.clone());
