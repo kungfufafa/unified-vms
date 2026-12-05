@@ -233,6 +233,7 @@ impl Root {
         }
         let site = Site::new(name, tz)?;
         self.app.save_site(&site)?;
+        self.sites.push(site.clone());
         Ok(site)
     }
 
