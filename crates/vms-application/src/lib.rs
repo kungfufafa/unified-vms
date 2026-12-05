@@ -36,7 +36,12 @@ pub struct AppService {
 }
 
 /// How long a sign-in may run on cached grants before revocations are picked up.
-const SESSION_REFRESH: Duration = Duration::from_secs(2);
+/// Tests re-read on every check so lock ordering is exercised.
+const SESSION_REFRESH: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(2)
+};
 
 impl AppService {
     pub fn new(db: Database, secrets: Arc<dyn SecretStore>) -> Self {
@@ -162,12 +167,11 @@ impl AppService {
     /// Re-read the signed-in account and its grants so a disabled account or revoked access
     /// takes effect in open sessions (another workstation may share the catalog).
     fn refresh_session(&self) {
-        {
-            let mut last = self.session_checked.lock();
-            if last.is_some_and(|t| t.elapsed() < SESSION_REFRESH) {
-                return;
-            }
-            *last = Some(Instant::now());
+        // Hold the timestamp lock for the whole reload so concurrent checks wait for fresh
+        // grants instead of trusting the cache mid-refresh.
+        let mut last = self.session_checked.lock();
+        if last.is_some_and(|t| t.elapsed() < SESSION_REFRESH) {
+            return;
         }
         let Some(id) = self.session.read().as_ref().map(|s| s.user.id.clone()) else {
             return;
@@ -190,6 +194,7 @@ impl AppService {
         if s.as_ref().is_some_and(|x| x.user.id == id) {
             *s = fresh;
         }
+        *last = Some(Instant::now());
     }
 
     pub fn current_user(&self) -> Option<User> {
