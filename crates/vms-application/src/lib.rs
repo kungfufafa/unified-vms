@@ -177,6 +177,8 @@ impl AppService {
 
     pub fn create_user(&self, user: &User, password: &str, grants: &[Grant]) -> VmsResult<()> {
         let admin = self.authorize(Action::ManageUsers, &AccessTarget::global())?;
+        Self::check_role_assignment(&admin, user.role)?;
+        Self::check_grants_for(&user.id, grants)?;
         validate_password_policy(password)?;
         let mut db = self.db.lock();
         db.insert_user(user, &hash_password(password)?)?;
@@ -187,6 +189,86 @@ impl AppService {
             Some(&admin),
             "user.create",
             &user.username,
+            AuditOutcome::Success,
+            &detail,
+        );
+        Ok(())
+    }
+
+    /// Only a system owner may create, change or assign the system-owner role.
+    fn check_role_assignment(admin: &User, role: Role) -> VmsResult<()> {
+        if role == Role::SystemOwner && admin.role != Role::SystemOwner {
+            return Err(VmsError::PermissionDenied {
+                action: Action::ManageUsers,
+                target: Role::SystemOwner.as_str().into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn check_grants_for(user: &UserId, grants: &[Grant]) -> VmsResult<()> {
+        if grants.iter().any(|g| &g.user_id != user) {
+            return Err(VmsError::Validation(
+                "grants must belong to the edited user".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn users(&self) -> VmsResult<Vec<User>> {
+        self.authorize(Action::ManageUsers, &AccessTarget::global())?;
+        Ok(self
+            .db
+            .lock()
+            .users()?
+            .into_iter()
+            .map(|s| s.user)
+            .collect())
+    }
+
+    pub fn user_grants(&self, id: &UserId) -> VmsResult<Vec<Grant>> {
+        self.authorize(Action::ManageUsers, &AccessTarget::global())?;
+        self.db.lock().grants(id)
+    }
+
+    /// Change a user's display name, role, disabled flag and grants (replacing all grants).
+    pub fn update_user_access(&self, user: &User, grants: &[Grant]) -> VmsResult<()> {
+        let admin = self.authorize(Action::ManageUsers, &AccessTarget::global())?;
+        Self::check_grants_for(&user.id, grants)?;
+        let mut db = self.db.lock();
+        let existing = db
+            .users()?
+            .into_iter()
+            .map(|s| s.user)
+            .find(|u| u.id == user.id)
+            .ok_or_else(|| VmsError::NotFound {
+                entity: "user",
+                id: user.id.to_string(),
+            })?;
+        Self::check_role_assignment(&admin, existing.role)?;
+        Self::check_role_assignment(&admin, user.role)?;
+        if existing.id == admin.id && (existing.role != user.role || user.disabled) {
+            return Err(VmsError::Validation(
+                "you cannot change your own role or disable your own account".into(),
+            ));
+        }
+        let updated = User {
+            username: existing.username.clone(),
+            ..user.clone()
+        };
+        db.update_user(&updated)?;
+        db.set_grants(&user.id, grants)?;
+        drop(db);
+        let detail = format!(
+            "role={} disabled={} grants={}",
+            updated.role.as_str(),
+            updated.disabled,
+            grants.len()
+        );
+        self.audit(
+            Some(&admin),
+            "user.update",
+            &updated.username,
             AuditOutcome::Success,
             &detail,
         );
@@ -1088,5 +1170,49 @@ mod tests {
         svc.logout();
         svc.login("admin", PW).unwrap();
         assert_eq!(svc.last_view().unwrap().unwrap(), admin_view);
+    }
+
+    #[test]
+    fn user_access_is_managed_with_guards_and_audit() {
+        let svc = service();
+        let (site, _) = add_device(&svc, Vendor::GenericRtsp);
+        let mut op = User::new("op2", "Op", Role::Operator).unwrap();
+        svc.create_user(&op, PW, &[]).unwrap();
+        let owner = User::new("owner", "Owner", Role::SystemOwner).unwrap();
+        assert!(matches!(
+            svc.create_user(&owner, PW, &[]),
+            Err(VmsError::PermissionDenied { .. })
+        ));
+
+        let grants = vec![Grant {
+            user_id: op.id.clone(),
+            scope: Scope::Site(site.id.clone()),
+            action: Action::ViewRecording,
+        }];
+        op.role = Role::Supervisor;
+        op.username = "renamed".into();
+        svc.update_user_access(&op, &grants).unwrap();
+        let users = svc.users().unwrap();
+        let stored = users.iter().find(|u| u.id == op.id).unwrap();
+        assert_eq!(stored.role, Role::Supervisor);
+        assert_eq!(stored.username, "op2", "username is immutable");
+        assert_eq!(svc.user_grants(&op.id).unwrap(), grants);
+
+        let foreign = vec![Grant {
+            user_id: UserId::new(),
+            ..grants[0].clone()
+        }];
+        assert!(svc.update_user_access(&op, &foreign).is_err());
+
+        let mut me = svc.current_user().unwrap();
+        me.disabled = true;
+        assert!(svc.update_user_access(&me, &[]).is_err());
+
+        let events = svc.db.lock().audit_events(50).unwrap();
+        assert!(events.iter().any(|e| e.action == "user.update"));
+
+        svc.logout();
+        svc.login("op2", PW).unwrap();
+        assert!(svc.users().is_err(), "supervisors cannot manage users");
     }
 }
