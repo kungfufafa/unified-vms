@@ -407,6 +407,25 @@ impl AppService {
         Ok(d)
     }
 
+    /// Save channel settings (name, area, RTSP path overrides).
+    pub fn save_channel(&self, channel: &Channel) -> VmsResult<()> {
+        let device = self.db.lock().device(&channel.device_id)?;
+        let user = self.authorize(
+            Action::ManageDevice,
+            &AccessTarget::site(device.site_id.clone()),
+        )?;
+        channel.validate()?;
+        self.db.lock().upsert_channel(channel)?;
+        self.audit(
+            Some(&user),
+            "channel.save",
+            channel.id.as_str(),
+            AuditOutcome::Success,
+            &channel.name,
+        );
+        Ok(())
+    }
+
     pub fn now(&self) -> chrono::DateTime<Utc> {
         Utc::now()
     }
