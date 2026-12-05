@@ -115,6 +115,7 @@ fn main() {
                 title: Some("Unified VMS".into()),
                 ..Default::default()
             }),
+            app_id: Some("unified-vms".into()),
             ..Default::default()
         };
         let app = app.clone();

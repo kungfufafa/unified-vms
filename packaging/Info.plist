@@ -6,6 +6,7 @@
     <key>CFBundleDisplayName</key><string>Unified VMS</string>
     <key>CFBundleIdentifier</key><string>com.kungfufafa.unified-vms</string>
     <key>CFBundleExecutable</key><string>unified-vms</string>
+    <key>CFBundleIconFile</key><string>unified-vms</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>@VERSION@</string>
     <key>CFBundleVersion</key><string>@VERSION@</string>

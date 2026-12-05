@@ -119,6 +119,8 @@ def package_macos(version, target, out):
     app = stage / "Unified VMS.app" / "Contents"
     (app / "MacOS").mkdir(parents=True)
     shutil.copy2(target / "release" / APP, app / "MacOS" / APP)
+    (app / "Resources").mkdir()
+    shutil.copy2(ROOT / "packaging" / "icons" / f"{APP}.icns", app / "Resources" / f"{APP}.icns")
     plist = (ROOT / "packaging" / "Info.plist").read_text(encoding="utf-8")
     (app / "Info.plist").write_text(plist.replace("@VERSION@", version.lstrip("v")), encoding="utf-8")
     subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app.parent)], check=True)
@@ -136,6 +138,7 @@ def package_linux(version, target, out):
     shutil.copy2(target / "release" / APP, stage / APP)
     shutil.copy2(ROOT / "packaging" / "README-linux.txt", stage / "README.txt")
     shutil.copy2(ROOT / "packaging" / "unified-vms.desktop", stage / "unified-vms.desktop")
+    shutil.copy2(ROOT / "packaging" / "icons" / f"{APP}.png", stage / f"{APP}.png")
     archive = out / f"{stage.name}.tar.gz"
     with tarfile.open(archive, "w:gz") as t:
         t.add(stage, arcname=stage.name)

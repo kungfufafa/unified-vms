@@ -9,8 +9,10 @@ Unified VMS for Linux (x86_64, glibc 2.35+)
        sudo dnf install gstreamer1-plugins-base gstreamer1-plugins-good \
          gstreamer1-plugins-bad-free gstreamer1-libav libxkbcommon-x11 \
          vulkan-loader mesa-vulkan-drivers gnome-keyring
-2. Run ./unified-vms (optionally copy it to ~/.local/bin and
-   unified-vms.desktop to ~/.local/share/applications).
+2. Run ./unified-vms. To add it to the application menu:
+       install -Dm755 unified-vms ~/.local/bin/unified-vms
+       install -Dm644 unified-vms.desktop ~/.local/share/applications/unified-vms.desktop
+       install -Dm644 unified-vms.png ~/.local/share/icons/hicolor/512x512/apps/unified-vms.png
 
 A Vulkan-capable GPU driver is required. Device passwords are kept in the
 Secret Service (GNOME Keyring or KWallet), which must be running and unlocked.
