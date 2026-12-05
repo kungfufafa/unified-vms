@@ -66,7 +66,12 @@ impl Root {
                     false,
                 );
             }
-            Err(e) => self.set_status(format!("{}: {e}", ch.name), true),
+            // Keep the assignment (and the saved view) even when the stream can't open yet.
+            Err(e) => {
+                self.tiles[idx].stop(window);
+                self.tiles[idx].channel = Some((ch.id.clone(), ch.name.clone()));
+                self.set_status(format!("{}: {e}", ch.name), true);
+            }
         }
         cx.notify();
     }
