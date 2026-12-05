@@ -1,0 +1,590 @@
+//! Per-tile live session worker: `Connecting -> Playing -> Stalled -> Reconnecting -> Offline`.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use parking_lot::Mutex;
+use vms_domain::{FailureKind, ReconnectPolicy, SessionState};
+
+use crate::{Frame, MediaSource, classify_error};
+
+pub type Notifier = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone)]
+pub struct LiveConfig {
+    /// Frames are scaled down (aspect preserved) to fit this box; tiles never need more.
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_fps: Option<u32>,
+    pub latency_ms: u32,
+    pub connect_timeout: Duration,
+    pub stall_timeout: Duration,
+    pub policy: ReconnectPolicy,
+    /// Called from the worker thread after each new frame or state change.
+    pub notify: Option<Notifier>,
+}
+
+impl Default for LiveConfig {
+    fn default() -> Self {
+        Self {
+            max_width: 960,
+            max_height: 540,
+            max_fps: Some(15),
+            latency_ms: 200,
+            connect_timeout: Duration::from_secs(10),
+            stall_timeout: Duration::from_secs(6),
+            policy: ReconnectPolicy::default(),
+            notify: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionStats {
+    pub frames: u64,
+    /// Frames replaced in the slot before the UI read them (bounded-queue drops).
+    pub dropped: u64,
+    pub connects: u64,
+    pub reconnect_attempts: u64,
+    pub fps: f64,
+    pub width: u32,
+    pub height: u32,
+    pub last_error: Option<String>,
+}
+
+struct Shared {
+    state: Mutex<SessionState>,
+    frame: Mutex<Option<Frame>>,
+    stats: Mutex<SessionStats>,
+    generation: AtomicU64,
+    consumed: AtomicU64,
+    stop: AtomicBool,
+    notify: Option<Notifier>,
+}
+
+impl Shared {
+    fn set_state(&self, s: SessionState) {
+        let mut cur = self.state.lock();
+        if *cur != s {
+            tracing::debug!(state = %s.label(), "live session state");
+            *cur = s;
+            drop(cur);
+            self.ping();
+        }
+    }
+
+    fn ping(&self) {
+        if let Some(n) = &self.notify {
+            n();
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+}
+
+/// A running live view. Dropping it stops the pipeline and joins the worker.
+pub struct LiveSession {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl LiveSession {
+    pub fn start(source: MediaSource, cfg: LiveConfig) -> Self {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(SessionState::Idle),
+            frame: Mutex::new(None),
+            stats: Mutex::new(SessionStats::default()),
+            generation: AtomicU64::new(0),
+            consumed: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+            notify: cfg.notify.clone(),
+        });
+        let worker = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("vms-live".into())
+            .spawn(move || run(worker, source, cfg))
+            .ok();
+        if thread.is_none() {
+            shared.set_state(SessionState::Offline {
+                failure: FailureKind::ResourceLimit,
+                detail: "could not spawn media worker".into(),
+            });
+        }
+        Self { shared, thread }
+    }
+
+    pub fn state(&self) -> SessionState {
+        self.shared.state.lock().clone()
+    }
+
+    pub fn stats(&self) -> SessionStats {
+        self.shared.stats.lock().clone()
+    }
+
+    /// Monotonic counter bumped on every new frame; lets the UI skip redundant uploads.
+    pub fn frame_generation(&self) -> u64 {
+        self.shared.generation.load(Ordering::Acquire)
+    }
+
+    pub fn latest_frame(&self) -> Option<Frame> {
+        let f = self.shared.frame.lock().clone();
+        self.shared
+            .consumed
+            .store(self.frame_generation(), Ordering::Release);
+        f
+    }
+
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for LiveSession {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+enum Outcome {
+    Stopped,
+    Failed {
+        kind: FailureKind,
+        detail: String,
+        had_frames: bool,
+    },
+}
+
+fn run(shared: Arc<Shared>, source: MediaSource, cfg: LiveConfig) {
+    let mut attempt: u32 = 0;
+    loop {
+        if shared.stopped() {
+            break;
+        }
+        shared.set_state(SessionState::Connecting);
+        match run_once(&shared, &source, &cfg) {
+            Outcome::Stopped => break,
+            Outcome::Failed {
+                kind,
+                detail,
+                had_frames,
+            } => {
+                let detail = vms_security::redact_text(&detail);
+                tracing::warn!(failure = ?kind, %detail, "live session failed");
+                shared.stats.lock().last_error = Some(detail.clone());
+                if had_frames {
+                    attempt = 0;
+                }
+                attempt += 1;
+                if kind.is_permanent() || cfg.policy.exhausted(attempt) {
+                    shared.set_state(SessionState::Offline {
+                        failure: kind,
+                        detail,
+                    });
+                    return;
+                }
+                let delay = cfg.policy.delay(attempt, rand::random::<f64>());
+                shared.stats.lock().reconnect_attempts += 1;
+                shared.set_state(SessionState::Reconnecting {
+                    attempt,
+                    retry_in_ms: delay.as_millis() as u64,
+                    last_failure: kind,
+                });
+                let until = Instant::now() + delay;
+                while Instant::now() < until {
+                    if shared.stopped() {
+                        shared.set_state(SessionState::Ended);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
+    shared.set_state(SessionState::Ended);
+}
+
+/// Sets the pipeline to NULL however `run_once` exits.
+struct PipelineGuard(gst::Pipeline);
+
+impl Drop for PipelineGuard {
+    fn drop(&mut self) {
+        let _ = self.0.set_state(gst::State::Null);
+    }
+}
+
+fn failed(kind: FailureKind, detail: impl Into<String>, had_frames: bool) -> Outcome {
+    Outcome::Failed {
+        kind,
+        detail: detail.into(),
+        had_frames,
+    }
+}
+
+fn run_once(shared: &Shared, source: &MediaSource, cfg: &LiveConfig) -> Outcome {
+    let (pipeline, sink) = match build_pipeline(source, cfg) {
+        Ok(p) => p,
+        Err(e) => {
+            return failed(
+                FailureKind::Codec,
+                format!("pipeline build failed: {e}"),
+                false,
+            );
+        }
+    };
+    let guard = PipelineGuard(pipeline);
+    if guard.0.set_state(gst::State::Playing).is_err() {
+        return failed(FailureKind::Transport, "pipeline refused to start", false);
+    }
+    let Some(bus) = guard.0.bus() else {
+        return failed(FailureKind::Unknown, "pipeline has no bus", false);
+    };
+    let started = Instant::now();
+    let mut last_frame: Option<Instant> = None;
+    let mut window = (Instant::now(), 0u32);
+    loop {
+        if shared.stopped() {
+            return Outcome::Stopped;
+        }
+        let had = last_frame.is_some();
+        while let Some(msg) = bus.pop() {
+            match msg.view() {
+                gst::MessageView::Error(err) => {
+                    let text = format!(
+                        "{} ({})",
+                        err.error(),
+                        err.debug().map(|d| d.to_string()).unwrap_or_default()
+                    );
+                    return failed(classify_error(&text), text, had);
+                }
+                gst::MessageView::Eos(_) => {
+                    return failed(FailureKind::EndOfStream, "end of stream", had);
+                }
+                _ => {}
+            }
+        }
+        match sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
+            Some(sample) => {
+                let Some(frame) = to_frame(&sample) else {
+                    continue;
+                };
+                let now = Instant::now();
+                {
+                    let mut st = shared.stats.lock();
+                    st.frames += 1;
+                    st.width = frame.width;
+                    st.height = frame.height;
+                    let gen_now = shared.generation.load(Ordering::Acquire);
+                    if gen_now > 0 && shared.consumed.load(Ordering::Acquire) < gen_now {
+                        st.dropped += 1;
+                    }
+                    window.1 += 1;
+                    let secs = now.duration_since(window.0).as_secs_f64();
+                    if secs >= 1.0 {
+                        st.fps = f64::from(window.1) / secs;
+                        window = (now, 0);
+                    }
+                    if !had {
+                        st.connects += 1;
+                    }
+                }
+                *shared.frame.lock() = Some(frame);
+                shared.generation.fetch_add(1, Ordering::AcqRel);
+                last_frame = Some(now);
+                shared.set_state(SessionState::Playing);
+                shared.ping();
+            }
+            None => {
+                let since = now_since(last_frame.unwrap_or(started));
+                if had {
+                    if since > cfg.stall_timeout {
+                        return failed(
+                            FailureKind::Stalled,
+                            "no frames within stall timeout",
+                            true,
+                        );
+                    }
+                    if since > cfg.stall_timeout / 2 {
+                        shared.set_state(SessionState::Stalled);
+                    }
+                } else if since > cfg.connect_timeout {
+                    return failed(
+                        FailureKind::Transport,
+                        "no frames within connect timeout",
+                        false,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn now_since(t: Instant) -> Duration {
+    Instant::now().saturating_duration_since(t)
+}
+
+fn make(name: &str) -> Result<gst::Element, String> {
+    gst::ElementFactory::make(name)
+        .build()
+        .map_err(|_| format!("missing GStreamer element '{name}'"))
+}
+
+fn build_pipeline(
+    source: &MediaSource,
+    cfg: &LiveConfig,
+) -> Result<(gst::Pipeline, gst_app::AppSink), String> {
+    let pipeline = gst::Pipeline::new();
+    let convert = make("videoconvert")?;
+    let scale = make("videoscale")?;
+    let rate = make("videorate")?;
+    if let Some(fps) = cfg.max_fps {
+        rate.set_property("max-rate", fps as i32);
+        rate.set_property("drop-only", true);
+    }
+    let caps = gst::Caps::builder("video/x-raw")
+        .field("format", "BGRA")
+        .field("width", gst::IntRange::new(1, cfg.max_width.max(1) as i32))
+        .field(
+            "height",
+            gst::IntRange::new(1, cfg.max_height.max(1) as i32),
+        )
+        .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+        .build();
+    let sink = gst_app::AppSink::builder()
+        .caps(&caps)
+        .max_buffers(1)
+        .drop(true)
+        .sync(false)
+        .build();
+    pipeline
+        .add_many([&convert, &rate, &scale, sink.upcast_ref()])
+        .map_err(|e| e.to_string())?;
+    gst::Element::link_many([&convert, &rate, &scale, sink.upcast_ref()])
+        .map_err(|e| e.to_string())?;
+
+    match source {
+        MediaSource::TestPattern { pattern } => {
+            let src = make("videotestsrc")?;
+            src.set_property("is-live", true);
+            src.set_property_from_str("pattern", pattern);
+            pipeline.add(&src).map_err(|e| e.to_string())?;
+            src.link(&convert).map_err(|e| e.to_string())?;
+        }
+        MediaSource::Rtsp { uri, .. } | MediaSource::Uri(uri) => {
+            let decode = make("uridecodebin")?;
+            decode.set_property("uri", uri);
+            if let MediaSource::Rtsp {
+                username,
+                password,
+                prefer_tcp,
+                ..
+            } = source
+            {
+                let (user, pass, tcp, latency) = (
+                    username.clone(),
+                    password.clone(),
+                    *prefer_tcp,
+                    cfg.latency_ms,
+                );
+                decode.connect("source-setup", false, move |args| {
+                    if let Some(Ok(src)) = args.get(1).map(|v| v.get::<gst::Element>()) {
+                        configure_rtspsrc(
+                            &src,
+                            user.as_deref(),
+                            pass.as_ref().map(|p| p.expose()),
+                            tcp,
+                            latency,
+                        );
+                    }
+                    None
+                });
+            }
+            let convert_weak = convert.downgrade();
+            decode.connect_pad_added(move |_, pad| {
+                let Some(convert) = convert_weak.upgrade() else {
+                    return;
+                };
+                let is_video = pad
+                    .current_caps()
+                    .and_then(|c| c.structure(0).map(|s| s.name().starts_with("video/")))
+                    .unwrap_or(false);
+                if let Some(sinkpad) = convert.static_pad("sink")
+                    && is_video
+                    && !sinkpad.is_linked()
+                    && let Err(e) = pad.link(&sinkpad)
+                {
+                    tracing::warn!(error = ?e, "failed to link decoded video pad");
+                }
+            });
+            pipeline.add(&decode).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok((pipeline, sink))
+}
+
+fn configure_rtspsrc(
+    src: &gst::Element,
+    user: Option<&str>,
+    pass: Option<&str>,
+    tcp: bool,
+    latency: u32,
+) {
+    if src.find_property("latency").is_none() {
+        return;
+    }
+    src.set_property("latency", latency);
+    if tcp {
+        src.set_property_from_str("protocols", "tcp");
+    }
+    if let Some(u) = user {
+        src.set_property("user-id", u);
+    }
+    if let Some(p) = pass {
+        src.set_property("user-pw", p);
+    }
+}
+
+fn to_frame(sample: &gst::Sample) -> Option<Frame> {
+    let caps = sample.caps()?;
+    let info = gstreamer_video::VideoInfo::from_caps(caps).ok()?;
+    let buffer = sample.buffer()?;
+    let map = buffer.map_readable().ok()?;
+    let (w, h) = (info.width() as usize, info.height() as usize);
+    let stride = usize::try_from(*info.stride().first()?).ok()?;
+    let row = w * 4;
+    let src = map.as_slice();
+    if stride < row || src.len() < stride * (h.saturating_sub(1)) + row {
+        return None;
+    }
+    let mut data = Vec::with_capacity(row * h);
+    for y in 0..h {
+        data.extend_from_slice(&src[y * stride..y * stride + row]);
+    }
+    Some(Frame {
+        width: w as u32,
+        height: h as u32,
+        data: data.into(),
+        received_at: Instant::now(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait_for(s: &LiveSession, secs: u64, pred: impl Fn(&SessionState) -> bool) -> SessionState {
+        let until = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let st = s.state();
+            if pred(&st) || Instant::now() > until {
+                return st;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn test_pattern_plays_scaled_frames() {
+        crate::init().unwrap();
+        let cfg = LiveConfig {
+            max_width: 320,
+            max_height: 180,
+            ..LiveConfig::default()
+        };
+        let s = LiveSession::start(
+            MediaSource::TestPattern {
+                pattern: "smpte".into(),
+            },
+            cfg,
+        );
+        let st = wait_for(&s, 10, |st| *st == SessionState::Playing);
+        assert_eq!(st, SessionState::Playing);
+        std::thread::sleep(Duration::from_millis(300));
+        let f = s.latest_frame().expect("frame");
+        assert!(f.width <= 320 && f.height <= 180);
+        assert_eq!(f.data.len(), (f.width * f.height * 4) as usize);
+        assert!(s.stats().frames > 0);
+        s.stop();
+    }
+
+    #[test]
+    fn unreachable_rtsp_reconnects_then_stops_cleanly() {
+        crate::init().unwrap();
+        let cfg = LiveConfig {
+            connect_timeout: Duration::from_secs(3),
+            policy: ReconnectPolicy {
+                initial_ms: 200,
+                max_ms: 400,
+                max_attempts: 3,
+                ..ReconnectPolicy::default()
+            },
+            ..LiveConfig::default()
+        };
+        let src = MediaSource::Rtsp {
+            uri: "rtsp://127.0.0.1:9/none".into(),
+            username: Some("u".into()),
+            password: Some(vms_security::SecretString::new("p")),
+            prefer_tcp: true,
+        };
+        let s = LiveSession::start(src, cfg);
+        let st = wait_for(&s, 15, |st| {
+            matches!(
+                st,
+                SessionState::Reconnecting { .. } | SessionState::Offline { .. }
+            )
+        });
+        assert!(
+            matches!(
+                st,
+                SessionState::Reconnecting { .. } | SessionState::Offline { .. }
+            ),
+            "{st:?}"
+        );
+        let started = Instant::now();
+        s.stop();
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn many_sessions_are_isolated() {
+        crate::init().unwrap();
+        let good: Vec<_> = (0..4)
+            .map(|_| {
+                LiveSession::start(
+                    MediaSource::TestPattern {
+                        pattern: "ball".into(),
+                    },
+                    LiveConfig::default(),
+                )
+            })
+            .collect();
+        let bad = LiveSession::start(
+            MediaSource::Uri("file:///C:/does/not/exist.mp4".into()),
+            LiveConfig::default(),
+        );
+        for s in &good {
+            assert_eq!(
+                wait_for(s, 10, |st| *st == SessionState::Playing),
+                SessionState::Playing
+            );
+        }
+        let st = wait_for(&bad, 10, |st| {
+            !matches!(st, SessionState::Idle | SessionState::Connecting)
+        });
+        assert!(!st.is_healthy(), "{st:?}");
+        assert!(good.iter().all(|s| s.state() == SessionState::Playing));
+    }
+}
