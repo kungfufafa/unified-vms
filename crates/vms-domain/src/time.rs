@@ -117,6 +117,24 @@ pub struct RecordingSpan {
     pub kind: RecordingKind,
 }
 
+/// Clickable timeline segments: `slices` equal steps across `range`, additionally split at
+/// every recording boundary so no segment straddles a recording edge or a gap.
+pub fn timeline_segments(range: TimeRange, spans: &[RecordingSpan], slices: u32) -> Vec<TimeRange> {
+    let total = range.duration().num_milliseconds();
+    let slices = i64::from(slices.max(1));
+    let mut points: Vec<DateTime<Utc>> = (0..=slices)
+        .map(|i| range.start + Duration::milliseconds(total * i / slices))
+        .chain(spans.iter().flat_map(|s| [s.range.start, s.range.end]))
+        .filter(|t| *t >= range.start && *t <= range.end)
+        .collect();
+    points.sort();
+    points.dedup();
+    points
+        .windows(2)
+        .filter_map(|w| TimeRange::new(w[0], w[1]).ok())
+        .collect()
+}
+
 /// Playback range for a timeline position: from `at` to the end of the recording that
 /// contains it, or the whole next recording when `at` falls in a gap. `spans` must be
 /// sorted by start, as returned by recording search.
@@ -187,5 +205,21 @@ mod tests {
         assert_eq!(seek_range(&spans, t(5)), TimeRange::new(t(5), t(10)).ok());
         assert_eq!(seek_range(&spans, t(15)), TimeRange::new(t(20), t(30)).ok());
         assert_eq!(seek_range(&spans, t(30)), None);
+    }
+
+    #[test]
+    fn timeline_segments_split_at_recording_edges() {
+        let t = |m: u32| Utc.with_ymd_and_hms(2026, 12, 5, 1, m, 0).unwrap();
+        let range = TimeRange::new(t(0), t(30)).unwrap();
+        let spans = [RecordingSpan {
+            range: TimeRange::new(t(7), t(13)).unwrap(),
+            kind: RecordingKind::Continuous,
+        }];
+        let segs = timeline_segments(range, &spans, 3);
+        let starts: Vec<_> = segs.iter().map(|s| s.start).collect();
+        assert_eq!(starts, vec![t(0), t(7), t(10), t(13), t(20)]);
+        assert_eq!(segs.last().map(|s| s.end), Some(t(30)));
+        // A click in the gap after the recording never replays it.
+        assert_eq!(seek_range(&spans, t(13)), None);
     }
 }

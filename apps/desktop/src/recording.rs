@@ -8,7 +8,7 @@ use crate::root::Root;
 use crate::theme::*;
 
 /// Timeline click resolution (1 h range → 18 s steps).
-const SEEK_SLICES: usize = 200;
+const SEEK_SLICES: u32 = 200;
 
 fn kind_color(k: RecordingKind) -> u32 {
     match k {
@@ -242,23 +242,27 @@ impl Root {
                             .bg(rgb(kind_color(s.kind)))
                     }))
                     // Click anywhere to seek; gaps jump to the next recording.
-                    .children((0..SEEK_SLICES).map(|i| {
-                        let at = r.start
-                            + chrono::Duration::milliseconds(
-                                r.duration().num_milliseconds() * i as i64 / SEEK_SLICES as i64,
-                            );
-                        div()
-                            .id(("seek", i))
-                            .absolute()
-                            .top_0()
-                            .h_full()
-                            .left(relative(i as f32 / SEEK_SLICES as f32))
-                            .w(relative(1.0 / SEEK_SLICES as f32))
-                            .cursor_pointer()
-                            .on_click(
-                                cx.listener(move |this, _, window, cx| this.seek(at, window, cx)),
-                            )
-                    }))
+                    .children(
+                        vms_domain::timeline_segments(r, &self.rec.spans, SEEK_SLICES)
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, seg)| {
+                                let at = seg.start;
+                                let left = (seg.start - r.start).num_milliseconds() as f32 / total;
+                                let width = seg.duration().num_milliseconds() as f32 / total;
+                                div()
+                                    .id(("seek", i))
+                                    .absolute()
+                                    .top_0()
+                                    .h_full()
+                                    .left(relative(left))
+                                    .w(relative(width))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.seek(at, window, cx)
+                                    }))
+                            }),
+                    )
             });
         panel
             .child(heading("RECORDINGS"))
