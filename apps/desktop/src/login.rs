@@ -108,6 +108,14 @@ impl Root {
         self.show_users = false;
         self.admin.users.clear();
         self.admin.edit = None;
+        self.admin.new_role = vms_domain::Role::Operator;
+        for i in [
+            &self.admin.new_name,
+            &self.admin.new_display,
+            &self.admin.new_pass,
+        ] {
+            i.update(cx, |t, cx| t.set_text("", cx));
+        }
         self.set_status("Signed out", false);
         cx.notify();
     }
