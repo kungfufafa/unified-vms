@@ -255,7 +255,20 @@ impl Root {
             .bg(rgb(PANEL))
             .border_l_1()
             .border_color(rgb(BORDER))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            // Shown on every panel view so a running export can always be cancelled.
+            .when(self.rec.export_cancel.is_some(), |d| {
+                d.child(
+                    button("cancel-export", "Cancel export").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if let Some(c) = &this.rec.export_cancel {
+                                c.store(true, Ordering::SeqCst);
+                            }
+                            cx.notify();
+                        },
+                    )),
+                )
+            });
         if self.show_users {
             return panel.child(self.render_users(cx));
         }
@@ -399,18 +412,6 @@ impl Root {
                             Some(m) => format!("from {}", fmt(m)),
                             None => "from span start".to_string(),
                         }),
-                )
-            })
-            .when(self.rec.export_cancel.is_some(), |d| {
-                d.child(
-                    button("cancel-export", "Cancel export").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            if let Some(c) = &this.rec.export_cancel {
-                                c.store(true, Ordering::SeqCst);
-                            }
-                            cx.notify();
-                        },
-                    )),
                 )
             })
             .when(tile.playback.is_some(), |d| {
