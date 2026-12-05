@@ -139,18 +139,20 @@ def macho_rpaths(path):
 def bundle_gstreamer_macos(contents):
     """Copies the plugins the client uses, the plugin scanner, gst-inspect/gst-launch and every
     GStreamer.framework library they need into Contents/Frameworks/GStreamer, rewritten to load
-    through @rpath so the app runs without GStreamer installed."""
+    through @rpath so the app runs without GStreamer installed. Directory names carry no dot:
+    codesign treats `gstreamer-1.0` as a nested bundle and refuses to seal the app."""
     exe = contents / "MacOS" / APP
     dest = contents / "Frameworks" / "GStreamer"
     rpath = {exe: "@executable_path/../Frameworks/GStreamer/lib"}
-    for sub, names, rel in (
-        ("lib/gstreamer-1.0", [f"libgst{p}.dylib" for p in MACOS_PLUGINS], "@loader_path/.."),
-        ("libexec/gstreamer-1.0", ["gst-plugin-scanner"], "@loader_path/../../lib"),
-        ("bin", MACOS_TOOLS, "@loader_path/../lib"),
+    for src, sub, names in (
+        ("lib/gstreamer-1.0", "plugins", [f"libgst{p}.dylib" for p in MACOS_PLUGINS]),
+        ("libexec/gstreamer-1.0", "libexec", ["gst-plugin-scanner"]),
+        ("bin", "bin", MACOS_TOOLS),
     ):
         (dest / sub).mkdir(parents=True, exist_ok=True)
         for n in names:
-            rpath[Path(shutil.copy2(GST_FRAMEWORK / sub / n, dest / sub / n))] = rel
+            copied = Path(shutil.copy2(GST_FRAMEWORK / src / n, dest / sub / n))
+            rpath[copied] = "@loader_path/../lib"
     (dest / "lib").mkdir(exist_ok=True)
     queue = list(rpath)
     while queue:

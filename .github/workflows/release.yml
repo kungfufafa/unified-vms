@@ -132,8 +132,8 @@ jobs:
           app="$(ls -d dist/*/"Unified VMS.app")"
           gst="$app/Contents/Frameworks/GStreamer"
           lipo -archs "$app/Contents/MacOS/unified-vms"
-          export GST_PLUGIN_SYSTEM_PATH_1_0="$gst/lib/gstreamer-1.0"
-          export GST_PLUGIN_SCANNER_1_0="$gst/libexec/gstreamer-1.0/gst-plugin-scanner"
+          export GST_PLUGIN_SYSTEM_PATH_1_0="$gst/plugins"
+          export GST_PLUGIN_SCANNER_1_0="$gst/libexec/gst-plugin-scanner"
           export GST_REGISTRY_1_0="$RUNNER_TEMP/gst-registry.bin"
           for e in rtspsrc uridecodebin rtph264depay rtph265depay h264parse h265parse mp4mux filesink videoconvert videoscale videorate appsink avdec_h264 avdec_h265 vtdec; do
             "$gst/bin/gst-inspect-1.0" --exists "$e" || { echo "::error::bundled GStreamer is missing $e"; exit 1; }

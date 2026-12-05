@@ -47,8 +47,8 @@ fn data_dir() -> PathBuf {
 }
 
 /// Points GStreamer at the runtime shipped with the release, unless the environment already
-/// chooses a plugin path: `../lib/gstreamer-1.0` next to `bin\unified-vms.exe` on Windows and
-/// `Contents/Frameworks/GStreamer` inside the macOS app bundle.
+/// chooses a plugin path: `..\lib\gstreamer-1.0` next to `bin\unified-vms.exe` on Windows and
+/// `Contents/Frameworks/GStreamer/plugins` inside the macOS app bundle.
 fn use_bundled_gstreamer(data_dir: &std::path::Path) {
     let Some(exe_dir) = std::env::current_exe()
         .ok()
@@ -56,21 +56,27 @@ fn use_bundled_gstreamer(data_dir: &std::path::Path) {
     else {
         return;
     };
-    let (prefix, scanner) = if cfg!(windows) {
-        (exe_dir.join(".."), "gst-plugin-scanner.exe")
-    } else if cfg!(target_os = "macos") {
+    let (plugins, scanner) = if cfg!(windows) {
+        let prefix = exe_dir.join("..");
         (
-            exe_dir.join("../Frameworks/GStreamer"),
-            "gst-plugin-scanner",
+            prefix.join("lib").join("gstreamer-1.0"),
+            prefix
+                .join("libexec")
+                .join("gstreamer-1.0")
+                .join("gst-plugin-scanner.exe"),
+        )
+    } else if cfg!(target_os = "macos") {
+        let prefix = exe_dir.join("../Frameworks/GStreamer");
+        (
+            prefix.join("plugins"),
+            prefix.join("libexec").join("gst-plugin-scanner"),
         )
     } else {
         return;
     };
-    let plugins = prefix.join("lib").join("gstreamer-1.0");
     if !plugins.is_dir() || std::env::var_os("GST_PLUGIN_SYSTEM_PATH_1_0").is_some() {
         return;
     }
-    let scanner = prefix.join("libexec").join("gstreamer-1.0").join(scanner);
     // SAFETY: called at the start of `main`, before any other thread exists.
     unsafe {
         std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", &plugins);
