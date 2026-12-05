@@ -10,6 +10,29 @@ use crate::theme::*;
 /// Timeline click resolution (1 h range → 18 s steps).
 const SEEK_SLICES: u32 = 200;
 
+/// Minimum painted marker width (fraction of the timeline) so short clips stay clickable.
+const MIN_MARKER: f32 = 0.004;
+
+/// Seek position for a click at `at`: real footage plays from `at`; the painted tail of a
+/// short marker plays its recording from the start; gaps fall through to `seek_range`.
+fn seek_target(
+    spans: &[RecordingSpan],
+    painted: &[RecordingSpan],
+    at: chrono::DateTime<Utc>,
+) -> chrono::DateTime<Utc> {
+    if spans
+        .iter()
+        .any(|s| s.range.start <= at && at < s.range.end)
+    {
+        return at;
+    }
+    spans
+        .iter()
+        .zip(painted)
+        .find(|(_, p)| p.range.start <= at && at < p.range.end)
+        .map_or(at, |(s, _)| s.range.start)
+}
+
 fn kind_color(k: RecordingKind) -> u32 {
     match k {
         RecordingKind::Continuous => ACCENT,
@@ -222,6 +245,20 @@ impl Root {
             .filter(|_| !self.rec.spans.is_empty())
             .map(|r| {
                 let total = r.duration().num_milliseconds().max(1) as f32;
+                let min_len = Duration::milliseconds((total * MIN_MARKER) as i64);
+                let painted: Vec<RecordingSpan> = self
+                    .rec
+                    .spans
+                    .iter()
+                    .map(|s| RecordingSpan {
+                        range: TimeRange::new(
+                            s.range.start,
+                            s.range.end.max(s.range.start + min_len),
+                        )
+                        .unwrap_or(s.range),
+                        ..*s
+                    })
+                    .collect();
                 div()
                     .h(px(28.))
                     .w_full()
@@ -231,7 +268,7 @@ impl Root {
                     .children(self.rec.spans.iter().enumerate().map(|(i, s)| {
                         let left = (s.range.start - r.start).num_milliseconds() as f32 / total;
                         let width =
-                            (s.range.duration().num_milliseconds() as f32 / total).max(0.004);
+                            (s.range.duration().num_milliseconds() as f32 / total).max(MIN_MARKER);
                         div()
                             .id(("span", i))
                             .absolute()
@@ -243,11 +280,11 @@ impl Root {
                     }))
                     // Click anywhere to seek; gaps jump to the next recording.
                     .children(
-                        vms_domain::timeline_segments(r, &self.rec.spans, SEEK_SLICES)
+                        vms_domain::timeline_segments(r, &painted, SEEK_SLICES)
                             .into_iter()
                             .enumerate()
                             .map(|(i, seg)| {
-                                let at = seg.start;
+                                let at = seek_target(&self.rec.spans, &painted, seg.start);
                                 let left = (seg.start - r.start).num_milliseconds() as f32 / total;
                                 let width = seg.duration().num_milliseconds() as f32 / total;
                                 div()
