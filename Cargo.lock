@@ -6679,6 +6679,8 @@ dependencies = [
  "parking_lot",
  "tracing",
  "vms-domain",
+ "vms-media",
+ "vms-recording",
  "vms-security",
  "vms-storage",
  "vms-vendors",

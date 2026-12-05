@@ -101,6 +101,45 @@ impl Root {
         }
     }
 
+    fn export(&mut self, span: RecordingSpan, cx: &mut Context<Self>) {
+        let Some((cid, _)) = self.tiles[self.selected].channel.clone() else {
+            return;
+        };
+        let dir = crate::data_dir().join("exports");
+        let app = self.app.clone();
+        self.set_status("Exporting…", false);
+        cx.spawn(async move |this, cx| {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let res = cx
+                .background_executor()
+                .spawn(async move { app.export_recording(&cid, span.range, &dir, &cancel) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                match res {
+                    Ok(j) if j.state == vms_storage::ExportState::Completed => root.set_status(
+                        format!(
+                            "Exported {} (sha256 {})",
+                            j.output_path.unwrap_or_default(),
+                            j.sha256.unwrap_or_default()
+                        ),
+                        false,
+                    ),
+                    Ok(j) => root.set_status(
+                        format!(
+                            "Export {}: {}",
+                            j.state.as_str(),
+                            j.error.unwrap_or_default()
+                        ),
+                        true,
+                    ),
+                    Err(e) => root.set_status(format!("Export failed: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn render_right(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = div()
             .id("right")
@@ -225,6 +264,10 @@ impl Root {
                     .child(button(("play", i), "Play").on_click(
                         cx.listener(move |this, _, window, cx| this.play(span, window, cx)),
                     ))
+                    .child(
+                        button(("export", i), "Export")
+                            .on_click(cx.listener(move |this, _, _, cx| this.export(span, cx))),
+                    )
             }))
     }
 }

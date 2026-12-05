@@ -407,6 +407,86 @@ impl AppService {
         Ok(d)
     }
 
+    /// Export a recording range to MP4 (PRD §4.8). Blocking; run it off the UI thread.
+    /// The returned job reports `Completed`, `Failed` or `Cancelled`.
+    pub fn export_recording(
+        &self,
+        id: &ChannelId,
+        range: TimeRange,
+        dir: &std::path::Path,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> VmsResult<vms_storage::ExportJob> {
+        use vms_storage::{ExportJob, ExportState};
+        let (user, channel, device) = self.channel_access(id, Action::Export)?;
+        let mut job = ExportJob::new(id.clone(), Some(user.id.clone()), range);
+        job.state = ExportState::Running;
+        self.db.lock().save_export_job(&job)?;
+        let adapter = adapter_for(device.vendor);
+        let result = self
+            .with_context(&device, |ctx| adapter.playback_stream(ctx, &channel, range))
+            .and_then(|d| {
+                let src = vms_media::MediaSource::Rtsp {
+                    uri: d.uri,
+                    username: d.username,
+                    password: d.password,
+                    prefer_tcp: d.prefer_tcp,
+                };
+                let name: String = channel
+                    .name
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                let start = range.start.format("%Y%m%dT%H%M%SZ");
+                let out = dir.join(format!("{name}_{start}_{}.mp4", job.id));
+                let meta = vms_recording::ExportMetadata {
+                    export_id: job.id.to_string(),
+                    channel_id: channel.id.to_string(),
+                    channel_name: channel.name.clone(),
+                    device_name: device.name.clone(),
+                    vendor: device.vendor.as_str().to_string(),
+                    range_start_utc: range.start.to_rfc3339(),
+                    range_end_utc: range.end.to_rfc3339(),
+                    exported_by: Some(user.username.clone()),
+                    exported_at_utc: Utc::now().to_rfc3339(),
+                    application: concat!("unified-vms ", env!("CARGO_PKG_VERSION")).to_string(),
+                };
+                let max = range.duration().to_std().unwrap_or_default()
+                    + std::time::Duration::from_secs(10);
+                vms_recording::export_clip(&src, &out, max, cancel, &meta)
+            });
+        job.finished_at = Some(Utc::now());
+        let (outcome, detail) = match result {
+            Ok(o) => {
+                job.state = ExportState::Completed;
+                job.output_path = Some(o.path.display().to_string());
+                job.sha256 = Some(o.sha256.clone());
+                job.bytes = Some(o.bytes);
+                (
+                    AuditOutcome::Success,
+                    format!("sha256={} bytes={}", o.sha256, o.bytes),
+                )
+            }
+            Err(VmsError::Cancelled) => {
+                job.state = ExportState::Cancelled;
+                (AuditOutcome::Failed, "cancelled".to_string())
+            }
+            Err(e) => {
+                job.state = ExportState::Failed;
+                job.error = Some(e.to_string());
+                (AuditOutcome::Failed, e.to_string())
+            }
+        };
+        self.db.lock().save_export_job(&job)?;
+        self.audit(
+            Some(&user),
+            "recording.export",
+            id.as_str(),
+            outcome,
+            &detail,
+        );
+        Ok(job)
+    }
+
     /// Save channel settings (name, area, RTSP path overrides).
     pub fn save_channel(&self, channel: &Channel) -> VmsResult<()> {
         let device = self.db.lock().device(&channel.device_id)?;
