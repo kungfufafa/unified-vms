@@ -75,7 +75,8 @@ pub(crate) fn parse_find_page(clock: &DeviceClock, body: &str) -> (usize, Vec<Re
         .and_then(|(_, v)| v.parse().ok())
         .unwrap_or(0);
     let mut spans = Vec::new();
-    for i in 0..found {
+    // Never trust the recorder's count beyond the page we asked for.
+    for i in 0..found.min(PAGE_SIZE) {
         let prefix = format!("items[{i}].");
         let field = |name: &str| {
             let key = format!("{prefix}{name}");
@@ -169,7 +170,8 @@ impl VendorAdapter for DahuaAdapter {
                 name: "Channel 1".into(),
             });
         }
-        let clock = ctx.clock();
+        // Measure against the raw device clock, not one already corrected by a stored offset.
+        let clock = DeviceClock::new(ctx.clock().tz, 0);
         let device_time = get("/cgi-bin/global.cgi?action=getCurrentTime")
             .ok()
             .and_then(|r| kv_get(&r.body, "result").and_then(|t| parse_local(&clock, t)));
