@@ -239,6 +239,10 @@ impl Render for Root {
         for t in &mut self.tiles {
             t.refresh(window);
         }
+        if self.screen == Screen::Main && self.app.current_user().is_none() {
+            self.logout(window, cx);
+            self.set_status("Session ended: account disabled or removed", true);
+        }
         if self.pending_restore && self.screen == Screen::Main {
             self.pending_restore = false;
             self.restore_last_view(window, cx);
