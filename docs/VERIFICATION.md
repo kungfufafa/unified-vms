@@ -34,3 +34,17 @@ dependency" notices for crates reserved for later milestones).
 - EZVIZ cloud (Open Platform) features: no AppKey/Secret.
 - GPU decode/render and the PRD 16-tile performance target: no NVIDIA driver installed.
 - Pilot gates G0–G2 (PRD §11) require hardware evidence.
+
+## Recording export (PR-04, part 1)
+
+| Check | Evidence | Status |
+|---|---|---|
+| RTSP H.264 → MP4 remux, no re-encode | `crates/vms-recording/tests/export.rs::exports_hashed_mp4_with_sidecar` (simulator source, `ftyp` header checked) | Verified (synthetic, Windows + Linux CI) |
+| SHA-256 of output matches sidecar JSON | same test | Verified |
+| Failed export leaves no `.partial`/output files | `unreachable_source_leaves_no_files` | Verified |
+| `Export` permission, job lifecycle persisted, audit `recording.export` | `vms-application` test `export_without_playback_capability_fails_and_is_persisted` | Verified (failure path) |
+| Interrupted exports marked failed on restart | `Database::fail_interrupted_exports` called at desktop startup | Implemented, storage-tested |
+| Export of real NVR/DVR playback (Dahua/Hikvision) | Needs hardware | **Blocked: no device** |
+
+Exports are written to `%LOCALAPPDATA%\UnifiedVMS\exports\` (or `$VMS_DATA_DIR/exports`) with a
+`<name>.json` sidecar holding the metadata, byte size and SHA-256. No credentials are written.
