@@ -25,7 +25,7 @@ impl Root {
                     .border_color(rgb(BORDER))
                     .child(div().text_xl().child("Unified VMS"))
                     .child(heading(if bootstrap {
-                        "Create the first administrator account"
+                        "Create the first account (IT / system owner)"
                     } else {
                         "Sign in"
                     }))

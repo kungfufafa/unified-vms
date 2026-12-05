@@ -86,7 +86,8 @@ impl AppService {
         password: &str,
     ) -> VmsResult<User> {
         validate_password_policy(password)?;
-        let user = User::new(username, display, Role::Administrator)?;
+        // The installer's account owns the system so it can later assign the system-owner role.
+        let user = User::new(username, display, Role::SystemOwner)?;
         let hash = hash_password(password)?;
         {
             // Check and insert under one lock so concurrent setups cannot both succeed.
@@ -1222,6 +1223,11 @@ mod tests {
     fn user_access_is_managed_with_guards_and_audit() {
         let svc = service();
         let (site, _) = add_device(&svc, Vendor::GenericRtsp);
+        assert_eq!(svc.current_user().unwrap().role, Role::SystemOwner);
+        let adm = User::new("adm", "Adm", Role::Administrator).unwrap();
+        svc.create_user(&adm, PW, &[]).unwrap();
+        svc.logout();
+        svc.login("adm", PW).unwrap();
         let mut op = User::new("op2", "Op", Role::Operator).unwrap();
         svc.create_user(&op, PW, &[]).unwrap();
         let owner = User::new("owner", "Owner", Role::SystemOwner).unwrap();
