@@ -185,7 +185,14 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        // The mask draws one '*' per byte; never land inside a multi-byte character.
+        let mut i = line
+            .closest_index_for_x(position.x - bounds.left())
+            .min(self.content.len());
+        while !self.content.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
