@@ -211,6 +211,9 @@ impl Root {
             .border_l_1()
             .border_color(rgb(BORDER))
             .overflow_y_scroll();
+        if self.show_users {
+            return panel.child(self.render_users(cx));
+        }
         if self.show_audit {
             return panel.child(heading("AUDIT LOG (newest first)")).children(
                 self.audit.iter().map(|e| {

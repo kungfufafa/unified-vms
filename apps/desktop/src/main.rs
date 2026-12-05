@@ -12,6 +12,7 @@ mod sidebar;
 mod text_input;
 mod theme;
 mod tile;
+mod users;
 
 use std::path::PathBuf;
 use std::sync::Arc;

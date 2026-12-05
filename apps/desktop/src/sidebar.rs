@@ -44,10 +44,19 @@ impl Root {
                 .on_click(cx.listener(move |this, _, window, cx| this.set_grid(g, window, cx)))
             }))
             .child(
+                toggle("users", "Users", self.show_users).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.toggle_users();
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
                 toggle("audit", "Audit", self.show_audit).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.show_audit = !this.show_audit;
                         if this.show_audit {
+                            this.show_users = false;
                             match this.app.audit_events(300) {
                                 Ok(a) => this.audit = a,
                                 Err(e) => {

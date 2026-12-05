@@ -105,6 +105,9 @@ impl Root {
         self.editor = None;
         self.pending_restore = false;
         self.show_audit = false;
+        self.show_users = false;
+        self.admin.users.clear();
+        self.admin.edit = None;
         self.set_status("Signed out", false);
         cx.notify();
     }
