@@ -52,3 +52,12 @@ dependency" notices for crates reserved for later milestones).
 
 Exports are written to `%LOCALAPPDATA%\UnifiedVMS\exports\` (or `$VMS_DATA_DIR/exports`) with a
 `<name>.json` sidecar holding the metadata, byte size and SHA-256. No credentials are written.
+
+## Locations, groups and layouts (PR-05, part 1)
+
+| Check | Evidence | Status |
+|---|---|---|
+| Renamed camera, group membership/order and the user's last grid survive an app restart (PRD §8.1 #2) | `vms-application` test `names_groups_and_last_view_survive_restart` (file-backed SQLite reopened) | Verified |
+| Groups: `ManageDevice` on the group's site to create/edit/delete; members hidden unless the user may see them | `layouts_and_groups_respect_grants` | Verified |
+| Layouts: shared (no owner) need `ManageDevice`; personal ones only their owner; ownership cannot be changed or taken over | same test; migration `0002_layout_owner.sql` | Verified |
+| Desktop: camera search, channel editor (label + main/sub RTSP path for generic RTSP), group create/add/remove/open, save/open/delete layouts, last view restored after sign-in | `apps/desktop/src/organize.rs`, `sidebar.rs` | Builds and launches; GUI flows not yet exercised |
