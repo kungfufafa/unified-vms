@@ -1,6 +1,6 @@
 # Verification log
 
-Environment: Windows Server 2022 VM, Rust 1.88, GStreamer 1.x MSVC x86_64, GPUI 0.2.2 rendering on
+Environment: Windows Server 2022 VM, Rust 1.100.1, GStreamer 1.28.9 MSVC x86_64, GPUI 0.2.2 rendering on
 "Microsoft Basic Render Driver" (an NVIDIA T4 is present but has no driver, so everything is CPU).
 No physical cameras, NVRs or DVRs are reachable from this VM.
 

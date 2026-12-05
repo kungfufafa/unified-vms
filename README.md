@@ -20,7 +20,7 @@ tools/vms-simulator   loopback RTSP server with synthetic cameras (optional Dige
 ```
 
 ## Build (Windows)
-1. Install Rust 1.88+ and GStreamer 1.24+ MSVC x86_64 **runtime and development** packages.
+1. Install Rust 1.92+ and GStreamer 1.24+ MSVC x86_64 **runtime and development** packages.
 2. Load the environment: `. scripts/env.ps1` (PowerShell) or `source scripts/env.sh` (Git Bash).
 3. `cargo build --release -p unified-vms`
 
