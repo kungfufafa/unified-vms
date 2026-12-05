@@ -63,3 +63,27 @@ Exports are written to `%LOCALAPPDATA%\UnifiedVMS\exports\` (or `$VMS_DATA_DIR/e
 | Desktop: camera search, channel editor (label + main/sub RTSP path for generic RTSP), group create/add/remove/open, save/open/delete layouts, last view restored after sign-in | `apps/desktop/src/organize.rs`, `sidebar.rs` | Builds and launches; GUI flows not yet exercised |
 | Users & permissions: list users, edit role / disabled / grants (replaces all), audited `user.update`; only a system owner can assign or edit system owners; admins cannot change their own role or disable themselves; usernames immutable | `vms-application` test `user_access_is_managed_with_guards_and_audit` | Verified |
 | Desktop Users panel: create user, role picker, disable, per-site Live/Rec/Export/PTZ grants | `apps/desktop/src/users.rs` | Builds and launches; GUI flows not yet exercised |
+
+## Desktop GUI run against `vms-simulator` (Windows, synthetic only)
+
+Driven by hand at `e602adb` with a fresh `VMS_DATA_DIR`. This is not hardware evidence.
+
+| Check | Status |
+|---|---|
+| First run creates a System Owner; sign-in | Passed |
+| 4 live synthetic tiles; 1/4/9 grid; live/connecting/offline counters (auth failure on one source → 1 offline) | Passed |
+| Camera search; rename; `?token=` and `;password=` paths rejected; valid path change restarts the tile | Passed |
+| Groups create/add/remove/open in order/delete; layouts personal + shared save/open/delete; `Last view` name rejected | Passed |
+| Relaunch restores last grid, camera name and group order | Passed |
+| Live-only Operator: sees only the granted site, no Users panel, cannot write groups/shared layouts; admin cannot disable self or change own role | Passed |
+| Recording search shows two spans and a gap; span click plays from that time; gap click plays from the next span | Passed (requested times checked in the audit log) |
+| Export | **Failed**: the Export button captured the whole span (up to 6 h) in real time, so no MP4 finished |
+| Other findings | One click logged two playback events; playback tiles counted as live; stale `Last view` error after a valid save; unsaved group/layout names kept after sign-out |
+
+Fixes in the follow-up PR, not yet re-run in the GUI:
+
+- Export takes a marked clip: start = last seek/play time inside the span (else span start), length 30 s / 1 m / 5 m / 15 m, clamped to the span. One export at a time, with **Cancel export**. Desktop unit test `clip_starts_at_mark_inside_span_and_is_clamped`.
+- The application rejects exports longer than `MAX_EXPORT` (1 h) before starting (`export_longer_than_cap_is_rejected_before_starting`).
+- Timeline slices stop click propagation, so one click opens one playback.
+- Top bar counts playback tiles separately (`N playback`).
+- Successful group/layout saves replace the status message; sign-out clears search, group/layout names, the shared toggle and recording state, and cancels a running export.

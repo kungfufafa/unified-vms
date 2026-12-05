@@ -17,9 +17,10 @@ impl Root {
     /// Health counters for the cameras on screen (PRD dashboard).
     fn render_health(&self) -> Div {
         use vms_domain::SessionState as S;
-        let (mut live, mut waiting, mut offline) = (0, 0, 0);
+        let (mut live, mut playback, mut waiting, mut offline) = (0, 0, 0, 0);
         for t in self.tiles.iter().filter(|t| t.channel.is_some()) {
             match t.state() {
+                S::Playing | S::Paused if t.playback.is_some() => playback += 1,
                 S::Playing | S::Paused => live += 1,
                 S::Offline { .. } => offline += 1,
                 S::Idle => {}
@@ -35,6 +36,13 @@ impl Root {
                     .text_color(rgb(0x22c55e))
                     .child(format!("{live} live")),
             )
+            .when(playback > 0, |d| {
+                d.child(
+                    div()
+                        .text_color(rgb(0x60a5fa))
+                        .child(format!("{playback} playback")),
+                )
+            })
             .child(
                 div()
                     .text_color(rgb(0xeab308))
