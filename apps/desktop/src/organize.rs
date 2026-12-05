@@ -184,7 +184,7 @@ impl Root {
         cx.notify();
     }
 
-    fn save_editor(&mut self, cx: &mut Context<Self>) {
+    fn save_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ed) = &self.editor else { return };
         let mut ch = ed.channel.clone();
         ch.name = text(&ed.name, cx);
@@ -193,15 +193,21 @@ impl Root {
         ch.sub_path_override = opt(text(&ed.sub_path, cx));
         match self.app.save_channel(&ch) {
             Ok(()) => {
-                for t in &mut self.tiles {
-                    if let Some((id, n)) = &mut t.channel
-                        && *id == ch.id
-                    {
-                        *n = ch.name.clone();
-                    }
-                }
                 self.editor = None;
                 self.reload();
+                // Reopen live tiles so a changed stream path takes effect.
+                for i in 0..self.tiles.len() {
+                    let Some((id, n)) = &mut self.tiles[i].channel else {
+                        continue;
+                    };
+                    if *id != ch.id {
+                        continue;
+                    }
+                    *n = ch.name.clone();
+                    if self.tiles[i].playback.is_none() {
+                        self.open_live(i, &ch, window, cx);
+                    }
+                }
                 self.set_status(format!("Saved camera \"{}\"", ch.name), false);
             }
             Err(e) => self.set_status(e.to_string(), true),
@@ -231,10 +237,9 @@ impl Root {
                     div()
                         .flex()
                         .gap_2()
-                        .child(
-                            primary("save-ch", "Save")
-                                .on_click(cx.listener(|this, _, _, cx| this.save_editor(cx))),
-                        )
+                        .child(primary("save-ch", "Save").on_click(
+                            cx.listener(|this, _, window, cx| this.save_editor(window, cx)),
+                        ))
                         .child(button("cancel-ch", "Cancel").on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.editor = None;
