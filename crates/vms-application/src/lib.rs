@@ -75,16 +75,19 @@ impl AppService {
         display: &str,
         password: &str,
     ) -> VmsResult<User> {
-        if !self.needs_bootstrap()? {
-            return Err(VmsError::Validation(
-                "an administrator already exists".into(),
-            ));
-        }
         validate_password_policy(password)?;
         let user = User::new(username, display, Role::Administrator)?;
-        self.db
-            .lock()
-            .insert_user(&user, &hash_password(password)?)?;
+        let hash = hash_password(password)?;
+        {
+            // Check and insert under one lock so concurrent setups cannot both succeed.
+            let db = self.db.lock();
+            if db.user_count()? != 0 {
+                return Err(VmsError::Validation(
+                    "an administrator already exists".into(),
+                ));
+            }
+            db.insert_user(&user, &hash)?;
+        }
         self.audit(
             Some(&user),
             "user.bootstrap",
@@ -100,11 +103,17 @@ impl AppService {
         let ok = stored
             .as_ref()
             .is_some_and(|s| !s.user.disabled && verify_password(password, &s.password_hash));
+        // Unknown names are not recorded: they are often passwords typed into the wrong field.
+        let target = if stored.is_some() {
+            username.trim()
+        } else {
+            "<unknown user>"
+        };
         let Some(stored) = stored.filter(|_| ok) else {
             self.audit(
                 None,
                 "auth.login",
-                username.trim(),
+                target,
                 AuditOutcome::Failed,
                 "invalid credentials or disabled",
             );
@@ -186,8 +195,29 @@ impl AppService {
         self.db.lock().audit_events(limit)
     }
 
+    /// True when the signed-in user may view live video somewhere in `site`.
+    fn can_view_site(&self, site: &SiteId) -> VmsResult<bool> {
+        let guard = self.session.read();
+        let s = guard.as_ref().ok_or(VmsError::Unauthenticated)?;
+        let target = AccessTarget::site(site.clone());
+        Ok([
+            Action::ViewLive,
+            Action::ViewRecording,
+            Action::ManageDevice,
+        ]
+        .into_iter()
+        .any(|a| vms_domain::is_allowed(&s.user, &s.grants, a, &target)))
+    }
+
     pub fn sites(&self) -> VmsResult<Vec<Site>> {
-        self.db.lock().sites()
+        let sites = self.db.lock().sites()?;
+        let mut out = Vec::with_capacity(sites.len());
+        for s in sites {
+            if self.can_view_site(&s.id)? {
+                out.push(s);
+            }
+        }
+        Ok(out)
     }
 
     pub fn save_site(&self, site: &Site) -> VmsResult<()> {
@@ -205,7 +235,14 @@ impl AppService {
     }
 
     pub fn devices(&self, site: Option<&SiteId>) -> VmsResult<Vec<Device>> {
-        self.db.lock().devices(site)
+        let devices = self.db.lock().devices(site)?;
+        let mut out = Vec::with_capacity(devices.len());
+        for d in devices {
+            if self.can_view_site(&d.site_id)? {
+                out.push(d);
+            }
+        }
+        Ok(out)
     }
 
     /// Save a device and (optionally) replace its credential in the OS secret store.
@@ -219,12 +256,18 @@ impl AppService {
             &AccessTarget::site(device.site_id.clone()),
         )?;
         device.validate()?;
+        let existed = self.db.lock().device(&device.id).is_ok();
+        let key = CredentialRef::for_device(&device.id);
         if let Some(cred) = credential {
-            let key = CredentialRef::for_device(&device.id);
             self.secrets.put(&key, cred)?;
-            device.credential_ref = Some(key);
+            device.credential_ref = Some(key.clone());
         }
-        self.db.lock().upsert_device(device)?;
+        if let Err(e) = self.db.lock().upsert_device(device) {
+            if credential.is_some() && !existed {
+                let _ = self.secrets.delete(&key);
+            }
+            return Err(e);
+        }
         let detail = format!(
             "vendor={} host={} credential_updated={}",
             device.vendor.as_str(),
@@ -336,6 +379,13 @@ impl AppService {
     }
 
     pub fn channels(&self, device: &DeviceId) -> VmsResult<Vec<Channel>> {
+        let site = self.db.lock().device(device)?.site_id;
+        if !self.can_view_site(&site)? {
+            return Err(VmsError::PermissionDenied {
+                action: Action::ViewLive,
+                target: device.to_string(),
+            });
+        }
         self.db.lock().channels(device)
     }
 
