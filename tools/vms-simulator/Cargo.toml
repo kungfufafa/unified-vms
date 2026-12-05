@@ -1,0 +1,26 @@
+[package]
+name = "vms-simulator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gstreamer.workspace = true
+gstreamer-rtsp.workspace = true
+gstreamer-rtsp-server.workspace = true
+chrono.workspace = true
+md-5.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+vms-domain.workspace = true
+vms-media.workspace = true
+vms-security.workspace = true
+vms-application.workspace = true
+vms-storage.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

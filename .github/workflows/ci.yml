@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  core:
+    name: fmt / clippy / test (core crates, Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install GStreamer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstrtspserver-1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-x gstreamer1.0-tools
+      - name: Check GStreamer elements used by the simulator and export
+        run: |
+          for e in clockoverlay videotestsrc x264enc rtph264pay rtspsrc rtph264depay h264parse mp4mux filesink; do
+            gst-inspect-1.0 --exists "$e" || { echo "missing GStreamer element: $e"; exit 1; }
+          done
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      # The GPUI desktop app is built in the Windows job; the pilot OS is Windows.
+      - run: cargo clippy --workspace --exclude unified-vms --all-targets
+      - run: cargo test --workspace --exclude unified-vms
+
+  desktop:
+    name: build desktop (Windows)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install GStreamer
+        shell: pwsh
+        run: |
+          choco install -y --no-progress gstreamer gstreamer-devel pkgconfiglite
+          $root = Get-ChildItem -Directory C:\gstreamer\1.0, 'C:\Program Files\gstreamer\1.0' -ErrorAction SilentlyContinue |
+            Where-Object Name -eq 'msvc_x86_64' | Select-Object -First 1
+          "GSTREAMER_1_0_ROOT_MSVC_X86_64=$($root.FullName)\" >> $env:GITHUB_ENV
+          "PKG_CONFIG_PATH=$($root.FullName)\lib\pkgconfig" >> $env:GITHUB_ENV
+          "$($root.FullName)\bin" >> $env:GITHUB_PATH
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p unified-vms --all-targets
+      - run: cargo test -p vms-security -p vms-media

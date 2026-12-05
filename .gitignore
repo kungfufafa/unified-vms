@@ -1,0 +1,7 @@
+/target
+*.sqlite3
+*.sqlite3-*
+/data/
+/exports/
+/snapshots/
+*.log

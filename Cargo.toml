@@ -1,0 +1,89 @@
+[workspace]
+resolver = "3"
+members = [
+    "apps/desktop",
+    "crates/vms-domain",
+    "crates/vms-application",
+    "crates/vms-vendors",
+    "crates/vms-media",
+    "crates/vms-recording",
+    "crates/vms-storage",
+    "crates/vms-security",
+    "crates/vms-diagnostics",
+    "tools/vms-simulator",
+]
+default-members = [
+    "crates/vms-domain",
+    "crates/vms-application",
+    "crates/vms-vendors",
+    "crates/vms-media",
+    "crates/vms-recording",
+    "crates/vms-storage",
+    "crates/vms-security",
+    "crates/vms-diagnostics",
+    "tools/vms-simulator",
+    "apps/desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "UNLICENSED"
+publish = false
+
+[workspace.dependencies]
+vms-domain = { path = "crates/vms-domain" }
+vms-application = { path = "crates/vms-application" }
+vms-vendors = { path = "crates/vms-vendors" }
+vms-media = { path = "crates/vms-media" }
+vms-recording = { path = "crates/vms-recording" }
+vms-storage = { path = "crates/vms-storage" }
+vms-security = { path = "crates/vms-security" }
+vms-diagnostics = { path = "crates/vms-diagnostics" }
+
+# GPUI is pre-1.0: pin the exact tested release (ADR-002).
+gpui = "=0.2.2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+gstreamer-rtsp = "0.25"
+gstreamer-rtsp-server = "0.25"
+rusqlite = { version = "0.43", features = ["bundled"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+chrono-tz = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+argon2 = { version = "0.5", features = ["std"] }
+sha2 = "0.10"
+md-5 = "0.10"
+hex = "0.4"
+rand = "0.8"
+ureq = "3"
+tiny_http = "0.12"
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+parking_lot = "0.12"
+zeroize = { version = "1", features = ["derive"] }
+tempfile = "3"
+anyhow = "1"
+windows-sys = { version = "0.61", features = ["Win32_Security_Credentials", "Win32_Foundation"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
