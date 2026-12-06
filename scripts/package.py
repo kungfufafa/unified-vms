@@ -3,7 +3,7 @@
 Usage: python scripts/package.py --version v0.1.0 [--target-dir target] [--out dist]
 
 Windows: a portable zip with the GStreamer runtime and the plugins the client uses.
-macOS:   a zipped `Unified VMS.app` that uses Homebrew's GStreamer.
+macOS:   a .dmg with a universal `Unified VMS.app` that bundles the official GStreamer framework.
 Linux:   a tar.gz with the binary; GStreamer comes from the distribution.
 """
 
@@ -29,6 +29,10 @@ WINDOWS_PLUGINS = [
     "videorate",
 ]
 WINDOWS_TOOLS = ["gst-inspect-1.0.exe", "gst-launch-1.0.exe"]
+# The official GStreamer.framework ships VideoToolbox (`applemedia`) in place of D3D/NVCODEC.
+MACOS_PLUGINS = [p for p in WINDOWS_PLUGINS if p not in ("d3d11", "d3d12", "nvcodec")] + ["applemedia"]
+MACOS_TOOLS = ["gst-inspect-1.0", "gst-launch-1.0"]
+GST_FRAMEWORK = Path("/Library/Frameworks/GStreamer.framework/Versions/1.0")
 # Visual C++ runtime DLLs may be redistributed app-locally.
 VC_RUNTIME = {"vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll"}
 
@@ -112,9 +116,83 @@ def package_windows(version, target, out):
     return archive
 
 
+def run(*cmd):
+    r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit(f"{' '.join(map(str, cmd))} failed ({r.returncode}):\n{r.stdout}{r.stderr}")
+    return r.stdout
+
+
+def macho_deps(path):
+    """Install names `path` links against (all architectures), without its own id."""
+    lines = run("otool", "-L", path).splitlines()
+    deps = {l.strip().split(" (compatibility")[0] for l in lines if l.startswith("	")}
+    own = {l.strip() for l in run("otool", "-D", path).splitlines()[1:] if not l.endswith(":")}
+    return deps - own
+
+
+def macho_rpaths(path):
+    lines = [l.strip() for l in run("otool", "-l", path).splitlines()]
+    return {lines[i + 2].split()[1] for i, l in enumerate(lines) if l == "cmd LC_RPATH"}
+
+
+def bundle_gstreamer_macos(contents):
+    """Copies the plugins the client uses, the plugin scanner, gst-inspect/gst-launch and every
+    GStreamer.framework library they need into Contents/Frameworks/GStreamer, rewritten to load
+    through @rpath so the app runs without GStreamer installed. Directory names carry no dot:
+    codesign treats `gstreamer-1.0` as a nested bundle and refuses to seal the app."""
+    exe = contents / "MacOS" / APP
+    dest = contents / "Frameworks" / "GStreamer"
+    rpath = {exe: "@executable_path/../Frameworks/GStreamer/lib"}
+    for src, sub, names in (
+        ("lib/gstreamer-1.0", "plugins", [f"libgst{p}.dylib" for p in MACOS_PLUGINS]),
+        ("libexec/gstreamer-1.0", "libexec", ["gst-plugin-scanner"]),
+        ("bin", "bin", MACOS_TOOLS),
+    ):
+        (dest / sub).mkdir(parents=True, exist_ok=True)
+        for n in names:
+            copied = Path(shutil.copy2(GST_FRAMEWORK / src / n, dest / sub / n))
+            rpath[copied] = "@loader_path/../lib"
+    (dest / "lib").mkdir(exist_ok=True)
+    queue = list(rpath)
+    while queue:
+        f = queue.pop()
+        for dep in macho_deps(f):
+            if dep.startswith(("/usr/lib/", "/System/")):
+                continue
+            if not (dep.startswith("@rpath/") or "/GStreamer.framework/" in dep):
+                raise SystemExit(f"{f.name} links outside GStreamer.framework: {dep}")
+            name = Path(dep).name
+            if dep != f"@rpath/{name}":
+                run("install_name_tool", "-change", dep, f"@rpath/{name}", f)
+            lib = dest / "lib" / name
+            if lib not in rpath:
+                shutil.copy2(GST_FRAMEWORK / "lib" / name, lib)
+                os.chmod(lib, 0o755)
+                run("install_name_tool", "-id", f"@rpath/{name}", lib)
+                rpath[lib] = "@loader_path"
+                queue.append(lib)
+    for f, rel in rpath.items():
+        existing = macho_rpaths(f)
+        for old in existing - {rel}:
+            run("install_name_tool", "-delete_rpath", old, f)
+        if rel not in existing:
+            run("install_name_tool", "-add_rpath", rel, f)
+    return [f for f in rpath if f != exe]
+
+
+def codesign(path, identity):
+    args = ["codesign", "--force", "--sign", identity]
+    if identity != "-":
+        args += ["--options", "runtime", "--timestamp"]
+    run(*args, path)
+
+
 def package_macos(version, target, out):
-    arch = "arm64" if platform.machine() == "arm64" else "x86_64"
-    stage = out / f"{APP}-{version}-macos-{arch}"
+    """Universal `Unified VMS.app` in a .dmg. Signed with MACOS_SIGN_IDENTITY (a Developer ID
+    in the release workflow), otherwise ad-hoc."""
+    identity = os.environ.get("MACOS_SIGN_IDENTITY") or "-"
+    stage = out / f"{APP}-{version}-macos-universal"
     shutil.rmtree(stage, ignore_errors=True)
     app = stage / "Unified VMS.app" / "Contents"
     (app / "MacOS").mkdir(parents=True)
@@ -123,12 +201,21 @@ def package_macos(version, target, out):
     shutil.copy2(ROOT / "packaging" / "icons" / f"{APP}.icns", app / "Resources" / f"{APP}.icns")
     plist = (ROOT / "packaging" / "Info.plist").read_text(encoding="utf-8")
     (app / "Info.plist").write_text(plist.replace("@VERSION@", version.lstrip("v")), encoding="utf-8")
-    subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app.parent)], check=True)
+    nested = bundle_gstreamer_macos(app)
+    # Extended attributes copied from the installed framework break the code signature seal.
+    run("xattr", "-cr", app.parent)
+    for f in nested:
+        codesign(f, identity)
+    codesign(app.parent, identity)
+    run("codesign", "--verify", "--deep", "--strict", app.parent)
     shutil.copy2(ROOT / "packaging" / "README-macos.txt", stage / "README.txt")
-    archive = out / f"{stage.name}.zip"
-    archive.unlink(missing_ok=True)
-    subprocess.run(["ditto", "-c", "-k", "--keepParent", str(stage), str(archive)], check=True)
-    return archive
+    (stage / "Applications").symlink_to("/Applications")
+    image = out / f"{stage.name}.dmg"
+    image.unlink(missing_ok=True)
+    run("hdiutil", "create", "-volname", "Unified VMS", "-srcfolder", stage, "-format", "UDZO", "-ov", image)
+    if identity != "-":
+        codesign(image, identity)
+    return image
 
 
 def package_linux(version, target, out):
