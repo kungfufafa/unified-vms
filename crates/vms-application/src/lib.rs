@@ -3,7 +3,17 @@
 //! Every operation authenticates, authorizes (deny by default), and writes an audit event
 //! for security-relevant outcomes. Device credentials go to the OS secret store; SQLite only
 //! keeps the opaque [`CredentialRef`].
+//!
+//! Locks: never hold the database lock while talking to a device, to the OS password store
+//! or while hashing a password, and take them in the order `device_passwords`,
+//! `session_checked`, `session`, `db`. `audit` locks the database itself, so it is never
+//! called with the database guard held (the locks are not re-entrant).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+mod devices;
+mod setup;
+#[cfg(test)]
+mod test_support;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,10 +22,24 @@ use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
 use vms_domain::*;
 use vms_security::{
-    DeviceCredential, SecretStore, hash_password, validate_password_policy, verify_password,
+    SecretStore, hash_password, redact_text, validate_password_policy, verify_password,
 };
 use vms_storage::{AuditEvent, AuditOutcome, Database, NewAuditEvent};
-use vms_vendors::{DeviceContext, HttpClient, ProbeResult, StreamDescriptor, adapter_for};
+use vms_vendors::{DeviceContext, HttpClient, StreamDescriptor, adapter_for};
+
+pub use devices::CredentialChange;
+pub use setup::{
+    AccountOutcome, AccountRow, AddressChange, DeviceRow, ExportOptions, ExportResult,
+    ImportOptions, ImportReport, MAX_SETUP_FILE_BYTES, OpenedSetup, RenamedSite, RowKind,
+    SetupCounts, SetupPreview, SetupSummary, SiteCollision, SkippedRow,
+};
+pub use vms_domain::{DeviceProblem, LAST_VIEW, normalize_timezone};
+pub use vms_security::{
+    DeviceCredential, SecretString, canonical_passphrase, generate_passphrase,
+    looks_like_setup_file, validate_setup_passphrase,
+};
+pub use vms_storage::{Counts, DeviceAddress, DroppedRefs, ImportStats, PasswordPlan, SkipReason};
+pub use vms_vendors::{ProbeResult, ProbedChannel, RtspStatus};
 
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -23,11 +47,8 @@ pub struct Session {
     pub grants: Vec<Grant>,
 }
 
-/// Name of the per-user auto-saved live view.
 /// Longest clip one export may capture (PRD §8 resource caps); RTSP capture runs in real time.
 pub const MAX_EXPORT: chrono::Duration = chrono::Duration::hours(1);
-
-pub const LAST_VIEW: &str = "Last view";
 
 pub struct AppService {
     db: Mutex<Database>,
@@ -36,6 +57,12 @@ pub struct AppService {
     session: RwLock<Option<Session>>,
     /// When the session's account and grants were last re-read; `None` forces a re-read.
     session_checked: Mutex<Option<Instant>>,
+    /// Held by everything that saves, puts back or deletes device passwords (setup imports,
+    /// adding, saving, editing and removing devices), from reading or saving a password
+    /// through the database write to putting a password back or deleting it. So none of
+    /// them puts back or deletes a password another one just saved, and imports run one at
+    /// a time.
+    device_passwords: Mutex<()>,
 }
 
 /// How long a sign-in may run on cached grants before revocations are picked up.
@@ -54,6 +81,7 @@ impl AppService {
             http: HttpClient::new(vms_vendors::DEFAULT_HTTP_TIMEOUT),
             session: RwLock::new(None),
             session_checked: Mutex::new(None),
+            device_passwords: Mutex::new(()),
         }
     }
 
@@ -138,17 +166,20 @@ impl AppService {
             );
             return Err(VmsError::Unauthenticated);
         };
-        let grants = self.db.lock().grants(&stored.user.id)?;
-        let session = Session {
-            user: stored.user,
-            grants,
-        };
+        self.start_session(stored.user, "")
+    }
+
+    /// Signs `user` in: reads its grants, audits "auth.login" with `detail` and makes it the
+    /// session.
+    fn start_session(&self, user: User, detail: &str) -> VmsResult<Session> {
+        let grants = self.db.lock().grants(&user.id)?;
+        let session = Session { user, grants };
         self.audit(
             Some(&session.user),
             "auth.login",
             "system",
             AuditOutcome::Success,
-            "",
+            detail,
         );
         *self.session.write() = Some(session.clone());
         *self.session_checked.lock() = Some(Instant::now());
@@ -347,8 +378,18 @@ impl AppService {
         .any(|a| vms_domain::is_allowed(&s.user, &s.grants, a, target)))
     }
 
-    /// Whether `action` is allowed on channel `id`, without auditing a denial.
-    pub fn authorize_quiet(&self, id: &ChannelId, action: Action) -> bool {
+    /// Whether the signed-in user may do `action` everywhere (on the global target), for
+    /// showing or hiding controls. A denial isn't audited; `false` without a session.
+    pub fn can(&self, action: Action) -> bool {
+        self.refresh_session();
+        self.session.read().as_ref().is_some_and(|s| {
+            vms_domain::is_allowed(&s.user, &s.grants, action, &AccessTarget::global())
+        })
+    }
+
+    /// Whether `action` is allowed on channel `id`, without auditing a denial. `false` for a
+    /// channel that doesn't exist or without a session.
+    pub fn can_on_channel(&self, id: &ChannelId, action: Action) -> bool {
         let site = {
             let db = self.db.lock();
             db.channel(id).and_then(|c| db.device(&c.device_id))
@@ -424,12 +465,18 @@ impl AppService {
         Ok(out)
     }
 
-    /// Save a device and (optionally) replace its credential in the OS secret store.
+    /// Save a device as given and (optionally) replace its credential in the OS secret store.
+    ///
+    /// Prefer [`AppService::add_device`] and [`AppService::update_device`]: they keep a saved
+    /// password to the address it was saved for and write a device together with its
+    /// cameras. Here the caller's `credential_ref` is stored as it is (only the device's own
+    /// reference is ever used to read a password).
     pub fn save_device(
         &self,
         device: &mut Device,
         credential: Option<&DeviceCredential>,
     ) -> VmsResult<()> {
+        let _passwords = self.device_passwords.lock();
         let user = self.authorize(
             Action::ManageDevice,
             &AccessTarget::site(device.site_id.clone()),
@@ -463,98 +510,83 @@ impl AppService {
         Ok(())
     }
 
-    pub fn delete_device(&self, id: &DeviceId) -> VmsResult<()> {
-        let device = self.db.lock().device(id)?;
-        let user = self.authorize(
-            Action::ManageDevice,
-            &AccessTarget::site(device.site_id.clone()),
-        )?;
-        self.db.lock().delete_device(id)?;
-        if let Some(key) = &device.credential_ref {
-            self.secrets.delete(key)?;
-        }
-        self.audit(
-            Some(&user),
-            "device.delete",
-            id.as_str(),
-            AuditOutcome::Success,
-            &device.name,
-        );
-        Ok(())
-    }
-
+    /// Runs `f` with the device's saved password and its saved cameras, so a probe tries
+    /// stream paths known to work first. The password rules of
+    /// [`AppService::saved_credential`] apply before anything is sent. When `f` fails because
+    /// the device refused the password (or locked the account), video stops sending it too
+    /// (see [`vms_media::note_rejection`]).
     fn with_context<T>(
         &self,
         device: &Device,
         f: impl FnOnce(&DeviceContext) -> VmsResult<T>,
     ) -> VmsResult<T> {
-        let cred = match &device.credential_ref {
-            Some(key) => self.secrets.get(key)?,
-            None => None,
-        };
-        let ctx = DeviceContext {
-            device,
-            credential: cred.as_ref(),
-            http: &self.http,
-        };
-        f(&ctx)
+        self.context_call(device, false, f)
     }
 
-    /// Probe a device, persist identity, clock offset, channels and capability evidence.
-    pub fn probe_device(&self, id: &DeviceId) -> VmsResult<ProbeResult> {
-        let mut device = self.db.lock().device(id)?;
-        let user = self.authorize(
-            Action::ManageDevice,
-            &AccessTarget::site(device.site_id.clone()),
-        )?;
-        let adapter = adapter_for(device.vendor);
-        let result = match self.with_context(&device, |ctx| adapter.probe(ctx)) {
-            Ok(r) => r,
-            Err(e) => {
-                self.audit(
-                    Some(&user),
-                    "device.probe",
-                    id.as_str(),
-                    AuditOutcome::Failed,
-                    &e.to_string(),
-                );
-                return Err(e);
-            }
-        };
-        device.kind = result.kind;
-        device.model = result.model.clone().or(device.model);
-        device.firmware = result.firmware.clone().or(device.firmware);
-        device.serial = result.serial.clone().or(device.serial);
-        device.clock_offset_ms = result.clock_offset_ms().or(device.clock_offset_ms);
-        device.last_probed_at = Some(result.probed_at);
-        let mut db = self.db.lock();
-        db.upsert_device(&device)?;
-        let existing = db.channels(id)?;
-        for pc in &result.channels {
-            let mut ch = match existing.iter().find(|c| c.index == pc.index) {
-                Some(c) => c.clone(),
-                None => Channel::new(id.clone(), pc.index, &pc.name)?,
-            };
-            if ch.name.trim().is_empty() {
-                ch.name = pc.name.clone();
-            }
-            db.upsert_channel(&ch)?;
+    /// [`AppService::with_context`] for a call that sends the saved password to the device and
+    /// isn't a connection check: a password the device refused before (in video, a check or
+    /// another call) fails at once without being sent, until a connection check passes or the
+    /// password changes (see [`vms_media::clear_rejections`]).
+    fn with_unrefused_context<T>(
+        &self,
+        device: &Device,
+        f: impl FnOnce(&DeviceContext) -> VmsResult<T>,
+    ) -> VmsResult<T> {
+        self.context_call(device, true, f)
+    }
+
+    fn context_call<T>(
+        &self,
+        device: &Device,
+        skip_refused: bool,
+        f: impl FnOnce(&DeviceContext) -> VmsResult<T>,
+    ) -> VmsResult<T> {
+        let credential = self.saved_credential(device)?;
+        if skip_refused
+            && let Some(credential) = &credential
+            && vms_media::is_rejected(
+                &device.host,
+                device.rtsp_port,
+                &credential.username,
+                credential.password.expose(),
+            )
+        {
+            let refusal = vms_media::AuthRefusal::Rejected;
+            return Err(VmsError::device(refusal.problem(), refusal.detail()));
         }
-        db.replace_capabilities(id, &result.capabilities)?;
-        drop(db);
-        let detail = format!(
-            "kind={} channels={}",
-            result.kind.as_str(),
-            result.channels.len()
-        );
-        self.audit(
-            Some(&user),
-            "device.probe",
-            id.as_str(),
-            AuditOutcome::Success,
-            &detail,
-        );
-        Ok(result)
+        let channels = self.db.lock().channels(&device.id)?;
+        let ctx =
+            DeviceContext::new(device, credential.as_ref(), &self.http).with_channels(&channels);
+        let result = f(&ctx);
+        if let (Err(e), Some(credential)) = (&result, &credential)
+            && refused_sign_in(e)
+        {
+            note_refused(device, credential);
+        }
+        result
+    }
+
+    /// The password saved for `device`, read from the OS password store.
+    ///
+    /// Only the device's own entry ([`CredentialRef::for_device`]) is ever read. A Hikvision,
+    /// Dahua or EZVIZ device without a reference, a reference that isn't its own, and an
+    /// entry missing from the store are `Device{PasswordMissing}`; a store that can't be read
+    /// is `Device{SecretStoreUnavailable}`. A Generic RTSP device may have no password
+    /// (`Ok(None)`). Never call it with the database lock held.
+    fn saved_credential(&self, device: &Device) -> VmsResult<Option<DeviceCredential>> {
+        let own = CredentialRef::for_device(&device.id);
+        let missing = |detail: &str| VmsError::device(DeviceProblem::PasswordMissing, detail);
+        match &device.credential_ref {
+            None if device.vendor == Vendor::GenericRtsp => Ok(None),
+            None => Err(missing("no password is saved for this device")),
+            Some(key) if *key != own => Err(missing(
+                "the saved password reference doesn't belong to this device",
+            )),
+            Some(key) => match self.secrets.get(key).map_err(store_error)? {
+                Some(credential) => Ok(Some(credential)),
+                None => Err(missing("the password store has no entry for this device")),
+            },
+        }
     }
 
     pub fn channels(&self, device: &DeviceId) -> VmsResult<Vec<Channel>> {
@@ -591,15 +623,84 @@ impl AppService {
         self.with_context(&device, |ctx| adapter.live_stream(ctx, &channel, quality))
     }
 
+    /// The recordings of camera `id` inside `range`, as the device reports them. Requires
+    /// ViewRecording on the camera. Talks to the device: call it off the UI thread.
+    ///
+    /// A password the device refused before (in video, a check or a search) fails at once
+    /// without being sent, until a connection check passes or the password changes (see
+    /// [`vms_media::is_rejected`]), and one it refuses now or reports a lock for is held back
+    /// the same way. Except when the device refuses the search with a plain 401 (no lock, no
+    /// tries left reported) while the password worked on the device in this process (see
+    /// [`vms_media::has_worked`]): Hikvision also answers an account that may not search this
+    /// camera so. Then one sign-in to the device's web API tells the two apart (see
+    /// [`vms_vendors::VendorAdapter::sign_in`]). The device takes the password (or answers
+    /// that sign-in with 403): the search fails with `Device{AccessDenied}` ("the account may
+    /// not search this camera's recordings") and nothing is held back. It refuses that sign-in
+    /// too, or reports a lock: that error, and the password is held back. Anything else: that
+    /// error, and nothing is held back.
     pub fn search_recordings(
         &self,
         id: &ChannelId,
         range: TimeRange,
     ) -> VmsResult<Vec<RecordingSpan>> {
-        let (user, channel, device) = self.channel_access(id, Action::ViewRecording)?;
+        self.search_recordings_with_attempts(id, range).0
+    }
+
+    /// Like [`AppService::search_recordings`], and also returns how many wrong-password
+    /// refusals (`CredentialsRejected`) reached the device (`0`, `1`, or `2`).
+    pub fn search_recordings_with_attempts(
+        &self,
+        id: &ChannelId,
+        range: TimeRange,
+    ) -> (VmsResult<Vec<RecordingSpan>>, u32) {
+        let (user, channel, device) = match self.channel_access(id, Action::ViewRecording) {
+            Ok(found) => found,
+            Err(e) => return (Err(e), 0),
+        };
         let adapter = adapter_for(device.vendor);
-        let result = self.with_context(&device, |ctx| {
-            adapter.search_recordings(ctx, &channel, range)
+        let mut wrong = 0u32;
+        let result = self.with_unrefused_context(&device, |ctx| {
+            match adapter.search_recordings(ctx, &channel, range) {
+                Ok(spans) => {
+                    if let Some(cred) = ctx.credential {
+                        note_accepted(&device, cred);
+                    }
+                    Ok(spans)
+                }
+                Err(e) if plain_refusal(&e) && worked(&device, ctx.credential) => {
+                    Err(match adapter.sign_in(ctx) {
+                        Ok(()) => {
+                            if let Some(cred) = ctx.credential {
+                                note_accepted(&device, cred);
+                            }
+                            search_denied()
+                        }
+                        Err(e2) if e2.device_problem() == DeviceProblem::AccessDenied => {
+                            if let Some(cred) = ctx.credential {
+                                note_accepted(&device, cred);
+                            }
+                            search_denied()
+                        }
+                        Err(e2) => {
+                            match e2.device_problem() {
+                                DeviceProblem::CredentialsRejected { .. } => wrong = 2,
+                                DeviceProblem::Locked { .. } => wrong = 1,
+                                _ => {}
+                            }
+                            e2
+                        }
+                    })
+                }
+                Err(e) => {
+                    if matches!(
+                        e.device_problem(),
+                        DeviceProblem::CredentialsRejected { .. }
+                    ) {
+                        wrong = 1;
+                    }
+                    Err(e)
+                }
+            }
         });
         let (outcome, detail) = match &result {
             Ok(s) => (AuditOutcome::Success, format!("spans={}", s.len())),
@@ -612,7 +713,7 @@ impl AppService {
             outcome,
             &detail,
         );
-        result
+        (result, wrong)
     }
 
     pub fn playback_stream(&self, id: &ChannelId, range: TimeRange) -> VmsResult<StreamDescriptor> {
@@ -959,22 +1060,82 @@ impl AppService {
     }
 }
 
+/// Whether `e` says the device refused the username and password, or locked the account
+/// after too many of them.
+pub(crate) fn refused_sign_in(e: &VmsError) -> bool {
+    matches!(
+        e.device_problem(),
+        DeviceProblem::CredentialsRejected { .. } | DeviceProblem::Locked { .. }
+    )
+}
+
+/// Whether the device answered with a plain 401: it refused the username and password, or
+/// (Hikvision) the account may not make that request, and it reported neither a lock nor how
+/// many tries are left.
+fn plain_refusal(e: &VmsError) -> bool {
+    e.device_problem() == DeviceProblem::CredentialsRejected { tries_left: None }
+}
+
+/// Whether `credential` worked on `device` in this process (see [`vms_media::has_worked`]).
+fn worked(device: &Device, credential: Option<&DeviceCredential>) -> bool {
+    credential.is_some_and(|c| {
+        vms_media::has_worked(
+            &device.host,
+            device.rtsp_port,
+            &c.username,
+            c.password.expose(),
+        )
+    })
+}
+
+/// A recording search the device refused while it takes the password: the account may not
+/// search this camera.
+fn search_denied() -> VmsError {
+    VmsError::device(
+        DeviceProblem::AccessDenied,
+        "the account may not search this camera's recordings",
+    )
+}
+
+/// The device refused `credential`: live view, playback, export and recording searches stop
+/// sending it to the device until a connection check passes or the password changes.
+pub(crate) fn note_refused(device: &Device, credential: &DeviceCredential) {
+    vms_media::note_rejection(
+        &device.host,
+        device.rtsp_port,
+        &credential.username,
+        credential.password.expose(),
+    );
+}
+
+/// The device's sign-in accepted `credential`: a camera the video sign-in then refuses with
+/// it fails alone first, instead of holding the password back from the device (see
+/// [`vms_media::note_acceptance`]).
+pub(crate) fn note_accepted(device: &Device, credential: &DeviceCredential) {
+    vms_media::note_acceptance(
+        &device.host,
+        device.rtsp_port,
+        &credential.username,
+        credential.password.expose(),
+    );
+}
+
+/// A failed OS password store call as the problem to explain: the store can't be used.
+/// Other errors, such as a username the store refuses, pass through.
+fn store_error(e: VmsError) -> VmsError {
+    match e {
+        VmsError::SecretStore(detail) => {
+            VmsError::device(DeviceProblem::SecretStoreUnavailable, redact_text(&detail))
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{PW, service};
     use vms_security::MemorySecretStore;
-
-    const PW: &str = "Str0ng-Passw0rd!";
-
-    fn service() -> AppService {
-        let svc = AppService::new(
-            Database::open_in_memory().unwrap(),
-            Arc::new(MemorySecretStore::default()),
-        );
-        svc.bootstrap_admin("admin", "Admin", PW).unwrap();
-        svc.login("admin", PW).unwrap();
-        svc
-    }
 
     fn add_device(svc: &AppService, vendor: Vendor) -> (Site, Device) {
         let site = Site::new("Jakarta HQ", "Asia/Jakarta").unwrap();

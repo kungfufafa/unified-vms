@@ -5,15 +5,25 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod assets;
+mod device_rules;
+mod device_wizard;
+mod dialog;
 mod grid;
+mod location_rules;
 mod login;
 mod organize;
+mod problem_text;
 mod recording;
 mod root;
+mod setup_transfer;
 mod sidebar;
+mod telemetry;
 mod text_input;
 mod theme;
 mod tile;
+mod update_ui;
+mod updater;
 mod users;
 
 use std::path::PathBuf;
@@ -88,17 +98,59 @@ fn use_bundled_gstreamer(data_dir: &std::path::Path) {
 fn fatal(msg: String) -> ! {
     tracing::error!("{msg}");
     eprintln!("{msg}");
+    telemetry::flush();
     std::process::exit(1)
+}
+
+/// A packaged .app gets its icon from Info.plist; a bare binary (`cargo run`) would show the
+/// generic executable icon in the Dock and app switcher, so set it at runtime.
+#[cfg(target_os = "macos")]
+fn set_dock_icon() {
+    use objc2::AllocAnyThread;
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{MainThreadMarker, NSBundle, NSData};
+
+    if NSBundle::mainBundle()
+        .bundlePath()
+        .to_string()
+        .ends_with(".app")
+    {
+        return;
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let data = NSData::with_bytes(include_bytes!("../../../packaging/icons/unified-vms.icns"));
+    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        tracing::warn!("cannot decode the app icon");
+        return;
+    };
+    // SAFETY: runs on the main thread (checked above) with a valid, retained NSImage.
+    unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
 }
 
 fn main() {
     let dir = data_dir();
     use_bundled_gstreamer(&dir);
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    // Before any other thread starts, so every thread reports through the same client.
+    let _sentry = telemetry::init();
+    {
+        use tracing_subscriber::prelude::*;
+        // The HTTP client logs raw request bytes, Digest answers included, at debug and
+        // trace level: keep those out of the log whatever RUST_LOG asks for.
+        let filter = ["ureq=info", "ureq_proto=off"]
+            .into_iter()
+            .filter_map(|d| d.parse().ok())
+            .fold(
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+                EnvFilter::add_directive,
+            );
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_filter(filter))
+            .with(telemetry::layers())
+            .init();
+    }
+    let startup = tracing::info_span!("startup").entered();
     if let Err(e) = vms_media::init() {
         fatal(format!("GStreamer is not available: {e}"));
     }
@@ -116,26 +168,36 @@ fn main() {
     }
     let app = Arc::new(AppService::new(db, vms_security::platform_store()));
     tracing::info!(data_dir = %dir.display(), secrets = app.secret_backend(), "starting Unified VMS");
+    drop(startup);
 
-    Application::new().run(move |cx: &mut App| {
-        text_input::bind_keys(cx);
-        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Unified VMS".into()),
+    Application::new()
+        .with_assets(assets::Assets)
+        .run(move |cx: &mut App| {
+            #[cfg(target_os = "macos")]
+            set_dock_icon();
+            text_input::bind_keys(cx);
+            dialog::bind_keys(cx);
+            let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Unified VMS".into()),
+                    ..Default::default()
+                }),
+                app_id: Some("unified-vms".into()),
                 ..Default::default()
-            }),
-            app_id: Some("unified-vms".into()),
-            ..Default::default()
-        };
-        let app = app.clone();
-        if let Err(e) = cx.open_window(options, |window, cx| {
-            cx.new(|cx| root::Root::new(app, window, cx))
-        }) {
-            fatal(format!("cannot open window: {e}"));
-        }
-        cx.on_window_closed(|cx| cx.quit()).detach();
-        cx.activate(true);
-    });
+            };
+            let app = app.clone();
+            if let Err(e) = cx.open_window(options, |window, cx| {
+                cx.new(|cx| root::Root::new(app, window, cx))
+            }) {
+                fatal(format!("cannot open window: {e}"));
+            }
+            cx.on_window_closed(|cx| {
+                telemetry::flush();
+                cx.quit()
+            })
+            .detach();
+            cx.activate(true);
+        });
 }

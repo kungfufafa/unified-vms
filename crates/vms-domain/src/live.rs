@@ -8,6 +8,8 @@ use std::time::Duration;
 pub enum FailureKind {
     Transport,
     Authentication,
+    /// The device knows the account but won't let it open this stream (RTSP 403).
+    AccessDenied,
     NotFound,
     Codec,
     DeviceLimit,
@@ -22,6 +24,7 @@ impl FailureKind {
         match self {
             Self::Transport => "Network / transport",
             Self::Authentication => "Authentication failed",
+            Self::AccessDenied => "Access denied",
             Self::NotFound => "Stream not found",
             Self::Codec => "Unsupported codec",
             Self::DeviceLimit => "Device session limit",
@@ -36,7 +39,11 @@ impl FailureKind {
     pub fn is_permanent(self) -> bool {
         matches!(
             self,
-            Self::Authentication | Self::NotFound | Self::Codec | Self::ResourceLimit
+            Self::Authentication
+                | Self::AccessDenied
+                | Self::NotFound
+                | Self::Codec
+                | Self::ResourceLimit
         )
     }
 }

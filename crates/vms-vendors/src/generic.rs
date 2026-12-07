@@ -32,19 +32,10 @@ impl VendorAdapter for GenericRtspAdapter {
                 CapabilityRecord::new(k, s, e, now)
             })
             .collect();
-        Ok(ProbeResult {
-            kind: DeviceKind::Unknown,
-            model: None,
-            firmware: None,
-            serial: None,
-            channels: vec![ProbedChannel {
-                index: 1,
-                name: "Channel 1".into(),
-            }],
-            capabilities: CapabilitySet::new(records),
-            device_time: None,
-            probed_at: now,
-        })
+        let mut result = ProbeResult::new(DeviceKind::Unknown, now)
+            .with_channel(ProbedChannel::new(1, "Channel 1"));
+        result.capabilities = CapabilitySet::new(records);
+        Ok(result)
     }
 
     fn live_stream(

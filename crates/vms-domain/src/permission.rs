@@ -187,7 +187,21 @@ impl User {
         display_name: impl Into<String>,
         role: Role,
     ) -> VmsResult<Self> {
-        let username = username.into().trim().to_string();
+        let user = Self {
+            id: UserId::new(),
+            username: username.into().trim().to_string(),
+            display_name: display_name.into().trim().to_string(),
+            role,
+            disabled: false,
+        };
+        user.validate()?;
+        Ok(user)
+    }
+
+    /// Checks what serde can't, with the rules of [`User::new`]: a username of 1-64 ASCII
+    /// letters, digits, `.`, `_` or `-`, and a display name that passes the name rules.
+    pub fn validate(&self) -> VmsResult<()> {
+        let username = &self.username;
         if username.is_empty()
             || username.len() > 64
             || !username
@@ -198,15 +212,7 @@ impl User {
                 "username must be 1-64 characters of letters, digits, '.', '_' or '-'".into(),
             ));
         }
-        let display_name = display_name.into().trim().to_string();
-        crate::model::require_name("display name", &display_name)?;
-        Ok(Self {
-            id: UserId::new(),
-            username,
-            display_name,
-            role,
-            disabled: false,
-        })
+        crate::model::require_name("display name", &self.display_name)
     }
 }
 
@@ -319,5 +325,37 @@ mod tests {
     fn usernames_are_validated() {
         assert!(User::new("bad name", "x", Role::Operator).is_err());
         assert!(User::new("", "x", Role::Operator).is_err());
+    }
+
+    #[test]
+    fn user_validate_applies_the_rules_of_new() {
+        let good = User::new("  op.1  ", " Operator Satu ", Role::Operator).unwrap();
+        assert_eq!(good.username, "op.1");
+        assert_eq!(good.display_name, "Operator Satu");
+        good.validate().unwrap();
+        // Deserialized users skip `new`, so each rule has to hold on its own.
+        let with = |username: &str, display_name: &str| User {
+            username: username.into(),
+            display_name: display_name.into(),
+            ..good.clone()
+        };
+        with(&"a".repeat(64), "A").validate().unwrap();
+        for (username, display_name) in [
+            ("bad name", "Bad"),
+            (" padded", "Bad"),
+            ("", "Bad"),
+            (&"a".repeat(65), "Bad"),
+            ("ádmin", "Bad"),
+            ("admin\n", "Bad"),
+            ("admin", ""),
+            ("admin", "Admin\u{202E}"),
+            ("admin", "Ad\u{200B}min"),
+            ("admin", &"x".repeat(121)),
+        ] {
+            assert!(
+                with(username, display_name).validate().is_err(),
+                "{username:?} {display_name:?}"
+            );
+        }
     }
 }

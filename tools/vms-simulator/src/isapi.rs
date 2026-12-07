@@ -29,6 +29,7 @@ pub struct IsapiConfig {
 
 pub struct IsapiServer {
     pub port: u16,
+    credentialed: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -42,6 +43,8 @@ impl IsapiServer {
         let flag = stop.clone();
         let cfg = Arc::new(cfg);
         let active = Arc::new(AtomicUsize::new(0));
+        let credentialed = Arc::new(AtomicUsize::new(0));
+        let counter = credentialed.clone();
         let thread = std::thread::Builder::new()
             .name("vms-sim-isapi".into())
             .spawn(move || {
@@ -52,9 +55,10 @@ impl IsapiServer {
                                 continue;
                             }
                             active.fetch_add(1, Ordering::Relaxed);
-                            let (cfg, active) = (cfg.clone(), active.clone());
+                            let (cfg, active, counter) =
+                                (cfg.clone(), active.clone(), counter.clone());
                             std::thread::spawn(move || {
-                                let _ = serve(stream, &cfg);
+                                let _ = serve(stream, &cfg, &counter);
                                 active.fetch_sub(1, Ordering::Relaxed);
                             });
                         }
@@ -68,9 +72,16 @@ impl IsapiServer {
             .map_err(|e| e.to_string())?;
         Ok(Self {
             port,
+            credentialed,
             stop,
             thread: Some(thread),
         })
+    }
+
+    /// Requests received so far that carried an `Authorization` header, that is sign-in
+    /// attempts, whether the credentials were right or not.
+    pub fn credentialed_requests(&self) -> usize {
+        self.credentialed.load(Ordering::SeqCst)
     }
 }
 
@@ -148,12 +159,15 @@ fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<Request>
     }))
 }
 
-fn serve(stream: TcpStream, cfg: &IsapiConfig) -> std::io::Result<()> {
+fn serve(stream: TcpStream, cfg: &IsapiConfig, credentialed: &AtomicUsize) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut w = stream.try_clone()?;
     let mut r = BufReader::new(stream);
     while let Some(req) = read_request(&mut r)? {
+        if req.header("authorization").is_some() {
+            credentialed.fetch_add(1, Ordering::SeqCst);
+        }
         let (status, body) = if authorized(&req, cfg) {
             route(&req, cfg)
         } else {

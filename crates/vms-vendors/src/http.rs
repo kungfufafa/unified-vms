@@ -1,19 +1,37 @@
-//! Minimal HTTP client with RFC 7616 Digest authentication (MD5), as used by Dahua and
-//! Hikvision. Basic authentication is refused over plain HTTP.
+//! Minimal HTTP client for ISAPI and CGI with Digest authentication (MD5, MD5-sess).
+//!
+//! Lockout-aware: every request first goes out without credentials. The device's answer
+//! decides whether and how credentials are sent (never when it reports a lockout or looks
+//! like another brand), and a credentialed request is sent at most once. Failures come
+//! back as [`VmsError::Device`] with a [`DeviceProblem`].
 
-use md5::{Digest, Md5};
+use crate::auth::{self, Challenge};
+use crate::xml;
+use std::io::{ErrorKind, Read};
 use std::time::Duration;
-use vms_domain::{VmsError, VmsResult};
-use vms_security::{DeviceCredential, redact_uri};
+use vms_domain::{DeviceProblem, Vendor, VmsError, VmsResult};
+use vms_security::{DeviceCredential, redact_text};
 
+/// Largest successful answer read, in bytes.
+const MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
+/// How much of a failed answer is kept to classify the failure, in bytes.
+const ERROR_BODY_BYTES: u64 = 1024;
+
+/// Realm prefixes that give a device's brand away before any credential is sent.
+const BRAND_REALMS: [(&str, Vendor); 1] = [("Login to ", Vendor::Dahua)];
+
+/// A successful (2xx) answer of a device's web API.
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     pub status: u16,
     pub body: String,
 }
 
+/// Blocking client for device web APIs; see the module documentation for how sign-in and
+/// failures are handled.
 pub struct HttpClient {
     agent: ureq::Agent,
+    timeout: Duration,
 }
 
 impl Default for HttpClient {
@@ -23,6 +41,8 @@ impl Default for HttpClient {
 }
 
 impl HttpClient {
+    /// A client whose every request (connecting, sending and reading the answer) ends after
+    /// `timeout`. Redirects are never followed.
     pub fn new(timeout: Duration) -> Self {
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
@@ -30,90 +50,126 @@ impl HttpClient {
             .max_redirects(0)
             .build()
             .into();
-        Self { agent }
+        Self { agent, timeout }
     }
 
+    /// Time limit of one request; probes use it for their live video check too.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// `GET url`, answering a sign-in challenge with `cred` at most once.
     pub fn get(&self, url: &str, cred: Option<&DeviceCredential>) -> VmsResult<HttpResponse> {
-        self.request("GET", url, None, cred)
+        self.request(url, None, cred, None)
     }
 
+    /// `POST url` with an XML body, answering a sign-in challenge with `cred` at most once.
     pub fn post_xml(
         &self,
         url: &str,
         body: &str,
         cred: Option<&DeviceCredential>,
     ) -> VmsResult<HttpResponse> {
-        self.request("POST", url, Some(body), cred)
+        self.request(url, Some(body), cred, None)
     }
 
-    fn request(
+    /// GET (or POST `body` as XML). `expect` is the brand the device should be: a sign-in
+    /// realm of another brand fails with [`DeviceProblem::WrongBrand`] before credentials
+    /// are sent.
+    pub(crate) fn request(
         &self,
-        method: &str,
         url: &str,
         body: Option<&str>,
         cred: Option<&DeviceCredential>,
+        expect: Option<Vendor>,
     ) -> VmsResult<HttpResponse> {
-        let first = self.send(method, url, body, None)?;
+        let target = Target::parse(url);
+        let first = self.send(url, body, None, &target)?;
         if first.status != 401 {
-            return check(first, url);
+            return check(first, &target);
+        }
+        // Decide everything before a credential leaves this computer.
+        if let Some(locked) = lockout(&first.body) {
+            return Err(locked);
+        }
+        let challenges = auth::parse_challenges(first.www_authenticate.iter().map(String::as_str));
+        if let Some(expected) = expect
+            && let Some(detected) = brand_from_realm(&challenges)
+            && detected != expected
+        {
+            return Err(VmsError::device(
+                DeviceProblem::WrongBrand {
+                    detected: Some(detected),
+                },
+                format!(
+                    "the sign-in on port {} belongs to a {} device",
+                    target.port,
+                    detected.label()
+                ),
+            ));
         }
         let cred = cred.ok_or(VmsError::AuthenticationFailed)?;
-        let challenge = first
-            .www_authenticate
-            .ok_or(VmsError::AuthenticationFailed)?;
-        let header = if challenge.to_ascii_lowercase().starts_with("digest") {
-            digest_header(&challenge, method, uri_path(url), cred)?
-        } else {
-            return Err(VmsError::Protocol(
-                "device offered only Basic authentication over HTTP; enable HTTPS or digest".into(),
-            ));
-        };
-        let second = self.send(method, url, body, Some(&header))?;
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let authorization = authorization(&challenges, method, uri_path(url), cred, target.https)?;
+        let second = self.send(url, body, Some(&authorization), &target)?;
         if second.status == 401 {
-            return Err(VmsError::AuthenticationFailed);
+            return Err(rejection(&second.body));
         }
-        check(second, url)
+        check(second, &target)
     }
 
     fn send(
         &self,
-        method: &str,
         url: &str,
         body: Option<&str>,
-        auth: Option<&str>,
+        authorization: Option<&str>,
+        target: &Target,
     ) -> VmsResult<RawResponse> {
-        let result = match (method, body) {
-            ("POST", Some(b)) => {
+        let result = match body {
+            Some(b) => {
                 let mut req = self
                     .agent
                     .post(url)
                     .header("Content-Type", "application/xml");
-                if let Some(a) = auth {
+                if let Some(a) = authorization {
                     req = req.header("Authorization", a);
                 }
                 req.send(b)
             }
-            _ => {
+            None => {
                 let mut req = self.agent.get(url);
-                if let Some(a) = auth {
+                if let Some(a) = authorization {
                     req = req.header("Authorization", a);
                 }
                 req.call()
             }
         };
-        let mut resp = result.map_err(|e| map_err(e, url))?;
+        let mut resp = result.map_err(|e| transport_error(e, target))?;
         let status = resp.status().as_u16();
         let www_authenticate = resp
             .headers()
-            .get("www-authenticate")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let body = resp
-            .body_mut()
-            .with_config()
-            .limit(4 * 1024 * 1024)
-            .read_to_string()
-            .map_err(|e| map_err(e, url))?;
+            .get_all("www-authenticate")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .map(str::to_string)
+            .collect();
+        let body = if (200..300).contains(&status) {
+            resp.body_mut()
+                .with_config()
+                .limit(MAX_BODY_BYTES)
+                .lossy_utf8(true)
+                .read_to_string()
+                .map_err(|e| body_error(e, target))?
+        } else {
+            // Only used to classify the failure, so a broken body changes nothing.
+            let mut snippet = Vec::new();
+            let _ = resp
+                .body_mut()
+                .as_reader()
+                .take(ERROR_BODY_BYTES)
+                .read_to_end(&mut snippet);
+            redact_text(&String::from_utf8_lossy(&snippet))
+        };
         Ok(RawResponse {
             status,
             body,
@@ -125,42 +181,289 @@ impl HttpClient {
 struct RawResponse {
     status: u16,
     body: String,
-    www_authenticate: Option<String>,
+    www_authenticate: Vec<String>,
 }
 
-fn check(r: RawResponse, url: &str) -> VmsResult<HttpResponse> {
+/// What error details may say about a request: scheme, port and path, never the host or
+/// the query.
+struct Target {
+    https: bool,
+    port: u16,
+    path: String,
+}
+
+impl Target {
+    fn parse(url: &str) -> Self {
+        let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+        let https = scheme.eq_ignore_ascii_case("https");
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let port = match host_port.rfind(']') {
+            Some(i) => host_port[i + 1..].strip_prefix(':'),
+            None => host_port.rsplit_once(':').map(|(_, p)| p),
+        }
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(if https { 443 } else { 80 });
+        let path = rest[authority_end..]
+            .split(['?', '#'])
+            .next()
+            .filter(|p| !p.is_empty())
+            .unwrap_or("/");
+        Self {
+            https,
+            port,
+            path: redact_text(path),
+        }
+    }
+}
+
+/// The `Authorization` value for the device's challenges: the first usable Digest, else
+/// Basic over HTTPS only.
+fn authorization(
+    challenges: &[Challenge],
+    method: &str,
+    uri: &str,
+    cred: &DeviceCredential,
+    https: bool,
+) -> VmsResult<String> {
+    if let Some(digest) = challenges.iter().find(|c| auth::http_digest_usable(c)) {
+        return auth::http_digest(digest, method, uri, cred, &auth::new_cnonce());
+    }
+    if let Some(digest) = challenges.iter().find(|c| c.is_digest()) {
+        let algorithm = digest.algorithm();
+        if !matches!(algorithm.as_str(), "MD5" | "MD5-SESS") {
+            return Err(VmsError::device(
+                DeviceProblem::UnsupportedAuth,
+                format!(
+                    "the device asks for {} digest sign-in, which this app doesn't support",
+                    auth::token_for_detail(&algorithm)
+                ),
+            ));
+        }
+        if digest.param("nonce").is_none() {
+            return Err(VmsError::device(
+                DeviceProblem::Other,
+                "the device sent an incomplete sign-in challenge",
+            ));
+        }
+        return Err(VmsError::device(
+            DeviceProblem::UnsupportedAuth,
+            "the device asks for digest sign-in with integrity protection (auth-int), which this app doesn't support",
+        ));
+    }
+    if challenges.iter().any(Challenge::is_basic) {
+        if https {
+            return auth::basic(cred);
+        }
+        return Err(VmsError::device(
+            DeviceProblem::UnsupportedAuth,
+            "the device only offers Basic sign-in, which would send the password readable over HTTP",
+        ));
+    }
+    Err(VmsError::device(
+        DeviceProblem::UnsupportedAuth,
+        "the device asks for a sign-in method this app doesn't support",
+    ))
+}
+
+/// The brand a sign-in realm gives away, if any.
+fn brand_from_realm(challenges: &[Challenge]) -> Option<Vendor> {
+    let realm = challenges.iter().find_map(|c| c.param("realm"))?;
+    BRAND_REALMS
+        .iter()
+        .find(|(prefix, _)| realm.starts_with(prefix))
+        .map(|(_, vendor)| *vendor)
+}
+
+/// A Hikvision answer saying this computer is locked out (`lockStatus` = lock), with the
+/// seconds until it unlocks when the device tells.
+fn lockout(body: &str) -> Option<VmsError> {
+    let status = xml::text(body, "lockStatus")?;
+    if !status.eq_ignore_ascii_case("lock") {
+        return None;
+    }
+    let unlock_in_s = xml::text(body, "unlockTime")
+        .and_then(|t| t.parse::<u32>().ok())
+        .filter(|s| *s > 0);
+    Some(VmsError::device(
+        DeviceProblem::Locked { unlock_in_s },
+        "the device is blocking this computer after too many wrong passwords",
+    ))
+}
+
+/// Why the device rejected the credentials: locked out, tries left (Hikvision
+/// `retryLoginTime`), or simply rejected.
+fn rejection(body: &str) -> VmsError {
+    if let Some(locked) = lockout(body) {
+        return locked;
+    }
+    match xml::text(body, "retryLoginTime")
+        .and_then(|t| t.parse::<u32>().ok())
+        .filter(|n| *n > 0)
+    {
+        Some(n) => VmsError::device(
+            DeviceProblem::CredentialsRejected {
+                tries_left: Some(n),
+            },
+            format!("the device rejected the username or password; {n} tries left"),
+        ),
+        None => VmsError::AuthenticationFailed,
+    }
+}
+
+/// Classifies an answer other than 401 (sign-in is handled by the caller).
+fn check(r: RawResponse, target: &Target) -> VmsResult<HttpResponse> {
+    let path = &target.path;
     match r.status {
         200..=299 => Ok(HttpResponse {
             status: r.status,
             body: r.body,
         }),
-        403 => Err(VmsError::AuthenticationFailed),
-        404 | 501 => Err(VmsError::Protocol(format!(
-            "endpoint not available: {}",
-            path_only(url)
-        ))),
-        s => Err(VmsError::Protocol(format!(
-            "HTTP {s} from {}",
-            path_only(url)
-        ))),
-    }
-}
-
-fn map_err(e: ureq::Error, url: &str) -> VmsError {
-    let what = path_only(url);
-    match e {
-        ureq::Error::Timeout(_) => VmsError::Timeout(format!("request to {what}")),
-        ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut => {
-            VmsError::Timeout(format!("request to {what}"))
+        300..=399 => Err(VmsError::device(
+            DeviceProblem::HttpsRequired,
+            format!("the device redirected {path} (HTTP {})", r.status),
+        )),
+        403 => {
+            // Hikvision says why in `subStatusCode`.
+            let sub = xml::text(&r.body, "subStatusCode").map(|s| auth::token_for_detail(&s));
+            match sub.as_deref() {
+                Some(s @ ("notSupport" | "invalidOperation")) => Err(VmsError::device(
+                    DeviceProblem::ApiUnavailable,
+                    format!("{path} isn't supported by the device ({s})"),
+                )),
+                Some(s) if !s.is_empty() => Err(VmsError::device(
+                    DeviceProblem::AccessDenied,
+                    format!("the account may not use {path} ({s})"),
+                )),
+                _ => Err(VmsError::device(
+                    DeviceProblem::AccessDenied,
+                    format!("the account may not use {path} (HTTP 403)"),
+                )),
+            }
         }
-        other => VmsError::Network(redact_uri(&other.to_string())),
+        404 | 501 => Err(VmsError::device(
+            DeviceProblem::ApiUnavailable,
+            format!("{path} isn't available (HTTP {})", r.status),
+        )),
+        s => Err(VmsError::device(
+            DeviceProblem::Other,
+            format!("HTTP {s} from {path}"),
+        )),
     }
 }
 
-fn path_only(url: &str) -> String {
-    redact_uri(uri_path(url))
+fn transport_error(e: ureq::Error, target: &Target) -> VmsError {
+    let port = target.port;
+    match e {
+        ureq::Error::Timeout(ureq::Timeout::Resolve) => {
+            name_not_found("looking up the device name timed out")
+        }
+        ureq::Error::Timeout(_) => VmsError::device(
+            DeviceProblem::Unreachable,
+            format!("no answer on port {port} in time"),
+        ),
+        ureq::Error::HostNotFound => name_not_found("the device name couldn't be found"),
+        ureq::Error::Io(io) => io_error(&io, target),
+        ureq::Error::ConnectionFailed => VmsError::device(
+            DeviceProblem::Unreachable,
+            format!("couldn't connect on port {port}"),
+        ),
+        ureq::Error::Protocol(_) | ureq::Error::LargeResponseHeader(..) => VmsError::device(
+            DeviceProblem::ApiUnavailable,
+            format!("the answer on port {port} isn't valid HTTP"),
+        ),
+        other if target.https => tls_error(&other.to_string(), port),
+        other => VmsError::device(DeviceProblem::Other, short_detail(&other.to_string())),
+    }
 }
 
+fn io_error(io: &std::io::Error, target: &Target) -> VmsError {
+    let port = target.port;
+    match io.kind() {
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => VmsError::device(
+            DeviceProblem::Unreachable,
+            format!("no answer on port {port} in time"),
+        ),
+        ErrorKind::ConnectionRefused => VmsError::device(
+            DeviceProblem::Refused,
+            format!("connection refused on port {port}"),
+        ),
+        ErrorKind::HostUnreachable
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::NetworkDown
+        | ErrorKind::AddrNotAvailable => VmsError::device(
+            DeviceProblem::Unreachable,
+            format!("no route to the device on port {port}"),
+        ),
+        _ if is_name_lookup_failure(io) => name_not_found("the device name couldn't be found"),
+        _ if target.https => tls_error(&io.to_string(), port),
+        ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::UnexpectedEof
+        | ErrorKind::BrokenPipe => VmsError::device(
+            DeviceProblem::Other,
+            format!("the device closed the connection on port {port}"),
+        ),
+        _ => VmsError::device(DeviceProblem::Other, short_detail(&io.to_string())),
+    }
+}
+
+/// Name resolution failures surface as plain I/O errors: std words them "failed to lookup
+/// address information" on Unix; Windows reports the WSAHOST_NOT_FOUND family of codes.
+fn is_name_lookup_failure(io: &std::io::Error) -> bool {
+    lookup_failure(io, cfg!(windows))
+}
+
+/// [`is_name_lookup_failure`] as it reads `io` on Windows when `windows`, else on Unix.
+fn lookup_failure(io: &std::io::Error, windows: bool) -> bool {
+    (windows && matches!(io.raw_os_error(), Some(11001..=11004)))
+        || io
+            .to_string()
+            .contains("failed to lookup address information")
+}
+
+fn body_error(e: ureq::Error, target: &Target) -> VmsError {
+    let path = &target.path;
+    match e {
+        ureq::Error::Timeout(_) => VmsError::device(
+            DeviceProblem::Unreachable,
+            format!("the device stopped answering while sending {path}"),
+        ),
+        ureq::Error::Io(io) if matches!(io.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+            VmsError::device(
+                DeviceProblem::Unreachable,
+                format!("the device stopped answering while sending {path}"),
+            )
+        }
+        ureq::Error::BodyExceedsLimit(_) => VmsError::device(
+            DeviceProblem::Other,
+            format!("the answer to {path} is larger than 4 MiB"),
+        ),
+        _ => VmsError::device(
+            DeviceProblem::Other,
+            format!("the connection broke while reading {path}"),
+        ),
+    }
+}
+
+fn name_not_found(detail: &str) -> VmsError {
+    VmsError::device(DeviceProblem::NameNotFound, detail)
+}
+
+fn tls_error(text: &str, port: u16) -> VmsError {
+    VmsError::device(
+        DeviceProblem::Tls,
+        format!("HTTPS failed on port {port}: {}", short_detail(text)),
+    )
+}
+
+/// Redacted error text, at most 200 characters.
+fn short_detail(text: &str) -> String {
+    redact_text(text).chars().take(200).collect()
+}
+
+/// Path and query of `url`, as sent in the request line and signed by Digest.
 fn uri_path(url: &str) -> &str {
     let after = url.find("://").map(|i| i + 3).unwrap_or(0);
     url[after..]
@@ -169,131 +472,397 @@ fn uri_path(url: &str) -> &str {
         .unwrap_or("/")
 }
 
-fn challenge_params(challenge: &str) -> Vec<(String, String)> {
-    let rest = challenge
-        .trim_start_matches(|c: char| c.is_ascii_alphabetic())
-        .trim();
-    let mut out = Vec::new();
-    let mut s = rest;
-    while !s.is_empty() {
-        let Some(eq) = s.find('=') else { break };
-        let key = s[..eq]
-            .trim()
-            .trim_start_matches(',')
-            .trim()
-            .to_ascii_lowercase();
-        let after = s[eq + 1..].trim_start();
-        let (value, remaining) = if let Some(q) = after.strip_prefix('"') {
-            let end = q.find('"').unwrap_or(q.len());
-            (q[..end].to_string(), q.get(end + 1..).unwrap_or(""))
-        } else {
-            let end = after.find(',').unwrap_or(after.len());
-            (after[..end].trim().to_string(), &after[end..])
-        };
-        out.push((key, value));
-        s = remaining.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
-    }
-    out
-}
-
-fn md5_hex(s: &str) -> String {
-    hex::encode(Md5::digest(s.as_bytes()))
-}
-
-/// Build the Authorization header answering a Digest challenge.
-pub(crate) fn digest_header(
-    challenge: &str,
-    method: &str,
-    uri: &str,
-    cred: &DeviceCredential,
-) -> VmsResult<String> {
-    let p = challenge_params(challenge);
-    let get = |k: &str| p.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
-    let realm = get("realm").unwrap_or("");
-    let nonce = get("nonce").ok_or_else(|| VmsError::Protocol("digest nonce missing".into()))?;
-    let algorithm = get("algorithm").unwrap_or("MD5");
-    let sess = match algorithm.to_ascii_uppercase().as_str() {
-        "MD5" => false,
-        "MD5-SESS" => true,
-        other => {
-            return Err(VmsError::Protocol(format!(
-                "unsupported digest algorithm {other}"
-            )));
-        }
-    };
-    let qop = get("qop").map(|q| q.split(',').map(str::trim).any(|x| x == "auth"));
-    let cnonce = format!("{:016x}", rand::random::<u64>());
-    let nc = "00000001";
-    let mut ha1 = md5_hex(&format!(
-        "{}:{realm}:{}",
-        cred.username,
-        cred.password.expose()
-    ));
-    if sess {
-        ha1 = md5_hex(&format!("{ha1}:{nonce}:{cnonce}"));
-    }
-    let ha2 = md5_hex(&format!("{method}:{uri}"));
-    let mut header = format!(
-        "Digest username=\"{}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", algorithm={algorithm}",
-        cred.username
-    );
-    let response = match qop {
-        Some(true) => {
-            header.push_str(&format!(", qop=auth, nc={nc}, cnonce=\"{cnonce}\""));
-            md5_hex(&format!("{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}"))
-        }
-        Some(false) => {
-            return Err(VmsError::Protocol(
-                "digest qop auth-int not supported".into(),
-            ));
-        }
-        None => md5_hex(&format!("{ha1}:{nonce}:{ha2}")),
-    };
-    header.push_str(&format!(", response=\"{response}\""));
-    if let Some(opaque) = get("opaque") {
-        header.push_str(&format!(", opaque=\"{opaque}\""));
-    }
-    Ok(header)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{FakeDevice, Reply, digest_matches};
+    use std::net::TcpListener;
 
-    #[test]
-    fn parses_challenge_params() {
-        let p = challenge_params(
-            r#"Digest realm="Login to 4M0", qop="auth", nonce="abc,def", opaque=xyz"#,
-        );
-        assert_eq!(p[0], ("realm".into(), "Login to 4M0".into()));
-        assert_eq!(p[2], ("nonce".into(), "abc,def".into()));
-        assert_eq!(p[3], ("opaque".into(), "xyz".into()));
+    const PASSWORD: &str = "Passw0rd!";
+    const DIGEST: &str =
+        r#"Digest realm="DS-2CD2143G0-I", nonce="4e6f6e63653031", qop="auth", algorithm=MD5"#;
+    const LOCKED: &str = "<userCheck><statusValue>401</statusValue><statusString>Unauthorized</statusString>\
+        <lockStatus>lock</lockStatus><unlockTime>1785</unlockTime><retryLoginTime>0</retryLoginTime></userCheck>";
+    const TRIES_LEFT: &str = "<userCheck><statusValue>401</statusValue><lockStatus>unlock</lockStatus>\
+        <unlockTime>0</unlockTime><retryLoginTime>4</retryLoginTime></userCheck>";
+
+    fn cred() -> DeviceCredential {
+        DeviceCredential::new("admin", PASSWORD)
+    }
+
+    fn client() -> HttpClient {
+        HttpClient::new(Duration::from_secs(5))
+    }
+
+    /// A 401 carrying each of `challenges` as its own header.
+    fn challenge(challenges: &[&str]) -> Reply {
+        challenges
+            .iter()
+            .fold(Reply::status(401), |r, c| r.header("WWW-Authenticate", c))
+    }
+
+    /// A device that wants Digest and serves `body` to the right password.
+    fn digest_device(challenges: &'static [&'static str], body: &'static str) -> FakeDevice {
+        FakeDevice::http(move |req| {
+            if digest_matches(req, PASSWORD) {
+                Reply::ok(body)
+            } else {
+                challenge(challenges)
+            }
+        })
     }
 
     #[test]
-    fn rfc2617_example_without_qop() {
-        let cred = DeviceCredential::new("Mufasa", "Circle Of Life");
-        let h = digest_header(
-            r#"Digest realm="testrealm@host.com", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093""#,
-            "GET",
-            "/dir/index.html",
-            &cred,
-        )
-        .unwrap();
-        // HA1/HA2 per RFC 2617 section 3.5 without qop.
-        let ha1 = md5_hex("Mufasa:testrealm@host.com:Circle Of Life");
-        let ha2 = md5_hex("GET:/dir/index.html");
-        let expected = md5_hex(&format!("{ha1}:dcd98b7102dd2f0e8b11d0f600bfb0c093:{ha2}"));
-        assert!(h.contains(&format!("response=\"{expected}\"")));
-        assert!(!h.contains("Circle Of Life"));
-    }
-
-    #[test]
-    fn uri_path_extraction() {
+    fn uri_path_and_target() {
         assert_eq!(
-            uri_path("http://h:80/ISAPI/System/deviceInfo"),
-            "/ISAPI/System/deviceInfo"
+            uri_path("http://h:80/ISAPI/System/deviceInfo?x=1"),
+            "/ISAPI/System/deviceInfo?x=1"
         );
         assert_eq!(uri_path("http://h:80"), "/");
+        let t = Target::parse("https://[fe80::1]:8443/cgi-bin/x.cgi?password=secret");
+        assert!(t.https);
+        assert_eq!(t.port, 8443);
+        assert_eq!(t.path, "/cgi-bin/x.cgi");
+        assert_eq!(Target::parse("http://10.0.0.5/a").port, 80);
+        assert_eq!(Target::parse("https://cam.local").port, 443);
+    }
+
+    #[test]
+    fn answers_digest_once() {
+        let dev = digest_device(&[DIGEST], "<DeviceInfo/>");
+        let r = client()
+            .get(
+                &format!("{}/ISAPI/System/deviceInfo?format=xml", dev.base()),
+                Some(&cred()),
+            )
+            .unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, "<DeviceInfo/>");
+        assert_eq!(dev.requests(), 2);
+        assert_eq!(dev.credentialed(), 1);
+        let sent = dev.seen()[1].authorization.clone().unwrap();
+        assert!(sent.contains("qop=auth, nc=00000001"), "{sent}");
+        assert!(!sent.contains(PASSWORD));
+    }
+
+    #[test]
+    fn post_signs_the_post() {
+        let dev = digest_device(&[DIGEST], "<CMSearchResult/>");
+        client()
+            .post_xml(
+                &format!("{}/ISAPI/ContentMgmt/search", dev.base()),
+                "<x/>",
+                Some(&cred()),
+            )
+            .unwrap();
+        let seen = dev.seen();
+        assert_eq!(seen[1].method, "POST");
+        assert_eq!(seen[1].header("content-type"), Some("application/xml"));
+        assert_eq!(dev.credentialed(), 1);
+    }
+
+    #[test]
+    fn picks_digest_after_a_basic_challenge() {
+        let dev = digest_device(&[r#"Basic realm="cam""#, DIGEST], "ok");
+        client()
+            .get(&format!("{}/a", dev.base()), Some(&cred()))
+            .unwrap();
+        let sent = dev.seen();
+        assert!(
+            sent[1]
+                .authorization
+                .as_deref()
+                .unwrap()
+                .starts_with("Digest ")
+        );
+        // One header holding both challenges works the same.
+        let dev = digest_device(
+            &[r#"Basic realm="cam", Digest realm="cam", nonce="abc""#],
+            "ok",
+        );
+        client()
+            .get(&format!("{}/a", dev.base()), Some(&cred()))
+            .unwrap();
+        assert_eq!(dev.credentialed(), 1);
+        // MD5 offered after SHA-256: MD5 is used.
+        let dev = digest_device(
+            &[
+                r#"Digest realm="cam", nonce="n1", algorithm=SHA-256, qop="auth""#,
+                r#"Digest realm="cam", nonce="n2", algorithm=MD5, qop="auth""#,
+            ],
+            "ok",
+        );
+        client()
+            .get(&format!("{}/a", dev.base()), Some(&cred()))
+            .unwrap();
+        assert!(
+            dev.seen()[1]
+                .authorization
+                .as_deref()
+                .unwrap()
+                .contains("nonce=\"n2\"")
+        );
+    }
+
+    #[test]
+    fn unsupported_sign_in_sends_no_credentials() {
+        for challenges in [
+            &[r#"Digest realm="cam", nonce="n", algorithm=SHA-256, qop="auth""#][..],
+            &[r#"Digest realm="cam", nonce="n", qop="auth-int""#][..],
+            &[r#"Basic realm="cam""#][..],
+            &["Negotiate"][..],
+            &[][..],
+        ] {
+            let dev = digest_device(challenges, "ok");
+            let err = client()
+                .get(&format!("{}/a", dev.base()), Some(&cred()))
+                .unwrap_err();
+            assert_eq!(
+                err.device_problem(),
+                DeviceProblem::UnsupportedAuth,
+                "{challenges:?}"
+            );
+            assert_eq!(dev.credentialed(), 0, "{challenges:?}");
+        }
+        let dev = digest_device(&[r#"Digest realm="cam""#], "ok");
+        let err = client()
+            .get(&format!("{}/a", dev.base()), Some(&cred()))
+            .unwrap_err();
+        assert_eq!(err.device_problem(), DeviceProblem::Other);
+        assert_eq!(dev.credentialed(), 0);
+    }
+
+    #[test]
+    fn no_credential_is_a_rejection_without_a_second_request() {
+        let dev = digest_device(&[DIGEST], "ok");
+        let err = client()
+            .get(&format!("{}/a", dev.base()), None)
+            .unwrap_err();
+        assert_eq!(err, VmsError::AuthenticationFailed);
+        assert_eq!(dev.requests(), 1);
+    }
+
+    #[test]
+    fn dahua_realm_is_wrong_brand_for_hikvision() {
+        let dev = digest_device(
+            &[r#"Digest realm="Login to 6J0A1B2PAZ1234", nonce="1", qop="auth""#],
+            "ok",
+        );
+        let url = format!("{}/ISAPI/System/deviceInfo", dev.base());
+        let err = client()
+            .request(&url, None, Some(&cred()), Some(Vendor::Hikvision))
+            .unwrap_err();
+        assert_eq!(
+            err.device_problem(),
+            DeviceProblem::WrongBrand {
+                detected: Some(Vendor::Dahua)
+            }
+        );
+        assert_eq!(dev.credentialed(), 0);
+        // The same realm is fine when Dahua is expected.
+        client()
+            .request(&url, None, Some(&cred()), Some(Vendor::Dahua))
+            .unwrap();
+        assert_eq!(dev.credentialed(), 1);
+    }
+
+    #[test]
+    fn lockout_is_reported_before_credentials() {
+        let dev = FakeDevice::http(|_| challenge(&[DIGEST]).body(LOCKED));
+        let err = client()
+            .get(
+                &format!("{}/ISAPI/System/deviceInfo", dev.base()),
+                Some(&cred()),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.device_problem(),
+            DeviceProblem::Locked {
+                unlock_in_s: Some(1785)
+            }
+        );
+        assert_eq!(dev.credentialed(), 0);
+    }
+
+    #[test]
+    fn rejection_reports_tries_left_or_lock_and_is_not_retried() {
+        for (body, expected) in [
+            (
+                TRIES_LEFT,
+                DeviceProblem::CredentialsRejected {
+                    tries_left: Some(4),
+                },
+            ),
+            (
+                LOCKED,
+                DeviceProblem::Locked {
+                    unlock_in_s: Some(1785),
+                },
+            ),
+            ("", DeviceProblem::CredentialsRejected { tries_left: None }),
+        ] {
+            let dev = FakeDevice::http(move |req| {
+                let reply = challenge(&[DIGEST]);
+                if req.authorization.is_some() {
+                    reply.body(body)
+                } else {
+                    reply
+                }
+            });
+            let err = client()
+                .get(
+                    &format!("{}/ISAPI/System/deviceInfo", dev.base()),
+                    Some(&cred()),
+                )
+                .unwrap_err();
+            assert_eq!(err.device_problem(), expected);
+            assert_eq!(dev.credentialed(), 1);
+            assert_eq!(dev.requests(), 2);
+            assert!(!err.to_string().contains(PASSWORD));
+        }
+        assert_eq!(rejection(""), VmsError::AuthenticationFailed);
+    }
+
+    #[test]
+    fn status_codes_are_classified() {
+        let low_privilege = "<ResponseStatus><statusCode>4</statusCode><subStatusCode>lowPrivilege</subStatusCode></ResponseStatus>";
+        let not_supported = "<ResponseStatus><statusCode>4</statusCode><subStatusCode>notSupport</subStatusCode></ResponseStatus>";
+        let invalid =
+            "<ResponseStatus><subStatusCode>invalidOperation</subStatusCode></ResponseStatus>";
+        for (status, body, expected) in [
+            (403, low_privilege, DeviceProblem::AccessDenied),
+            (403, "", DeviceProblem::AccessDenied),
+            (403, not_supported, DeviceProblem::ApiUnavailable),
+            (403, invalid, DeviceProblem::ApiUnavailable),
+            (404, "", DeviceProblem::ApiUnavailable),
+            (501, "", DeviceProblem::ApiUnavailable),
+            (302, "", DeviceProblem::HttpsRequired),
+            (500, "", DeviceProblem::Other),
+        ] {
+            let dev = FakeDevice::http(move |_| {
+                Reply::status(status)
+                    .body(body)
+                    .header("Location", "https://x/")
+            });
+            let err = client()
+                .get(
+                    &format!("{}/ISAPI/x?password=hunter2", dev.base()),
+                    Some(&cred()),
+                )
+                .unwrap_err();
+            assert_eq!(err.device_problem(), expected, "{status} {body}");
+            assert_eq!(dev.credentialed(), 0);
+            let detail = err.to_string();
+            assert!(detail.contains("/ISAPI/x"), "{detail}");
+            assert!(
+                !detail.contains("hunter2") && !detail.contains("127.0.0.1"),
+                "{detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_after_credentials_is_classified_too() {
+        let dev = FakeDevice::http(|req| {
+            if digest_matches(req, PASSWORD) {
+                Reply::status(403)
+            } else {
+                challenge(&[DIGEST])
+            }
+        });
+        let err = client()
+            .get(
+                &format!("{}/ISAPI/Security/users", dev.base()),
+                Some(&cred()),
+            )
+            .unwrap_err();
+        assert_eq!(err.device_problem(), DeviceProblem::AccessDenied);
+        assert_eq!(dev.credentialed(), 1);
+    }
+
+    #[test]
+    fn refused_and_silent_ports() {
+        let port = crate::test_support::closed_port();
+        let err = client()
+            .get(&format!("http://127.0.0.1:{port}/a"), None)
+            .unwrap_err();
+        assert_eq!(err.device_problem(), DeviceProblem::Refused);
+        assert!(err.to_string().contains(&port.to_string()));
+
+        // Accepts the connection but never answers.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let err = HttpClient::new(Duration::from_millis(300))
+            .get(&format!("http://127.0.0.1:{port}/a"), None)
+            .unwrap_err();
+        assert_eq!(err.device_problem(), DeviceProblem::Unreachable);
+        drop(silent);
+    }
+
+    #[test]
+    fn non_http_answer_is_api_unavailable() {
+        let dev = FakeDevice::http(|_| Reply::Raw(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n".to_vec()));
+        let err = client()
+            .get(&format!("{}/a", dev.base()), None)
+            .unwrap_err();
+        assert_eq!(err.device_problem(), DeviceProblem::ApiUnavailable, "{err}");
+    }
+
+    #[test]
+    fn transport_errors_are_classified() {
+        let t = Target::parse("http://cam.invalid:80/a");
+        let unix = std::io::Error::other(
+            "failed to lookup address information: nodename nor servname provided, or not known",
+        );
+        assert_eq!(
+            io_error(&unix, &t).device_problem(),
+            DeviceProblem::NameNotFound
+        );
+        assert_eq!(
+            transport_error(ureq::Error::HostNotFound, &t).device_problem(),
+            DeviceProblem::NameNotFound
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            io_error(&std::io::Error::from_raw_os_error(11001), &t).device_problem(),
+            DeviceProblem::NameNotFound
+        );
+        // Windows' codes count on Windows only; std's Unix wording counts everywhere.
+        for code in 11001..=11004 {
+            let windows = std::io::Error::from_raw_os_error(code);
+            assert!(lookup_failure(&windows, true), "{code}");
+            assert!(!lookup_failure(&windows, false), "{code}");
+        }
+        assert!(!lookup_failure(
+            &std::io::Error::from_raw_os_error(11005),
+            true
+        ));
+        assert!(lookup_failure(&unix, true) && lookup_failure(&unix, false));
+        let https = Target::parse("https://cam:443/a");
+        let tls = std::io::Error::new(
+            ErrorKind::InvalidData,
+            "invalid peer certificate: UnknownIssuer",
+        );
+        let err = io_error(&tls, &https);
+        assert_eq!(err.device_problem(), DeviceProblem::Tls);
+        assert!(err.to_string().contains("UnknownIssuer"));
+        let reset = std::io::Error::from(ErrorKind::ConnectionReset);
+        assert_eq!(io_error(&reset, &t).device_problem(), DeviceProblem::Other);
+        assert_eq!(
+            io_error(&std::io::Error::from(ErrorKind::HostUnreachable), &t).device_problem(),
+            DeviceProblem::Unreachable
+        );
+        assert_eq!(
+            transport_error(ureq::Error::Timeout(ureq::Timeout::Connect), &t).device_problem(),
+            DeviceProblem::Unreachable
+        );
+    }
+
+    #[test]
+    fn basic_only_over_https_is_answered() {
+        let challenges = auth::parse_challenges([r#"Basic realm="cam""#]);
+        let h = authorization(&challenges, "GET", "/a", &cred(), true).unwrap();
+        assert!(h.starts_with("Basic "));
+        assert!(authorization(&challenges, "GET", "/a", &cred(), false).is_err());
     }
 }

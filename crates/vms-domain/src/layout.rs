@@ -2,22 +2,29 @@ use crate::{
     ChannelId, GroupId, LayoutId, SiteId, UserId, VmsError, VmsResult, model::require_name,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+/// Name of each user's auto-saved live view. Reserved: people can't save a layout under
+/// this name (in any letter case), and setup files never carry it.
+pub const LAST_VIEW: &str = "Last view";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GridSize {
     One,
     Four,
     Nine,
+    Sixteen,
 }
 
 impl GridSize {
-    pub const ALL: [GridSize; 3] = [Self::One, Self::Four, Self::Nine];
+    pub const ALL: [GridSize; 4] = [Self::One, Self::Four, Self::Nine, Self::Sixteen];
 
     pub fn cells(self) -> usize {
         match self {
             Self::One => 1,
             Self::Four => 4,
             Self::Nine => 9,
+            Self::Sixteen => 16,
         }
     }
 
@@ -26,6 +33,7 @@ impl GridSize {
             Self::One => 1,
             Self::Four => 2,
             Self::Nine => 3,
+            Self::Sixteen => 4,
         }
     }
 
@@ -87,6 +95,19 @@ impl SavedLayout {
         &self.slots
     }
 
+    /// Checks what serde can't: the name rules and exactly one slot per tile of the grid.
+    pub fn validate(&self) -> VmsResult<()> {
+        require_name("layout name", &self.name)?;
+        if self.slots.len() != self.grid.cells() {
+            return Err(VmsError::Validation(format!(
+                "layout has {} slots for {} tiles",
+                self.slots.len(),
+                self.grid.cells()
+            )));
+        }
+        Ok(())
+    }
+
     pub fn set_slot(&mut self, index: usize, channel: Option<ChannelId>) -> VmsResult<()> {
         let slot = self
             .slots
@@ -132,6 +153,18 @@ impl CameraGroup {
         })
     }
 
+    /// Checks what serde can't: the name rules and that no camera is listed twice.
+    pub fn validate(&self) -> VmsResult<()> {
+        require_name("group name", &self.name)?;
+        let mut seen = HashSet::with_capacity(self.members.len());
+        if !self.members.iter().all(|m| seen.insert(m)) {
+            return Err(VmsError::Validation(
+                "a camera is listed twice in the group".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn add(&mut self, channel: ChannelId) {
         if !self.members.contains(&channel) {
             self.members.push(channel);
@@ -169,6 +202,11 @@ mod tests {
         l.resize(GridSize::One);
         assert_eq!(l.slots(), &[Some(ids[0].clone())]);
         assert!(l.set_slot(1, None).is_err());
+        l.resize(GridSize::Sixteen);
+        assert_eq!(l.slots().len(), 16);
+        assert_eq!(GridSize::Sixteen.columns(), 4);
+        assert_eq!(GridSize::from_cells(16), Some(GridSize::Sixteen));
+        l.validate().unwrap();
     }
 
     #[test]
@@ -182,5 +220,60 @@ mod tests {
         assert_eq!(g.members, vec![a.clone(), b.clone()]);
         g.reorder(1, 0).unwrap();
         assert_eq!(g.members, vec![b, a]);
+    }
+
+    #[test]
+    fn last_view_name() {
+        assert_eq!(LAST_VIEW, "Last view");
+    }
+
+    #[test]
+    fn layout_validate_checks_slots_and_name() {
+        let mut l = SavedLayout::new("Lobby", None, GridSize::Four).unwrap();
+        l.validate().unwrap();
+        // Deserialized layouts skip `from_parts`, so the slot count can be anything.
+        l.slots.push(None);
+        assert_eq!(
+            l.validate().unwrap_err(),
+            VmsError::Validation("layout has 5 slots for 4 tiles".into())
+        );
+        l.slots.truncate(3);
+        assert!(l.validate().is_err());
+        l.resize(GridSize::Nine);
+        l.validate().unwrap();
+        l.name = "Lobby\u{202E}".into();
+        assert!(l.validate().is_err());
+        l.name = String::new();
+        assert!(l.validate().is_err());
+        let built = SavedLayout::from_parts(
+            LayoutId::new(),
+            LAST_VIEW.into(),
+            None,
+            GridSize::One,
+            Some(UserId::new()),
+            vec![Some(ChannelId::new()), Some(ChannelId::new())],
+        );
+        built.validate().unwrap();
+    }
+
+    #[test]
+    fn group_validate_rejects_duplicates_and_bad_names() {
+        let a = ChannelId::new();
+        let mut g = CameraGroup::new("Gerbang", None).unwrap();
+        g.add(a.clone());
+        g.add(ChannelId::new());
+        g.validate().unwrap();
+        g.members.push(a);
+        assert_eq!(
+            g.validate().unwrap_err(),
+            VmsError::Validation("a camera is listed twice in the group".into())
+        );
+        let named = CameraGroup {
+            id: GroupId::new(),
+            name: "Ger\u{200B}bang".into(),
+            site_id: None,
+            members: Vec::new(),
+        };
+        assert!(named.validate().is_err());
     }
 }

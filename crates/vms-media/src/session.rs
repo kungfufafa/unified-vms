@@ -11,7 +11,9 @@ use gstreamer_app as gst_app;
 use parking_lot::Mutex;
 use vms_domain::{FailureKind, ReconnectPolicy, SessionState};
 
-use crate::{Frame, MediaSource, classify_error};
+use crate::{
+    AuthRefusal, Denied, Frame, MediaSource, Refused, RtspAttempt, RtspGuard, classify_error,
+};
 
 pub type Notifier = Arc<dyn Fn() + Send + Sync>;
 
@@ -58,6 +60,10 @@ pub struct SessionStats {
     pub width: u32,
     pub height: u32,
     pub last_error: Option<String>,
+    /// Sign-ins with the saved password that the device refused as a wrong password, the
+    /// re-proofs of the password included (see [`RtspAttempt::wrong_passwords`]): what the
+    /// session cost the device's lockout counter. Set before the session goes offline.
+    pub wrong_passwords: u32,
 }
 
 struct Shared {
@@ -68,6 +74,8 @@ struct Shared {
     consumed: AtomicU64,
     stop: AtomicBool,
     notify: Option<Notifier>,
+    /// Why the device wouldn't let the session sign in, once it went offline for that.
+    refusal: Mutex<Option<AuthRefusal>>,
 }
 
 impl Shared {
@@ -108,6 +116,7 @@ impl LiveSession {
             consumed: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             notify: cfg.notify.clone(),
+            refusal: Mutex::new(None),
         });
         let worker = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
@@ -144,8 +153,31 @@ impl LiveSession {
         f
     }
 
+    /// Why the session went offline without signing in: the device refused the saved
+    /// password (now or in an earlier session, see [`crate::clear_rejections`]) or asks for
+    /// Basic sign-in. Set before the state turns [`SessionState::Offline`]. A stream the device
+    /// refused for the saved account alone ([`Refused::Stream`]) goes offline with
+    /// [`FailureKind::NotFound`] instead, and this stays None.
+    pub fn refusal(&self) -> Option<AuthRefusal> {
+        *self.shared.refusal.lock()
+    }
+
     pub fn stop(mut self) {
         self.shutdown();
+    }
+
+    /// Signals the worker thread to stop without blocking.
+    pub fn request_stop(&self) {
+        self.shared.stop.store(true, Ordering::Release);
+    }
+
+    /// Signals the worker thread to stop and detaches its teardown so the caller
+    /// (such as a UI thread) returns immediately. The worker finishes shutting down
+    /// its pipeline, reports any guard refusal to the lockout breaker, and exits on
+    /// its own thread.
+    pub fn stop_in_background(mut self) {
+        self.request_stop();
+        drop(self.thread.take());
     }
 
     fn shutdown(&mut self) {
@@ -168,6 +200,8 @@ enum Outcome {
         kind: FailureKind,
         detail: String,
         had_frames: bool,
+        /// The failure is the device refusing the saved password (or asking for Basic).
+        refusal: Option<AuthRefusal>,
     },
 }
 
@@ -184,6 +218,7 @@ fn run(shared: Arc<Shared>, source: MediaSource, cfg: LiveConfig) {
                 kind,
                 detail,
                 had_frames,
+                refusal,
             } => {
                 if cfg.end_on_eos && kind == FailureKind::EndOfStream && had_frames {
                     shared.set_state(SessionState::Ended);
@@ -196,6 +231,9 @@ fn run(shared: Arc<Shared>, source: MediaSource, cfg: LiveConfig) {
                     attempt = 0;
                 }
                 attempt += 1;
+                if refusal.is_some() {
+                    *shared.refusal.lock() = refusal;
+                }
                 if kind.is_permanent() || cfg.policy.exhausted(attempt) {
                     shared.set_state(SessionState::Offline {
                         failure: kind,
@@ -238,11 +276,67 @@ fn failed(kind: FailureKind, detail: impl Into<String>, had_frames: bool) -> Out
         kind,
         detail: detail.into(),
         had_frames,
+        refusal: None,
+    }
+}
+
+/// The device refused the saved password, asks for Basic sign-in, or refused this stream for
+/// the account: a permanent failure, whatever rtspsrc reported.
+fn refused(refused: Refused, had_frames: bool) -> Outcome {
+    Outcome::Failed {
+        kind: refused.failure(),
+        detail: refused.detail().into(),
+        had_frames,
+        refusal: refused.device(),
+    }
+}
+
+/// Reports a failure of the attempt to the lockout breaker; an authentication failure of a
+/// saved password becomes a refusal.
+fn attempt_failed(
+    attempt: &mut RtspAttempt,
+    kind: FailureKind,
+    detail: impl Into<String>,
+    had_frames: bool,
+) -> Outcome {
+    match attempt.failed(kind) {
+        Some(Refused::Device(refusal)) if attempt.guard().refusal().is_none() => Outcome::Failed {
+            kind: FailureKind::Authentication,
+            detail: detail.into(),
+            had_frames,
+            refusal: Some(refusal),
+        },
+        Some(refusal) => refused(refusal, had_frames),
+        None => failed(kind, detail, had_frames),
     }
 }
 
 fn run_once(shared: &Shared, source: &MediaSource, cfg: &LiveConfig) -> Outcome {
-    let (pipeline, sink) = match build_pipeline(source, cfg) {
+    let stop = || shared.stopped();
+    let mut attempt = match RtspAttempt::begin(source, cfg.connect_timeout, &stop) {
+        Ok(attempt) => attempt,
+        Err(Denied::Stopped) => return Outcome::Stopped,
+        Err(Denied::Refused(refusal)) => return refused(refusal, false),
+        Err(Denied::Unreachable { detail, .. }) => {
+            return failed(FailureKind::Transport, detail, false);
+        }
+    };
+    let outcome = play(shared, source, cfg, &mut attempt);
+    // What this connect cost the device's lockout counter, a refusal the guard saw right
+    // before a stop included, before the session says how it ended.
+    attempt.poll();
+    shared.stats.lock().wrong_passwords += attempt.wrong_passwords();
+    outcome
+}
+
+/// Plays `source` through the connect `attempt` until the session stops or the connect fails.
+fn play(
+    shared: &Shared,
+    source: &MediaSource,
+    cfg: &LiveConfig,
+    attempt: &mut RtspAttempt,
+) -> Outcome {
+    let (pipeline, sink) = match build_pipeline(source, cfg, attempt.guard()) {
         Ok(p) => p,
         Err(e) => {
             return failed(
@@ -267,6 +361,10 @@ fn run_once(shared: &Shared, source: &MediaSource, cfg: &LiveConfig) -> Outcome 
             return Outcome::Stopped;
         }
         let had = last_frame.is_some();
+        // A cancelled request ends the attempt at once, whatever rtspsrc does next.
+        if let Some(refusal) = attempt.poll() {
+            return refused(refusal, had);
+        }
         while let Some(msg) = bus.pop() {
             match msg.view() {
                 gst::MessageView::Error(err) => {
@@ -275,15 +373,19 @@ fn run_once(shared: &Shared, source: &MediaSource, cfg: &LiveConfig) -> Outcome 
                         err.error(),
                         err.debug().map(|d| d.to_string()).unwrap_or_default()
                     );
-                    return failed(classify_error(&text), text, had);
+                    return attempt_failed(attempt, classify_error(&text), text, had);
+                }
+                gst::MessageView::Eos(_) if cfg.end_on_eos && had => {
+                    // A recording played to its end: nothing to report to the breaker.
+                    return failed(FailureKind::EndOfStream, "end of stream", had);
                 }
                 gst::MessageView::Eos(_) => {
-                    return failed(FailureKind::EndOfStream, "end of stream", had);
+                    return attempt_failed(attempt, FailureKind::EndOfStream, "end of stream", had);
                 }
                 _ => {}
             }
         }
-        match sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
+        match sink.try_pull_sample(gst::ClockTime::from_mseconds(50)) {
             Some(sample) => {
                 let Some(frame) = to_frame(&sample) else {
                     continue;
@@ -318,7 +420,8 @@ fn run_once(shared: &Shared, source: &MediaSource, cfg: &LiveConfig) -> Outcome 
                 let since = now_since(last_frame.unwrap_or(started));
                 if had {
                     if since > cfg.stall_timeout {
-                        return failed(
+                        return attempt_failed(
+                            attempt,
                             FailureKind::Stalled,
                             "no frames within stall timeout",
                             true,
@@ -328,7 +431,8 @@ fn run_once(shared: &Shared, source: &MediaSource, cfg: &LiveConfig) -> Outcome 
                         shared.set_state(SessionState::Stalled);
                     }
                 } else if since > cfg.connect_timeout {
-                    return failed(
+                    return attempt_failed(
+                        attempt,
                         FailureKind::Transport,
                         "no frames within connect timeout",
                         false,
@@ -352,6 +456,7 @@ fn make(name: &str) -> Result<gst::Element, String> {
 fn build_pipeline(
     source: &MediaSource,
     cfg: &LiveConfig,
+    guard: &RtspGuard,
 ) -> Result<(gst::Pipeline, gst_app::AppSink), String> {
     let pipeline = gst::Pipeline::new();
     let convert = make("videoconvert")?;
@@ -400,11 +505,12 @@ fn build_pipeline(
                 ..
             } = source
             {
-                let (user, pass, tcp, latency) = (
+                let (user, pass, tcp, latency, guard) = (
                     username.clone(),
                     password.clone(),
                     *prefer_tcp,
                     cfg.latency_ms,
+                    guard.clone(),
                 );
                 decode.connect("source-setup", false, move |args| {
                     if let Some(Ok(src)) = args.get(1).map(|v| v.get::<gst::Element>()) {
@@ -414,6 +520,7 @@ fn build_pipeline(
                             pass.as_ref().map(|p| p.expose()),
                             tcp,
                             latency,
+                            &guard,
                         );
                     }
                     None
@@ -442,16 +549,21 @@ fn build_pipeline(
     Ok((pipeline, sink))
 }
 
+/// Sets up an rtspsrc: latency, TCP, the credentials (as properties, never in the URI) and
+/// the sign-in `guard` of the connect (see [`RtspAttempt`]). Elements other than rtspsrc are
+/// left alone.
 pub fn configure_rtspsrc(
     src: &gst::Element,
     user: Option<&str>,
     pass: Option<&str>,
     tcp: bool,
     latency: u32,
+    guard: &RtspGuard,
 ) {
     if src.find_property("latency").is_none() {
         return;
     }
+    guard.install(src);
     src.set_property("latency", latency);
     if tcp {
         src.set_property_from_str("protocols", "tcp");

@@ -1,27 +1,257 @@
-# Vendor compatibility matrix
+# Brand compatibility
 
-Legend: **Impl** = implemented and covered by fixture/unit tests; **Sim** = verified end-to-end against
-the synthetic RTSP simulator; **HW** = verified on real hardware; **Unsupported** = returns a typed
-`UnsupportedCapability` error with a reason.
+What works with each brand, what the connection test checks, which ports and device settings each
+brand needs, and what is still missing.
 
-No real Dahua, Hikvision or EZVIZ device was available in the development environment, so **no row is
-hardware-verified yet**. Hardware evidence is required before pilot gate G1 (PRD §11).
+Legend:
+- **Impl**: implemented and covered by unit tests against in-process mock devices.
+- **Sim**: also passes an automated end-to-end test against `tools/vms-simulator`, through
+  `vms-application` or the media pipeline. The simulator is a test fixture, not a device: an RTSP server with synthetic cameras and a mock
+  Hikvision recorder. It never locks an account, never answers 403 and offers one sign-in variant per
+  port, so Sim says nothing about how real firmware behaves.
+- **HW**: verified on real hardware.
+- **Requires integration**: needs the EZVIZ Open Platform (cloud) with an AppKey and secret, which
+  isn't configured. The app shows "requires EZVIZ Open Platform (cloud) integration, not configured".
+- **Unsupported**: the app says why instead of trying.
 
-| Capability | Dahua (CGI) | Hikvision (ISAPI) | EZVIZ (local) | Generic RTSP |
+No row is HW yet. Hardware evidence is required before pilot gate G1 (PRD §11). The checklist is in
+[`VERIFICATION.md`](VERIFICATION.md#hardware-checklist).
+
+| Capability | Hikvision (ISAPI) | Dahua (CGI) | EZVIZ (local RTSP) | Generic RTSP |
 |---|---|---|---|---|
-| Device probe (model/firmware/serial) | Impl (`magicBox.cgi`) | Impl (`/ISAPI/System/deviceInfo`) | Static capability declaration (no local API) | Static declaration; live path checked on first play |
-| Channel enumeration | Impl (`ChannelTitle`) | Impl (`InputProxy/channels`, `Video/inputs`) | Channel 1 (multi-channel via manual channels) | Manual channels with path overrides |
-| Live main/sub stream | Impl (`/cam/realmonitor`) | Impl (`/Streaming/Channels/N01|N02`) | Impl (`/h264/chN/main|sub/av_stream`) | Impl + **Sim** |
-| Digest auth (HTTP) | Impl | Impl | n/a | n/a |
-| RTSP auth (Digest) | Impl | Impl | Impl | Impl + **Sim** |
-| Recording search | Impl (`mediaFileFind.cgi`, paged, finder always destroyed) | Impl (`ContentMgmt/search`, ≤20 pages × 100) | Unsupported (needs EZVIZ Open Platform cloud) | Unsupported |
-| Timeline playback | Impl (`/cam/playback`) | Impl (`/Streaming/tracks`) | Unsupported (cloud) | Unsupported |
-| Clock / timezone offset | Impl (`getCurrentTime`) | Impl (`/ISAPI/System/time`) | Not available | Not available |
-| PTZ detection | Impl (capability flag only) | Impl (capability flag only) | Not detected | Not detected |
-| HTTPS | Verified TLS only; plain-HTTP Basic auth is refused | same | n/a | n/a |
+| Add with a connection test (nothing saved until it passes) | Impl + Sim | Impl | Impl + Sim | No add or edit UI; existing devices only |
+| Web API check | Impl + Sim (`/ISAPI/System/deviceInfo`) | Impl (`magicBox.cgi?action=getDeviceType`) | n/a (no local web API) | n/a |
+| Live video check (RTSP OPTIONS and DESCRIBE) | Impl + Sim (main and sub of the first camera) | Impl (main and sub of the first named channel) | Impl + Sim (stream path search) | None; checked on first play |
+| Check connection, edit connection, remove device | Impl; Sim for check and remove | Impl | Impl | Remove only |
+| Name, model, firmware, serial, kind | Impl + Sim (the simulator reports no serial) | Impl | None: an IP camera named by you | None |
+| Camera list | Impl + Sim for NVRs (`InputProxy/channels`); Impl for DVRs and cameras | Impl (`ChannelTitle`) | Channel 1 | Channel 1, path set by hand |
+| Live main and sub stream | Impl + Sim (`/Streaming/Channels/{N}01`, `{N}02`) | Impl (`/cam/realmonitor?channel=N&subtype=0`, `1`) | Impl + Sim (paths found by the check) | Impl + Sim (paths set per camera) |
+| Sub stream off: cameras use the main stream | Impl | Impl | Impl | n/a |
+| HTTP sign-in | Impl + Sim: Digest MD5 and MD5-sess (RFC 2617); the simulator offers MD5 with qop=auth only | Impl: same | n/a | n/a |
+| RTSP sign-in | Impl + Sim: Digest MD5 in the form GStreamer's rtspsrc 1.28 sends (RFC 2069) | Impl: same | Impl + Sim: same | Impl + Sim |
+| SHA-256 digest, Basic-only RTSP, Basic over plain HTTP | Unsupported: the check stops before any password is sent | Unsupported: same | Unsupported: same | No check |
+| Lockout awareness | Impl: one try per request; reads `lockStatus`, `unlockTime` and `retryLoginTime` from the 401 body | Impl: one try per request; a lock isn't recognized yet | Impl: one try per path | n/a |
+| Lockout guard for live view, playback, clip export and recording search | Impl + Sim: one stream at a time checks the password; once refused, it isn't sent to the device again until it changes or a check passes; a camera, recording or search the account may not use fails alone; a device that offers only Basic gets no password (see [Lockouts](#lockouts)) | Impl: same | Impl + Sim: same (no search) | Impl + Sim: same (no search) |
+| Wrong brand detection | Impl: a Dahua realm (`Login to …`) is caught before the password is sent | None | None | None |
+| Recording search | Impl + Sim (`POST /ISAPI/ContentMgmt/search`, at most 20 pages of 100; the simulator returns one page) | Impl (`mediaFileFind.cgi`, at most 50 pages of 100, finder always destroyed) | Requires integration | Unsupported |
+| Timeline playback | Impl + Sim (`/Streaming/tracks/{N}01?starttime=…&endtime=…`, UTC; the simulator ignores the times) | Impl (`/cam/playback`, device-local time) | Requires integration | Unsupported |
+| MP4 clip export | Impl + Sim | Impl | Requires integration | Unsupported |
+| Device clock offset | Impl + Sim (`/ISAPI/System/time`) | Impl (`global.cgi?action=getCurrentTime`) | Not available | Not available |
+| PTZ | Detected only (`/ISAPI/PTZCtrl/channels`); no PTZ control in the app | Detected only (`ptz.cgi?action=getCurrentProtocolCaps`) | Requires integration | Unsupported |
+| Events | Not implemented | Not implemented | Requires integration | Unsupported |
+| HTTPS | Impl: certificates from public authorities only (see below) | Impl: same | n/a | n/a |
+| LAN discovery (SADP, ConfigTool, ONVIF) | None: enter the IP address | None | None | None |
+| Setup file (export and import, with passwords) | Impl + Sim | Impl | Impl | Impl |
 
-Notes
-- Recording times are sent to devices in device-local time using the probed clock offset and site
-  timezone; all storage and UI calculations use UTC half-open ranges `[start, end)`.
-- EZVIZ recordings live on the device SD card / cloud and are only reachable through the EZVIZ Open
-  Platform API, which needs an AppKey/Secret that is not configured. This is reported in the UI.
+## What the connection test checks
+**Connect** in the add and edit dialogs runs `AppService::test_device`. It writes nothing except a
+`device.test` audit row (`vendor=… host=… result=ok` or the problem code). **Check connection** on a
+saved device runs the same test with the saved password (`probe_device`) and also saves what it
+found: new cameras, model, firmware, clock offset and capabilities. It never removes cameras.
+
+Hikvision and Dahua:
+1. Every HTTP request goes out first without a password. The device's challenge decides how to sign
+   in.
+2. Before any password is sent, the test stops on a Hikvision 401 body that reports a lock, on a Dahua
+   realm (`Login to …`) when Hikvision was chosen, on Digest that offers only SHA-256 or `auth-int`,
+   and on Basic over plain HTTP. Redirects are never followed.
+3. A request carries the password at most once. A rejection is never retried.
+4. The first call must work: `GET /ISAPI/System/deviceInfo` (Hikvision) or
+   `GET /cgi-bin/magicBox.cgi?action=getDeviceType` (Dahua).
+5. Optional calls follow: camera list, clock, recordings, PTZ and, on Dahua, version, serial, name and
+   device class. The first one refused for the account (401 or 403) adds the warning "This account
+   can't see everything on the device. Use an admin account for full access" and stops the rest. After
+   a 401, no other request carries the password, the video check included. A lock reported on any call
+   ends the test.
+6. The live video check: one TCP connection to the video port, OPTIONS without a password, then
+   DESCRIBE of the first camera's main stream and then its sub stream. Digest is answered the way
+   GStreamer's rtspsrc 1.28 answers it, so a passed check means live view can sign in. A recorder
+   without cameras gets no video check.
+
+EZVIZ has no local web API. Its test is the stream path search described below.
+
+Each HTTP request and the whole video check have 8 seconds (`DEFAULT_HTTP_TIMEOUT`).
+
+For Hikvision and Dahua, problems on the video port don't fail the test. They become warnings on the
+Review step:
+
+| Video check result | Warning |
+|---|---|
+| Port refused | "Video port {p} refused the connection. Live video won't work until the RTSP port is right" |
+| No answer | "Video port {p} didn't answer. If the device is reached through a router, forward that port too" |
+| Password rejected, account locked or 403 | "This account can't watch live video. Give it live view permission on the device, or use an admin account" |
+| Basic only, or Digest without MD5 | "Set RTSP authentication to digest on the device" |
+| 453 or 503 | "The device is busy. It may have reached its limit of video connections" |
+| Sub stream not found (Hikvision) | "The sub stream is off. Cameras use the main stream" |
+| Sub stream not found (Dahua) | "The sub stream is off. Cameras use the main stream. Turn on Extra stream 1 on the device" |
+| Main stream not found | None: an empty recorder channel |
+| Anything else | "Live video couldn't be checked: {detail}" |
+
+When the video check rejected the password, couldn't sign in or couldn't reach the video port, the
+Review step turns off "Show the cameras on screen" and says why. After **Edit connection**, the same
+result stops the device's tiles with "Live video didn't pass the check", except that when only the
+checked camera refused the account, the tiles that were showing video keep playing.
+
+## What the app says when the test fails
+| Device answer | Title |
+|---|---|
+| No answer, no route or timeout | "Can't reach {host}" |
+| Name lookup fails | "Can't find {host}" |
+| Web port refuses the connection | "{host} refused the connection on port {http_port}" |
+| TLS fails | "Couldn't set up HTTPS with the device" |
+| 401 after the password (Hikvision, Dahua) | "Wrong username or password", plus "{n} tries left before the device blocks this computer." when Hikvision says how many |
+| 401 after the code (EZVIZ) | "The verification code was rejected" |
+| Hikvision 401 body with `lockStatus` lock | "The device has blocked this computer", with the minutes from `unlockTime` |
+| 403 | "This account isn't allowed to do that" |
+| 404, 501, a Hikvision 403 with `subStatusCode` notSupport or invalidOperation, or an answer that isn't HTTP | "This doesn't look like a Hikvision device" or "This doesn't look like a Dahua device, or CGI is off" |
+| Dahua realm when Hikvision was chosen | "This looks like a Dahua device" |
+| Redirect | "The device only accepts HTTPS" |
+| A sign-in method the app can't answer | "The device asks for a sign-in method this app doesn't support" |
+| Video port refuses the connection (EZVIZ) | "Local video (RTSP) is off" |
+| Video port connects but doesn't answer (EZVIZ) | "The video port didn't answer" |
+| An answer that isn't RTSP (EZVIZ) | "The camera didn't answer as expected" |
+| No stream path found (EZVIZ) | "No local video stream found" |
+| 453 or 503 (EZVIZ) | "The device is busy" |
+| Check connection on a device without a saved password | "No saved password for this device" |
+| The OS password store fails | "Can't use this computer's password store" |
+
+Each title comes with help text and a details line. The details line is redacted and never holds a
+password.
+
+## Ports and device settings
+
+### Hikvision (also HiLook and HiWatch)
+- Address: the IP address shown in SADP or in the device's network settings. Factory default
+  192.168.1.64.
+- Username: usually `admin`. Password: the one set when the device was activated.
+- Web port (HTTP) 80, or 443 with **Use HTTPS**. Port 8000 is the SDK port, not the web port.
+- Video port (RTSP) 554.
+- On the device:
+  - It must be activated. There is no factory password.
+  - Web and RTSP authentication: digest. Where the firmware offers a digest algorithm, choose MD5.
+  - Forced HTTPS (HTTP redirects to HTTPS): turn it off, or turn on **Use HTTPS** if the device has a
+    certificate from a public authority.
+  - Use the admin account, or an account with remote live view (and playback for recordings).
+- Add the recorder, not each camera behind it. Its cameras come with it.
+
+### Dahua
+- Address: the IP address shown in ConfigTool or in the device's network settings. Factory default
+  192.168.1.108.
+- Username and the password set when the device was initialized.
+- Web port (HTTP) 80, or 443 with **Use HTTPS**. Ports 37777 and 37778 are Dahua's SDK ports, not the
+  web port.
+- Video port (RTSP) 554.
+- On the device:
+  - It must be initialized.
+  - CGI must be on, under Network › Basic services.
+  - Extra stream 1 must be on for the sub stream. Without it the cameras use the main stream.
+  - Use an admin account, or one with live view rights.
+
+### EZVIZ
+- Address: the IP address shown in SADP or in your router's device list. Reserve it in the router so
+  it doesn't change.
+- Username: always `admin`; the app fills it in. Password: the verification code, 6 capital letters
+  on the camera label. If you set an encryption password, use that. Cameras connected to an EZVIZ
+  recorder use the recorder's password.
+- Video port (RTSP) 554. There is no web port: the app stores the video port as the device's web port
+  too.
+- In the EZVIZ app:
+  1. Put the camera on the same network as this computer.
+  2. Go to Profile › Settings › LAN Live View and tap Start scanning. Pick the camera, open its
+     settings › Local service settings and turn on RTSP. Firmware updates can turn it off again.
+  3. In the camera's settings › Privacy settings, turn off Video encryption (Image encryption on some
+     models).
+- Battery cameras and doorbells usually can't stream on the local network.
+- Live view only. Recordings on the camera's memory card or in the cloud need the EZVIZ Open Platform.
+
+### Generic RTSP
+Legacy devices only. There is no add or edit UI. Existing generic devices play the stream paths set
+per camera in the camera editor, and can be removed.
+
+### HTTPS
+The app checks device certificates against the public certificate authorities built into it
+(webpki-roots), not the operating system's certificate store. Most devices use a self-signed
+certificate for their IP address, which fails with "Couldn't set up HTTPS with the device". Leave
+**Use HTTPS** off unless the device has a certificate from a public authority for the name you enter.
+Pinning a device's own certificate is a follow-up.
+
+## EZVIZ stream path search
+- One RTSP connection with one 8-second deadline.
+- Main stream paths, in order: the saved path (on Check connection), then `/ch1/main`,
+  `/Streaming/Channels/101` and `/h264/ch1/main/av_stream`.
+- Sub stream paths, in order: the saved sub path, the sub path that pairs with the main path found,
+  then `/ch1/sub`, `/Streaming/Channels/102` and `/h264/ch1/sub/av_stream`.
+- The search moves on only when the camera says a path doesn't exist (400, 404, 451 or 454). Anything
+  else stops it: a refused port, no answer, a rejected code or a sign-in method the app can't answer.
+- The code goes out at most once per path. If the camera rejects it before it ever worked, nothing
+  more is sent. After the code worked once, a refusal for another path counts as "not found" for that
+  path.
+- No main path found: "No local video stream found". No sub path found: the camera uses the main
+  stream, with the warning "The sub stream is off. The camera uses the main stream".
+- The paths found are saved with the camera. Cameras without saved paths use
+  `/h264/ch1/main/av_stream` and `/h264/ch1/sub/av_stream`.
+- Not checked on hardware: whether EZVIZ answers 401 or 404 for a path it doesn't have, and whether
+  such answers count toward any lockout. One check can ask several paths, each at most once.
+
+## Lockouts
+- Hikvision blocks this computer's IP address after a few wrong passwords. The number of tries and the
+  lock time are device settings (Illegal login lock). Defaults differ by model and firmware; 5 or 7
+  tries and 30 minutes are common. Wrong tries in the device's web page from this computer count too.
+  Other computers can still sign in.
+- Dahua locks the account after a few wrong passwords (usually 5), for every app and recorder that
+  uses it. The app can't yet tell a locked Dahua account from a wrong password: both show "Wrong
+  username or password".
+- EZVIZ documents no lockout.
+
+What the app does: a connection test sends the password at most once per request and never retries
+it, and it stops before sending it when Hikvision reports a lock, the device asks for a sign-in
+method the app can't answer, or the brand is wrong. After a rejection, **Connect** stays off until
+the username or password changes, and the dialog counts the wrong passwords this computer sent to
+that address and username while the app runs ("{n} wrong passwords from this computer", then a
+lockout line). A saved password is only sent to the address it was saved for. Once a device refuses
+the saved password or reports a lock, live view, playback, clip export and recording search stop
+sending it to that device, also across sign-outs, until it is typed again in **Edit connection** or,
+after a lock, a **Check connection** passes. A password changed on the device usually reaches it
+once or twice before that. Restarting the app forgets the hold: the next start sends the saved
+password once more. A device that offers only Basic sign-in gets no password. How this works:
+[ADR 0002](adr/0002-live-media-pipeline.md#sign-in-guard).
+
+| A tile or the recordings panel says | What it means | What to do |
+|---|---|---|
+| "Wrong username or password · Use Edit connection to change it" (EZVIZ: "The verification code was rejected · …") | The device refused the saved password, and the app stopped sending it there | Find out the device's current password and type it in **Edit connection** (**Check connection** opens it). Each wrong password you try uses one of the device's tries. If you're sure the saved password is right, the device may have locked this computer or the account (a Dahua lock, or a lock only video met, reads like this): wait about 30 minutes, then type it again |
+| "The device has blocked this computer" | Hikvision reported a lock to a check or a search | Wait until the lock ends (**Check connection** shows the minutes left), then click **Check connection**: the cameras play again |
+| "This account isn't allowed to do that" on some cameras (EZVIZ: "No local video stream found") | The device takes the password but won't show this account that camera or recording; the other cameras keep playing | Give the account live view (or playback) of the camera on the device, or use an admin account. Then click **Check connection** and open the camera again |
+| "Search failed: the account may not search this camera's recordings" | The same for a recording search; nothing is held back | Give the account playback of the camera on the device |
+| "The device asks for a sign-in method this app doesn't support" | The video port offers only Basic sign-in; no password was sent | Set RTSP authentication to digest on the device, then click **Check connection** |
+| "Live video didn't pass the check" | An edit's live video check failed, so the tiles stopped instead of sending the password again. When only the checked camera refused the account, the tiles that were showing video keep playing | Fix what the check reported, then click **Check connection**: the tiles open again once its live video check passes |
+
+Operators can't check or edit devices: their tiles say "· Ask an administrator to update it", and a
+lock stays held back until an administrator checks the device or the app restarts. After you change a
+password on a device, update it in the app with **Edit connection** right away.
+
+Not covered: GStreamer adds the password to a request after the app's last look at it. A device that
+accepts Digest and asks for Basic later in the same stream (in practice, someone tampering with the
+network) would get the password once in clear text.
+
+## Known gaps
+These are follow-ups, not part of the current release:
+- SHA-256 digest sign-in.
+- HTTPS certificate pinning.
+- LAN discovery (SADP, ConfigTool, ONVIF).
+- Hikvision hybrid DVRs that number IP channels from 33: IP cameras whose numbers collide with analog
+  inputs aren't shown ("Some IP cameras on this recorder can't be shown yet").
+- Dahua: empty `ChannelTitle` slots are listed as cameras named "Channel N".
+- EZVIZ recorders and multi-lens cameras: only channel 1 is used.
+- A first-frame check: the test proves sign-in and that the stream exists, not that it decodes.
+- Adding and editing Generic RTSP devices.
+
+## Notes
+- All storage and UI calculations use UTC half-open ranges `[start, end)`. When a Hikvision or Dahua
+  device is added or checked, the app reads its clock and keeps the offset from this computer's clock.
+- Hikvision search and playback times are sent as UTC (`…Z`), moved by that offset. Whether firmware
+  reads them as UTC or as local time is not verified on hardware.
+- Dahua search and playback times are sent as the device's local wall-clock time, worked out from the
+  same clock reading.
+- EZVIZ recordings live on the camera's memory card or in the EZVIZ cloud. They are only reachable
+  through the EZVIZ Open Platform API, which needs an AppKey and secret that aren't configured. The
+  app says so instead of offering search.

@@ -1,8 +1,9 @@
-const SENSITIVE_KEYS: [&str; 8] = [
+const SENSITIVE_KEYS: [&str; 9] = [
     "password=",
     "passwd=",
     "pwd=",
     "pass=",
+    "passphrase=",
     "token=",
     "secret=",
     "auth=",
@@ -95,6 +96,16 @@ mod tests {
         assert!(!s.contains("abc") && !s.contains("zz"), "{s}");
         assert!(s.contains("ok=1"));
         assert_eq!(redact_text("passwords are hidden"), "passwords are hidden");
+    }
+
+    #[test]
+    fn masks_passphrases() {
+        assert_eq!(
+            redact_text("export failed passphrase=ABCDE-FGHJK-MNPQR-STVWX-YZ012 secrets=4"),
+            "export failed passphrase=*** secrets=4"
+        );
+        assert_eq!(redact_text("Passphrase=hunter2&x=1"), "Passphrase=***&x=1");
+        assert_eq!(redact_text("passphrases differ"), "passphrases differ");
     }
 
     #[test]

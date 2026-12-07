@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Unified VMS
-Comment=Video management for Dahua, Hikvision, EZVIZ and RTSP cameras
+Comment=Video management for Hikvision, Dahua and EZVIZ cameras and recorders
 Exec=unified-vms
 Icon=unified-vms
 StartupWMClass=unified-vms

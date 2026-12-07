@@ -2,26 +2,40 @@
 //!
 //! The database never holds device passwords; devices reference credentials through an
 //! opaque [`vms_domain::CredentialRef`] resolved by `vms-security`.
+//!
+//! Writes that must land together run inside [`Database::write`]. Moving a setup to another
+//! computer reads it with [`Database::snapshot`] and brings it in with
+//! [`Database::plan_import`] (the preview) and [`Database::apply_import`].
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod audit;
 mod catalog;
 mod exports;
+mod import;
 mod layouts;
+mod plan;
+mod snapshot;
 mod users;
 
 pub use audit::{AuditEvent, AuditOutcome, NewAuditEvent};
 pub use exports::{ExportJob, ExportState};
+pub use import::{
+    Change, Counts, Decision, DeviceAddress, DeviceChange, DevicePlan, DroppedRefs, IdMap,
+    ImportInput, ImportPlan, ImportStats, ImportUser, PasswordPlan, PlanRow, SiteChange, SitePlan,
+    SkipReason, UserPlan,
+};
+pub use snapshot::Snapshot;
 pub use users::StoredUser;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, ffi, params};
 use std::path::Path;
 use vms_domain::{VmsError, VmsResult};
 
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_layout_owner.sql"),
+    include_str!("../migrations/0003_grid_16.sql"),
 ];
 
 /// Owns one SQLite connection. Wrap in a mutex to share across threads.
@@ -100,12 +114,57 @@ impl Database {
             .map_err(db_err)
     }
 
-    pub(crate) fn conn(&self) -> &Connection {
-        &self.conn
+    /// Runs `f` in one write transaction (`BEGIN IMMEDIATE`) and commits when it returns
+    /// `Ok`. When `f` returns `Err` or panics, everything it wrote is rolled back.
+    ///
+    /// Inside `f`, run only plain statements (the single-row methods such as
+    /// [`Database::upsert_device`]) and the `*_in` helpers such as
+    /// [`Database::save_layout_in`]. Methods that open their own transaction (`write`,
+    /// [`Database::snapshot`], [`Database::plan_import`], [`Database::apply_import`]) fail
+    /// there with a storage error and change nothing, and the `&mut self` wrappers such as
+    /// [`Database::save_layout`] can't be called from `f` at all. Keep everything that can
+    /// wait on something other than SQLite (keyring, network, prompts) outside `f`: the
+    /// write lock is held until it returns.
+    ///
+    /// ```compile_fail,E0502
+    /// # use vms_domain::{GridSize, SavedLayout};
+    /// # let mut db = vms_storage::Database::open_in_memory().unwrap();
+    /// let layout = SavedLayout::new("Lobby", None, GridSize::Four).unwrap();
+    /// // Doesn't compile: `save_layout` takes `&mut self` while `write` holds `&self`.
+    /// db.write(|_| db.save_layout(&layout)).unwrap();
+    /// ```
+    pub fn write<T>(&self, f: impl FnOnce(&Database) -> VmsResult<T>) -> VmsResult<T> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        // On `Err` or a panic, dropping `tx` rolls back.
+        let value = f(self)?;
+        tx.commit().map_err(db_err)?;
+        Ok(value)
     }
 
-    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
-        &mut self.conn
+    /// Runs `f` in one read transaction, so every query in it sees the same state.
+    /// Anything `f` writes is rolled back.
+    pub(crate) fn read<T>(&self, f: impl FnOnce(&Database) -> VmsResult<T>) -> VmsResult<T> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)
+            .map_err(db_err)?;
+        let value = f(self)?;
+        tx.rollback().map_err(db_err)?;
+        Ok(value)
+    }
+
+    /// Fails unless a transaction is open. The `*_in` helpers write several rows that only
+    /// make sense together, so they refuse to run statement by statement.
+    pub(crate) fn require_write(&self, helper: &str) -> VmsResult<()> {
+        if self.conn.is_autocommit() {
+            return Err(VmsError::Internal(format!(
+                "{helper} must run inside Database::write"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
     }
 }
 
@@ -133,14 +192,66 @@ pub(crate) fn bad_value(what: &str, value: &str) -> rusqlite::Error {
     )
 }
 
-/// Maps a uniqueness violation to a user-facing validation error.
-pub(crate) fn unique_err(e: rusqlite::Error, msg: &str) -> VmsError {
-    match &e {
-        rusqlite::Error::SqliteFailure(f, _)
-            if f.code == rusqlite::ErrorCode::ConstraintViolation =>
+/// Error text when a write points at a row that isn't there (a FOREIGN KEY failure).
+const MISSING_REFERENCE: &str = "referenced item no longer exists";
+
+/// The constraint a failed statement broke, as far as the error mapping cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Broken {
+    /// A UNIQUE or PRIMARY KEY constraint (extended codes 2067 and 1555).
+    Unique,
+    /// A FOREIGN KEY constraint.
+    ForeignKey,
+}
+
+/// Which constraint `e` reports, or `None` for CHECK failures, trigger aborts and every
+/// error that isn't a constraint failure.
+fn broken(e: &rusqlite::Error) -> Option<Broken> {
+    let rusqlite::Error::SqliteFailure(f, msg) = e else {
+        return None;
+    };
+    if f.code != rusqlite::ErrorCode::ConstraintViolation {
+        return None;
+    }
+    match f.extended_code {
+        ffi::SQLITE_CONSTRAINT_UNIQUE | ffi::SQLITE_CONSTRAINT_PRIMARYKEY => Some(Broken::Unique),
+        ffi::SQLITE_CONSTRAINT_FOREIGNKEY => Some(Broken::ForeignKey),
+        // SQLite runs `ON DELETE RESTRICT` as a built-in trigger, so it fails as a trigger
+        // abort with the foreign key message rather than with the foreign key code.
+        ffi::SQLITE_CONSTRAINT_TRIGGER
+            if msg.as_deref() == Some("FOREIGN KEY constraint failed") =>
         {
-            VmsError::Validation(msg.to_string())
+            Some(Broken::ForeignKey)
         }
+        _ => None,
+    }
+}
+
+/// Maps a uniqueness violation (UNIQUE or PRIMARY KEY) to `Validation(duplicate)` and a
+/// FOREIGN KEY failure to `Validation("referenced item no longer exists")`. Every other
+/// failure, CHECK and trigger aborts included, is a storage error.
+pub(crate) fn unique_err(e: rusqlite::Error, duplicate: &str) -> VmsError {
+    match broken(&e) {
+        Some(Broken::Unique) => VmsError::Validation(duplicate.to_string()),
+        Some(Broken::ForeignKey) => VmsError::Validation(MISSING_REFERENCE.into()),
+        None => db_err(e),
+    }
+}
+
+/// Maps a FOREIGN KEY failure to `Validation("referenced item no longer exists")`; every
+/// other error is a storage error.
+pub(crate) fn fk_err(e: rusqlite::Error) -> VmsError {
+    match broken(&e) {
+        Some(Broken::ForeignKey) => VmsError::Validation(MISSING_REFERENCE.into()),
+        _ => db_err(e),
+    }
+}
+
+/// Maps a delete that rows elsewhere still point at (`ON DELETE RESTRICT`) to
+/// `Validation(msg)`; every other error is a storage error.
+pub(crate) fn restrict_err(e: rusqlite::Error, msg: &str) -> VmsError {
+    match broken(&e) {
+        Some(Broken::ForeignKey) => VmsError::Validation(msg.to_string()),
         _ => db_err(e),
     }
 }
@@ -179,5 +290,107 @@ mod tests {
                 .all(|c| !c.contains("password") && !c.contains("secret"))
         );
         assert!(cols.contains(&"credential_ref".to_string()));
+    }
+
+    #[test]
+    fn read_rolls_back_whatever_it_wrote() {
+        let db = Database::open_in_memory().unwrap();
+        let got = db
+            .read(|db| {
+                db.set_setting("k", "v")?;
+                db.setting("k")
+            })
+            .unwrap();
+        assert_eq!(got.as_deref(), Some("v"));
+        assert_eq!(db.setting("k").unwrap(), None);
+        assert!(db.conn().is_autocommit());
+    }
+
+    /// The `&mut self` wrappers can't be called inside a `write` closure (the borrow checker
+    /// refuses), so open the outer transaction by hand to see what a nested call does.
+    #[test]
+    fn wrappers_nested_in_an_open_transaction_fail_without_touching_it() {
+        use vms_domain::*;
+        let mut db = Database::open_in_memory().unwrap();
+        let site = Site::new("Kantor", "Asia/Jakarta").unwrap();
+        let device = Device::new(site.id.clone(), "NVR", Vendor::Hikvision, "10.0.0.1");
+        let layout = SavedLayout::new("Lobby", None, GridSize::One).unwrap();
+        let group = CameraGroup::new("Doors", None).unwrap();
+        let event = NewAuditEvent {
+            user_id: None,
+            username: None,
+            action: "site.save".into(),
+            target: "system".into(),
+            outcome: AuditOutcome::Success,
+            detail: String::new(),
+        };
+
+        db.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+        db.upsert_site(&site).unwrap();
+        db.upsert_device(&device).unwrap();
+        let nested = [
+            db.save_layout(&layout),
+            db.save_group(&group),
+            db.set_grants(&UserId::new(), &[]),
+            db.replace_capabilities(&device.id, &CapabilitySet::default()),
+            db.append_audit(&event).map(|_| ()),
+        ];
+        for result in nested {
+            let Err(VmsError::Storage(msg)) = result else {
+                panic!("expected a storage error, got {result:?}");
+            };
+            assert!(msg.contains("within a transaction"), "{msg}");
+        }
+        // The outer transaction is still open, holds what it wrote and nothing else.
+        assert!(!db.conn().is_autocommit());
+        assert_eq!(db.sites().unwrap(), vec![site.clone()]);
+        assert_eq!(db.devices(None).unwrap(), vec![device]);
+        assert!(db.layouts().unwrap().is_empty() && db.groups().unwrap().is_empty());
+        assert!(db.audit_events(10).unwrap().is_empty());
+        // It still decides alone what happens to its writes.
+        db.conn().execute_batch("ROLLBACK").unwrap();
+        assert!(db.sites().unwrap().is_empty() && db.devices(None).unwrap().is_empty());
+
+        db.save_layout(&layout).unwrap();
+        db.append_audit(&event).unwrap();
+        assert_eq!(db.layouts().unwrap(), vec![layout]);
+        assert_eq!(db.verify_audit_chain().unwrap(), 1);
+    }
+
+    #[test]
+    fn constraint_failures_map_by_kind() {
+        let db = Database::open_in_memory().unwrap();
+        let c = db.conn();
+        c.execute_batch(
+            "CREATE TABLE p (id TEXT PRIMARY KEY, n INTEGER CHECK (n > 0), u TEXT UNIQUE);
+             CREATE TABLE r (id TEXT PRIMARY KEY, p TEXT NOT NULL REFERENCES p ON DELETE RESTRICT);
+             CREATE TRIGGER t BEFORE DELETE ON r BEGIN SELECT RAISE(ABORT, 'kept'); END;
+             INSERT INTO p VALUES ('a', 1, 'x');
+             INSERT INTO r VALUES ('r', 'a');",
+        )
+        .unwrap();
+        let fail = |sql: &str| c.execute(sql, []).unwrap_err();
+        let unique = fail("INSERT INTO p VALUES ('b', 1, 'x')");
+        let primary = fail("INSERT INTO p VALUES ('a', 1, 'y')");
+        let missing = fail("INSERT INTO r VALUES ('s', 'zz')");
+        let restrict = fail("DELETE FROM p WHERE id = 'a'");
+        let check = fail("INSERT INTO p VALUES ('c', 0, 'z')");
+        let trigger = fail("DELETE FROM r");
+        assert_eq!(broken(&unique), Some(Broken::Unique));
+        assert_eq!(broken(&primary), Some(Broken::Unique));
+        assert_eq!(broken(&missing), Some(Broken::ForeignKey));
+        assert_eq!(broken(&restrict), Some(Broken::ForeignKey));
+        assert_eq!(broken(&check), None);
+        assert_eq!(broken(&trigger), None);
+        assert_eq!(
+            restrict_err(restrict, "in use"),
+            VmsError::Validation("in use".into())
+        );
+        assert_eq!(
+            unique_err(missing, "taken"),
+            VmsError::Validation(MISSING_REFERENCE.into())
+        );
+        assert!(matches!(unique_err(check, "taken"), VmsError::Storage(_)));
+        assert!(matches!(fk_err(trigger), VmsError::Storage(_)));
     }
 }

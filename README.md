@@ -1,22 +1,27 @@
 # Unified VMS
 
-One application. All cameras. Every location.
+A desktop video management system for Hikvision, Dahua and EZVIZ cameras, NVRs and DVRs across
+several sites. It shows live video, searches and plays recordings on Hikvision and Dahua recorders,
+and exports clips as MP4. Built in Rust with GPUI, GStreamer and SQLite.
 
-A desktop Video Management System in Rust (GPUI + GStreamer + SQLite) that unifies Dahua, Hikvision,
-EZVIZ and generic RTSP devices across sites. Product requirements: `Unified_VMS_PRD_TDS_v1.0.md`
-(PRD/TDS v1.0). Architecture decisions live in [`docs/adr`](docs/adr), vendor support in
-[`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) and test evidence in [`docs/VERIFICATION.md`](docs/VERIFICATION.md).
+Product requirements: PRD/TDS v1.0 (`Unified_VMS_PRD_TDS_v1.0.md`, not in this repository).
+Architecture decisions are in [`docs/adr`](docs/adr), brand support in
+[`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) and test evidence in
+[`docs/VERIFICATION.md`](docs/VERIFICATION.md). Pre-release: nothing has been verified on real
+devices yet.
 
 ## Layout
 ```
-apps/desktop          GPUI client (binary `unified-vms`)
-crates/vms-domain     canonical model, invariants, RBAC, errors
-crates/vms-application use cases: auth, RBAC, audit, device/channel/live/recording orchestration
-crates/vms-vendors    Dahua CGI, Hikvision ISAPI, EZVIZ, generic RTSP adapters + Digest HTTP client
-crates/vms-media      GStreamer live/playback sessions, reconnect, bounded frame slot
-crates/vms-storage    SQLite schema, migrations, repositories, hash-chained audit log
-crates/vms-security   zeroized secrets, Windows Credential Manager store, Argon2id
-tools/vms-simulator   loopback RTSP server with synthetic cameras (optional Digest auth)
+apps/desktop            GPUI client (binary `unified-vms`)
+crates/vms-domain       canonical model, invariants, RBAC, errors and device problems
+crates/vms-application  use cases: auth, RBAC, audit, device test/add/edit, live, recordings, setup file
+crates/vms-vendors      Hikvision ISAPI, Dahua CGI, EZVIZ and generic RTSP adapters, Digest HTTP client, RTSP check
+crates/vms-media        GStreamer live/playback sessions, reconnect, bounded frame slot
+crates/vms-recording    MP4 clip export (remux, SHA-256 sidecar)
+crates/vms-storage      SQLite schema, migrations, repositories, hash-chained audit log, setup import
+crates/vms-security     zeroized secrets, OS password stores, Argon2id, setup file encryption
+crates/vms-diagnostics  empty placeholder
+tools/vms-simulator     test fixture: RTSP server with synthetic cameras and a mock Hikvision recorder
 ```
 
 ## Download
@@ -24,26 +29,141 @@ Prebuilt Windows, macOS and Linux packages are on the [Releases](https://github.
 page; setup steps per platform are in [`docs/INSTALL.md`](docs/INSTALL.md). Maintainers publish a release by
 pushing a `v*` tag, which runs `.github/workflows/release.yml`.
 
-## Build (Windows)
-1. Install Rust 1.92+ and GStreamer 1.24+ MSVC x86_64 **runtime and development** packages.
-2. Load the environment: `. scripts/env.ps1` (PowerShell) or `source scripts/env.sh` (Git Bash).
-3. `cargo build --release -p unified-vms`
+## Quick start with a real device
+1. Start Unified VMS and create the first account with **Create administrator**. It becomes the
+   system owner. To bring the setup from another computer, choose "Moving from another computer?
+   Import a setup file" on that screen instead (see below).
+2. Have the device's IP address and password ready. For EZVIZ, the password is the verification code:
+   the 6 capital letters on the camera label.
+3. On "Add your first recorder or camera", pick the brand: Hikvision (also HiLook and HiWatch), Dahua
+   or EZVIZ. Later devices are added with **Add device** at the bottom of the sidebar.
+4. Enter the address and password and click **Connect**. The app tests the device before it saves
+   anything: the web API (Hikvision and Dahua) and the video port. Ports other than the defaults go
+   under **Advanced**.
+5. On **Review**, check the device name, pick a site or create one with **New site** (site name and
+   time zone), and save. With "Show the cameras on screen" on, the new cameras go on screen.
 
-Data is stored in `%LOCALAPPDATA%\UnifiedVMS\vms.sqlite3` (override with `VMS_DATA_DIR`). Device
-passwords are stored in the OS keyring (Windows Credential Manager, macOS Keychain or Linux Secret
-Service) under service `unified-vms`, never in SQLite.
+| | Hikvision | Dahua | EZVIZ |
+|---|---|---|---|
+| Address | From SADP or the device's network settings | From ConfigTool or the device's network settings | From SADP or your router's device list |
+| Sign-in | Username (usually `admin`) and the password set at activation | Username and the password set at initialization | Verification code; the username is always `admin` |
+| Web port | 80, or 443 with **Use HTTPS**; not 8000 (SDK port) | 80, or 443 with **Use HTTPS**; not 37777 or 37778 (SDK ports) | None |
+| Video port (RTSP) | 554 | 554 | 554 |
+| On the device | Activated; web and RTSP authentication set to digest | Initialized; CGI on under Network › Basic services; Extra stream 1 on for the sub stream | RTSP turned on through LAN Live View in the EZVIZ app; Video encryption off |
 
-## Try it without cameras
-```
-cargo run -p vms-simulator -- --cameras 4          # rtsp://127.0.0.1:8554/chN/main|sub
-cargo run -p unified-vms
-```
-Create the first administrator, click **Add simulator site**, then click cameras to fill the grid.
-To exercise RTSP Digest auth, set `VMS_SIM_USER` / `VMS_SIM_PASSWORD` for both processes.
+Wrong passwords can lock you out. Hikvision devices block this computer after a few wrong passwords
+(5 on many models), usually for 30 minutes, and wrong tries in the device's web page count too.
+Dahua locks the account after a few wrong passwords (usually 5), for every app and recorder that
+uses it. The connection test sends a password at most once per request and never retries it; after a
+rejection, **Connect** stays off until the username or password changes. Once a device refuses the
+saved password or reports a lock, live view, playback, clip export and recording search stop sending
+it to that device until it is typed again in **Edit connection** or, after a lock, a
+**Check connection** passes. A password changed on the device usually reaches it once or twice
+before that. Each restart of the app sends the refused password once more. No password goes to a
+device that offers only Basic sign-in. If a tile says:
+- "Wrong username or password": find out the device's current password and type it in **Edit
+  connection** (**Check connection** opens it). Each wrong password you try uses one of the device's
+  few tries. If you're sure the saved password is right, the device may have locked this computer or
+  the account: wait about 30 minutes, then type it again.
+- "The device has blocked this computer": wait until the block ends (**Check connection** shows the
+  minutes left), then click **Check connection**. The cameras play again.
+- "This account isn't allowed to do that" on some cameras: give the account live view or playback of
+  those cameras on the device, or use an admin account. Then click **Check connection** and open the
+  cameras again.
+
+Operators ask an administrator. After you change a password on a device, update it in the app with
+**Edit connection** right away. More in [Lockouts](docs/COMPATIBILITY.md#lockouts).
+
+Leave **Use HTTPS** off unless the device has a certificate from a public certificate authority. The
+app doesn't use the operating system's certificate store, and self-signed device certificates fail.
+
+Each device row in the sidebar has **Check connection**, **Edit connection** and **Remove device**.
+Sites have **Edit site**, and **Remove site** once they have no devices. EZVIZ cameras are live view
+only: recordings on the memory card are only reachable through the EZVIZ cloud, which the app doesn't
+use. Details per brand, the ports, the required device settings and the error messages are in
+[`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
+
+## Move a setup to another computer
+**Setup file** in the top bar (administrators) opens "Move setup to another computer".
+- **Export this setup** saves sites, devices, cameras, groups and layouts to an encrypted `.uvms` file.
+  System owners can include device passwords (on by default) and user accounts (off by default). The
+  dialog shows a generated passphrase: copy it before you click **Export…**, because it isn't shown
+  again and can't be recovered, and you need it to import. Export asks for your account password.
+- **Import a setup file** on the other computer, or on a new install from the first-run screen. The
+  preview shows what will be added, updated and skipped before anything is written.
+- Send the passphrase another way than the file, and delete the file after the other computer is set
+  up. Anyone with both has the device passwords.
+
+File format, merge rules and threat model: [`docs/adr/0003-setup-file.md`](docs/adr/0003-setup-file.md).
+
+## Data and passwords
+- Database: `vms.sqlite3` in `%LOCALAPPDATA%\UnifiedVMS` (Windows), `~/Library/Application
+  Support/UnifiedVMS` (macOS) or `$XDG_DATA_HOME/UnifiedVMS`, else `~/.local/share/UnifiedVMS`
+  (Linux). Set `VMS_DATA_DIR` to use another folder. Clip exports go to its `exports` folder.
+- Device passwords are kept in the OS password store, never in SQLite: Windows Credential Manager
+  (generic credentials named `unified-vms/device/<id>`), the macOS Keychain or the Linux Secret
+  Service (service `unified-vms`). On Linux, GNOME Keyring or KWallet must be running and unlocked.
+  Without a working store the app shows "This computer can't save device passwords" and can't add
+  devices.
+
+## Build
+Rust 1.92 or newer and GStreamer 1.24 or newer with its development files.
+
+- Windows: install the GStreamer MSVC x86_64 **runtime and development** packages, load the
+  environment with `. scripts/env.ps1` (PowerShell) or `source scripts/env.sh` (Git Bash), then run
+  `cargo build --release -p unified-vms`.
+- macOS: `brew install gstreamer pkgconf`, then `cargo build --release -p unified-vms`. With the
+  official GStreamer framework packages instead, set
+  `PKG_CONFIG_PATH=/Library/Frameworks/GStreamer.framework/Versions/1.0/lib/pkgconfig`.
+- Linux (Debian, Ubuntu): install the packages the release workflow uses (`pkg-config
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libxkbcommon-dev libxkbcommon-x11-dev
+  libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype6-dev libssl-dev
+  libzstd-dev`) and the runtime plugins (`gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+  gstreamer1.0-plugins-bad gstreamer1.0-libav`), then run `cargo build --release -p unified-vms`.
+  Running it also needs a Vulkan driver.
+
+## Development
+
+### Simulator
+`tools/vms-simulator` is a test fixture. It is not part of the app or its releases, and the app reads
+no `VMS_SIM_*` variables. It serves synthetic H.264 cameras over RTSP and, when `VMS_SIM_USER` and
+`VMS_SIM_PASSWORD` are both set, a mock Hikvision recorder (ISAPI) on 127.0.0.1. It needs the
+GStreamer RTSP server library and the `x264enc` element: `libgstrtspserver-1.0-dev` and
+`gstreamer1.0-plugins-ugly` on Debian and Ubuntu; Homebrew's `gstreamer` has both.
+
+1. Start it with a throwaway password (it ends up in your shell history):
+   ```
+   VMS_SIM_USER=admin VMS_SIM_PASSWORD=… cargo run -p vms-simulator
+   ```
+   It serves 4 cameras on RTSP port 8554 (`/chN/main`, `/chN/sub`, `/Streaming/Channels/N01`,
+   `/Streaming/Channels/N02`) and the mock recorder on `http://127.0.0.1:8580`. Options: `--cameras
+   N`, `--port N` (RTSP), `--isapi-port N`, `--listen ADDR`, `--width W`, `--height H`.
+2. Start the app with `cargo run -p unified-vms` and add the simulator in one of two ways:
+   - As **Hikvision**: address 127.0.0.1, username `admin`, the password above; under **Advanced**,
+     Web port (HTTP) 8580 and Video port (RTSP) 8554. Review shows "VMS Simulator NVR" (model
+     SIM-NVR) with cameras "Sim Camera 01" to "Sim Camera 04". Recording search finds two
+     recordings with a gap; playback shows the live test pattern.
+   - As **EZVIZ**: IP address 127.0.0.1, the password above as the verification code; under
+     **Advanced**, Video port (RTSP) 8554. The check finds `/ch1/main` and `/ch1/sub`.
+
+Passing against the simulator says nothing about real devices. It never locks out, never answers 403,
+and offers one digest variant per port (MD5 with qop=auth on the web port). Lockouts, 403 answers and
+other digest variants need the hardware checklist in [`docs/VERIFICATION.md`](docs/VERIFICATION.md).
+
+## Error reporting (Sentry)
+Errors, panics, traces and logs go to the `unified-vms` project in Sentry, tagged with the OS,
+architecture and release. Release builds get the DSN from the `SENTRY_DSN` repository variable at
+build time; for a local run, export `SENTRY_DSN` yourself. Without a DSN nothing is sent. Users can
+opt out with `VMS_TELEMETRY=0` or `DO_NOT_TRACK=1`. No default PII is sent: the hostname is
+replaced, the home directory shows as `~` and credentials in URIs are redacted
+(`apps/desktop/src/telemetry.rs`). With the `SENTRY_AUTH_TOKEN` secret set, the release workflow
+uploads debug symbols so stack traces show file and line.
 
 ## Checks
 ```
 cargo fmt --all --check
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+The simulator and export tests need the GStreamer RTSP server library and `x264enc` (see
+[Simulator](#simulator)).

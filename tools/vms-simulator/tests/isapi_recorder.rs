@@ -1,10 +1,11 @@
-//! Synthetic end-to-end recorder flow: Hikvision adapter → mock ISAPI (Digest) →
-//! search → replay URI on the RTSP simulator (Digest) → MP4 export with hash + audit.
-//! No real Hikvision hardware is involved.
+//! Synthetic end-to-end recorder flow: connection test and add against the mock ISAPI
+//! (Digest) → search → replay URI on the RTSP simulator (Digest) → MP4 export with hash +
+//! audit. No real Hikvision hardware is involved.
 #![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use chrono::{Duration, Utc};
 use vms_application::AppService;
@@ -26,6 +27,7 @@ fn hikvision_mock_search_and_export() {
         width: 320,
         height: 240,
         credentials: Some((USER.into(), PASS.into())),
+        replay_secs: Some(3),
         ..SimConfig::default()
     })
     .unwrap();
@@ -45,16 +47,16 @@ fn hikvision_mock_search_and_export() {
         .unwrap();
     svc.login("admin", "Correct-horse-9").unwrap();
     let site = Site::new("Lab", "Asia/Jakarta").unwrap();
-    svc.save_site(&site).unwrap();
     let mut dev = Device::new(site.id.clone(), "Sim NVR", Vendor::Hikvision, "127.0.0.1");
     dev.http_port = isapi.port;
     dev.rtsp_port = rtsp.port;
-    svc.save_device(&mut dev, Some(&DeviceCredential::new(USER, PASS)))
-        .unwrap();
-
-    let probe = svc.probe_device(&dev.id).unwrap();
+    let credential = DeviceCredential::new(USER, PASS);
+    let probe = svc.test_device(&dev, Some(&credential), None).unwrap();
     assert_eq!(probe.channels.len(), 2, "{probe:?}");
-    let ch = svc.channels(&dev.id).unwrap().remove(0);
+    let ch = svc
+        .add_device(Some(&site), &mut dev, Some(&credential), &probe)
+        .unwrap()
+        .remove(0);
 
     let now = Utc::now();
     let range = TimeRange::new(now - Duration::minutes(10), now).unwrap();
@@ -71,36 +73,19 @@ fn hikvision_mock_search_and_export() {
     );
     assert!(!pb.uri.contains(PASS));
 
+    // The replay ends after the clip's 3 seconds, like a recorder's at its end time: the
+    // export finishes then, well before its time limit (the clip plus 10 seconds).
     let dir = tempfile::tempdir().unwrap();
+    let started = Instant::now();
     let job = svc
         .export_recording(&ch.id, clip, dir.path(), &AtomicBool::new(false))
         .unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
     assert_eq!(job.state, ExportState::Completed, "{:?}", job.error);
     assert_eq!(job.sha256.as_deref().map(str::len), Some(64));
     assert!(job.bytes.unwrap_or(0) > 1000);
-}
-
-#[test]
-fn isapi_mock_rejects_wrong_password() {
-    let isapi = IsapiServer::start(IsapiConfig {
-        port: 0,
-        cameras: 1,
-        username: USER.into(),
-        password: PASS.into(),
-    })
-    .unwrap();
-    let svc = AppService::new(
-        Database::open_in_memory().unwrap(),
-        Arc::new(MemorySecretStore::default()),
-    );
-    svc.bootstrap_admin("admin", "Admin", "Correct-horse-9")
-        .unwrap();
-    svc.login("admin", "Correct-horse-9").unwrap();
-    let site = Site::new("Lab", "Asia/Jakarta").unwrap();
-    svc.save_site(&site).unwrap();
-    let mut dev = Device::new(site.id.clone(), "Sim NVR", Vendor::Hikvision, "127.0.0.1");
-    dev.http_port = isapi.port;
-    svc.save_device(&mut dev, Some(&DeviceCredential::new(USER, "wrong-pass-1")))
-        .unwrap();
-    assert!(svc.probe_device(&dev.id).is_err());
 }

@@ -1,6 +1,10 @@
 //! Recording export (PRD §4.8): remux a playback stream into MP4 without re-encoding, hash it
 //! and write a metadata sidecar. Output is written to `*.partial` and renamed only on success,
 //! so an interrupted export can never be mistaken for a complete one.
+//!
+//! An export signs in like live view: through the per-device lockout breaker and the
+//! per-connection guard of `vms_media`, so a refused password goes out at most once and a device
+//! that offers only Basic sign-in gets no password.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::fs::File;
@@ -14,8 +18,11 @@ use gst::prelude::*;
 use gstreamer as gst;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use vms_domain::{VmsError, VmsResult};
-use vms_media::{MediaSource, configure_rtspsrc};
+use vms_domain::{DeviceProblem, FailureKind, VmsError, VmsResult};
+use vms_media::{Denied, MediaSource, Refused, RtspAttempt, classify_error, configure_rtspsrc};
+
+/// How long the sign-in pre-check of an export may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ExportMetadata {
@@ -45,6 +52,12 @@ fn media_err(msg: impl Into<String>) -> VmsError {
 
 fn io_err(what: &str, e: impl std::fmt::Display) -> VmsError {
     VmsError::Storage(format!("{what}: {e}"))
+}
+
+/// The device refused the saved password (now or before), asks for Basic sign-in, or refused
+/// this recording for the account.
+fn refusal_err(refused: Refused) -> VmsError {
+    VmsError::device(refused.problem(), refused.detail())
 }
 
 pub fn sha256_file(path: &Path) -> VmsResult<(String, u64)> {
@@ -83,20 +96,26 @@ pub fn export_clip(
             "export requires an RTSP playback source".into(),
         ));
     };
+    let rtsp = Rtsp {
+        uri,
+        user: username.as_deref(),
+        pass: password.as_ref().map(|p| p.expose()),
+        tcp: *prefer_tcp,
+    };
     if let Some(dir) = output.parent() {
         std::fs::create_dir_all(dir).map_err(|e| io_err("create export directory", e))?;
     }
+    let stop = || cancel.load(Ordering::SeqCst);
+    let mut attempt = match RtspAttempt::begin(source, CONNECT_TIMEOUT, &stop) {
+        Ok(attempt) => attempt,
+        Err(Denied::Stopped) => return Err(VmsError::Cancelled),
+        Err(Denied::Refused(refused)) => return Err(refusal_err(refused)),
+        Err(Denied::Unreachable { problem, detail }) => {
+            return Err(VmsError::device(problem, detail));
+        }
+    };
     let partial = output.with_extension("mp4.partial");
-    let pass = password.as_ref().map(|p| p.expose());
-    if let Err(e) = remux(
-        uri,
-        username.as_deref(),
-        pass,
-        *prefer_tcp,
-        &partial,
-        max_duration,
-        cancel,
-    ) {
+    if let Err(e) = remux(&rtsp, &partial, max_duration, cancel, &mut attempt) {
         let _ = std::fs::remove_file(&partial);
         return Err(e);
     }
@@ -125,19 +144,25 @@ fn make(name: &str) -> VmsResult<gst::Element> {
         .map_err(|_| media_err(format!("GStreamer element '{name}' is missing")))
 }
 
-fn remux(
-    uri: &str,
-    user: Option<&str>,
-    pass: Option<&str>,
+/// The RTSP source of an export, as rtspsrc takes it.
+struct Rtsp<'a> {
+    uri: &'a str,
+    user: Option<&'a str>,
+    pass: Option<&'a str>,
     tcp: bool,
+}
+
+fn remux(
+    rtsp: &Rtsp<'_>,
     out: &Path,
     max: Duration,
     cancel: &AtomicBool,
+    attempt: &mut RtspAttempt,
 ) -> VmsResult<()> {
     let pipeline = gst::Pipeline::new();
     let src = make("rtspsrc")?;
-    src.set_property("location", uri);
-    configure_rtspsrc(&src, user, pass, tcp, 500);
+    src.set_property("location", rtsp.uri);
+    configure_rtspsrc(&src, rtsp.user, rtsp.pass, rtsp.tcp, 500, attempt.guard());
     let mux = make("mp4mux")?;
     let sink = make("filesink")?;
     sink.set_property("location", out.to_string_lossy().as_ref());
@@ -202,12 +227,25 @@ fn remux(
     let start = Instant::now();
     let mut eos_deadline: Option<Instant> = None;
     let result = loop {
+        // A cancelled request ends the export at once, whatever rtspsrc does next.
+        if let Some(refusal) = attempt.poll() {
+            break Err(refusal_err(refusal));
+        }
         if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(200)) {
             match msg.view() {
                 gst::MessageView::Eos(_) => break Ok(()),
                 gst::MessageView::Error(e) => {
                     let debug = e.debug().map(|d| d.to_string()).unwrap_or_default();
-                    break Err(media_err(format!("{} ({debug})", e.error())));
+                    let text = format!("{} ({debug})", e.error());
+                    let kind = classify_error(&text);
+                    break Err(match attempt.failed(kind) {
+                        Some(refused) => refusal_err(refused),
+                        None if kind == FailureKind::AccessDenied => VmsError::device(
+                            DeviceProblem::AccessDenied,
+                            "the device doesn't let this account open the recording",
+                        ),
+                        None => media_err(text),
+                    });
                 }
                 _ => {}
             }

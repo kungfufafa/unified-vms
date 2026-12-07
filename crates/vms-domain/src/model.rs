@@ -136,8 +136,20 @@ impl Area {
             name: name.into().trim().to_string(),
             sort_order: 0,
         };
-        require_name("area name", &area.name)?;
+        area.validate()?;
         Ok(area)
+    }
+
+    /// Checks what serde can't: the name rules and that the area isn't its own parent.
+    /// Cycles across several areas and parents in another site are the caller's to check.
+    pub fn validate(&self) -> VmsResult<()> {
+        require_name("area name", &self.name)?;
+        if self.parent_id.as_ref() == Some(&self.id) {
+            return Err(VmsError::Validation(
+                "an area can't be its own parent".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -208,12 +220,20 @@ impl Device {
     }
 }
 
+/// Longest host accepted: the longest DNS name.
+const MAX_HOST_CHARS: usize = 253;
+
 /// Host must be a bare hostname/IP: credentials and schemes are rejected so they can never
-/// leak into labels, logs or the database through this field.
+/// leak into labels, logs or the database through this field. At most 253 characters.
 pub fn validate_host(host: &str) -> VmsResult<()> {
     let host = host.trim();
     if host.is_empty() {
         return Err(VmsError::Validation("host is required".into()));
+    }
+    if host.chars().count() > MAX_HOST_CHARS {
+        return Err(VmsError::Validation(format!(
+            "host is longer than {MAX_HOST_CHARS} characters"
+        )));
     }
     if host.contains('@') || host.contains("://") || host.contains('/') {
         return Err(VmsError::Validation(
@@ -227,6 +247,9 @@ pub fn validate_host(host: &str) -> VmsResult<()> {
     }
     Ok(())
 }
+
+/// Highest channel index a [`Channel`] may have; indexes start at 1.
+pub const MAX_CHANNEL_INDEX: u32 = 512;
 
 /// A camera channel of a device (NVR channel N, or the single channel of an IPC).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -264,8 +287,10 @@ impl Channel {
 
     pub fn validate(&self) -> VmsResult<()> {
         require_name("channel name", &self.name)?;
-        if self.index == 0 {
-            return Err(VmsError::Validation("channel index starts at 1".into()));
+        if !(1..=MAX_CHANNEL_INDEX).contains(&self.index) {
+            return Err(VmsError::Validation(format!(
+                "channel index must be between 1 and {MAX_CHANNEL_INDEX}"
+            )));
         }
         for path in [&self.live_path_override, &self.sub_path_override]
             .into_iter()
@@ -277,10 +302,16 @@ impl Channel {
     }
 }
 
-/// A manual RTSP path must not embed a host or credentials.
+/// A manual RTSP path must not embed a host or credentials, and has no whitespace or
+/// control characters (they would split or inject lines in an RTSP request).
 pub fn validate_rtsp_path(path: &str) -> VmsResult<()> {
     if !path.starts_with('/') {
         return Err(VmsError::Validation("RTSP path must start with '/'".into()));
+    }
+    if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(VmsError::Validation(
+            "RTSP path must not contain spaces or control characters".into(),
+        ));
     }
     if path.contains('@') || path.contains("://") {
         return Err(VmsError::Validation(
@@ -346,16 +377,59 @@ pub enum VideoCodec {
     Other,
 }
 
+/// Longest name accepted, in characters.
+const MAX_NAME_CHARS: usize = 120;
+
+/// Checks a display name (site, area, device, camera, group, layout or person): not blank,
+/// at most 120 characters, and free of characters that are invisible or change how the
+/// text around them reads (control characters, bidi overrides and marks, zero-width
+/// characters), so two different names can't look the same.
+pub fn validate_name(name: &str) -> VmsResult<()> {
+    require_name("name", name)
+}
+
+/// [`validate_name`] with the kind of name in the error message.
 pub(crate) fn require_name(what: &str, value: &str) -> VmsResult<()> {
     if value.trim().is_empty() {
         return Err(VmsError::Validation(format!("{what} is required")));
     }
-    if value.chars().count() > 120 {
+    if value.chars().count() > MAX_NAME_CHARS {
         return Err(VmsError::Validation(format!(
-            "{what} is longer than 120 characters"
+            "{what} is longer than {MAX_NAME_CHARS} characters"
+        )));
+    }
+    if value.chars().any(is_hidden_char) {
+        return Err(VmsError::Validation(format!(
+            "{what} contains control or invisible characters"
         )));
     }
     Ok(())
+}
+
+/// Characters that can't be seen or that reorder the text around them.
+fn is_hidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            // Soft hyphen, Arabic letter mark, Mongolian vowel separator.
+            '\u{00AD}' | '\u{061C}' | '\u{180E}'
+            // Zero-width space, non-joiner and joiner; left-to-right and right-to-left marks.
+            | '\u{200B}'..='\u{200F}'
+            // Line and paragraph separators.
+            | '\u{2028}' | '\u{2029}'
+            // Bidi embeddings and overrides.
+            | '\u{202A}'..='\u{202E}'
+            // Word joiner and invisible operators.
+            | '\u{2060}'..='\u{2064}'
+            // Bidi isolates and deprecated format characters.
+            | '\u{2066}'..='\u{206F}'
+            // Hangul fillers, which render as blanks.
+            | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}'
+            // Zero-width no-break space (byte order mark), interlinear annotations.
+            | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}'
+            // Tag characters.
+            | '\u{E0000}'..='\u{E007F}'
+        )
 }
 
 #[cfg(test)]
@@ -414,5 +488,135 @@ mod tests {
     #[test]
     fn channel_index_starts_at_one() {
         assert!(Channel::new(DeviceId::new(), 0, "x").is_err());
+    }
+
+    #[test]
+    fn channel_index_is_capped() {
+        let device = DeviceId::new();
+        Channel::new(device.clone(), MAX_CHANNEL_INDEX, "Last").unwrap();
+        assert!(Channel::new(device.clone(), MAX_CHANNEL_INDEX + 1, "Too far").is_err());
+        let mut ch = Channel::new(device, 1, "Lobby").unwrap();
+        ch.index = u32::MAX;
+        assert_eq!(
+            ch.validate().unwrap_err(),
+            VmsError::Validation("channel index must be between 1 and 512".into())
+        );
+    }
+
+    #[test]
+    fn names_reject_hidden_and_control_characters() {
+        for good in [
+            "Kantor Pusat",
+            "Parkiran B2 — sisi timur",
+            "Gudang 📦",
+            "カメラ 1",
+            "a",
+        ] {
+            validate_name(good).unwrap();
+        }
+        for bad in [
+            "Lobby\tEast",
+            "Lobby\nEast",
+            "Lobby\r",
+            "\u{7}Bell",
+            "Lobby\u{7F}",
+            "Lobby\u{85}",
+            // Bidi overrides, embeddings, isolates and marks.
+            "Exit\u{202E}tixE",
+            "\u{202A}Lobby",
+            "\u{2066}Lobby\u{2069}",
+            "Lobby\u{200F}",
+            "Lobby\u{061C}",
+            // Zero-width and other invisible characters.
+            "Lob\u{200B}by",
+            "Lob\u{200C}by",
+            "Lob\u{200D}by",
+            "Lob\u{2060}by",
+            "\u{FEFF}Lobby",
+            "Lob\u{AD}by",
+            "Lobby\u{3164}",
+            "Lobby\u{E0041}",
+            "Lobby\u{2028}East",
+            "\u{200B}",
+        ] {
+            assert_eq!(
+                validate_name(bad).unwrap_err(),
+                VmsError::Validation("name contains control or invisible characters".into()),
+                "{bad:?}"
+            );
+        }
+        assert!(validate_name("").is_err());
+        assert!(validate_name("   ").is_err());
+        validate_name(&"é".repeat(120)).unwrap();
+        assert_eq!(
+            validate_name(&"é".repeat(121)).unwrap_err(),
+            VmsError::Validation("name is longer than 120 characters".into())
+        );
+    }
+
+    #[test]
+    fn every_name_uses_the_name_rules() {
+        assert!(Site::new("Kantor\u{202E}", "Asia/Jakarta").is_err());
+        assert!(Channel::new(DeviceId::new(), 1, "Cam\u{200B}1").is_err());
+        assert!(Area::new(SiteId::new(), None, "Lantai\t2").is_err());
+        let mut d = Device::new(SiteId::new(), "NVR", Vendor::Hikvision, "10.0.0.1");
+        d.validate().unwrap();
+        d.name = "NVR\u{2066}".into();
+        assert!(d.validate().is_err());
+    }
+
+    #[test]
+    fn area_validate_checks_what_serde_skips() {
+        let site = SiteId::new();
+        let mut area = Area::new(site.clone(), None, "Lantai 2").unwrap();
+        area.validate().unwrap();
+        area.parent_id = Some(AreaId::new());
+        area.validate().unwrap();
+        area.parent_id = Some(area.id.clone());
+        assert!(area.validate().is_err());
+        let blank = Area {
+            id: AreaId::new(),
+            site_id: site,
+            parent_id: None,
+            name: " ".into(),
+            sort_order: 0,
+        };
+        assert!(blank.validate().is_err());
+    }
+
+    #[test]
+    fn rtsp_path_rejects_whitespace_and_control_characters() {
+        for bad in [
+            "/live main",
+            "/live\tmain",
+            "/live\r\nAuthorization: x",
+            "/live\n",
+            "/live\u{0}",
+            "/live\u{7F}",
+            "/live\u{A0}",
+        ] {
+            assert_eq!(
+                validate_rtsp_path(bad).unwrap_err(),
+                VmsError::Validation(
+                    "RTSP path must not contain spaces or control characters".into()
+                ),
+                "{bad:?}"
+            );
+        }
+        validate_rtsp_path("/Streaming/Channels/101").unwrap();
+        validate_rtsp_path("/cam/realmonitor?channel=1&subtype=1").unwrap();
+    }
+
+    #[test]
+    fn host_length_is_capped() {
+        validate_host(&"a".repeat(253)).unwrap();
+        assert_eq!(
+            validate_host(&"a".repeat(254)).unwrap_err(),
+            VmsError::Validation("host is longer than 253 characters".into())
+        );
+        let label = "a".repeat(63);
+        let long_name = [label.as_str(); 4].join(".");
+        assert_eq!(long_name.len(), 255);
+        assert!(validate_host(&long_name).is_err());
     }
 }

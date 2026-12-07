@@ -4,10 +4,28 @@
 //! Decoded frames go through a single-slot "latest frame" buffer: the UI always gets the
 //! newest frame and stale frames are dropped instead of queued, bounding memory and latency.
 //! Frames are scaled in the pipeline to the tile size so the grid never holds full 4K copies.
+//!
+//! Signing in to devices is guarded against lockouts: once the device refuses a password,
+//! nothing sends it to the device again until it changes or a connection check passes, and a
+//! device that offers only Basic sign-in gets no password (see [`RtspAttempt`], [`RtspGuard`],
+//! [`clear_rejections`], [`note_rejection`], [`note_acceptance`] and [`note_proven`]). A
+//! stream the device refuses while another stream worked with the password is re-proved: one
+//! more sign-in, to the stream that worked last, tells a changed password (it then counts for
+//! the device) from a stream this account may not open (it fails alone, [`Refused::Stream`]).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod attempt;
+mod breaker;
+mod guard;
+mod preflight;
+mod reproof;
 mod session;
 
+pub use attempt::{Denied, Refused, RtspAttempt};
+pub use breaker::{
+    clear_rejections, has_worked, is_rejected, note_acceptance, note_proven, note_rejection,
+};
+pub use guard::{AuthRefusal, RtspGuard};
 pub use session::*;
 
 use std::fmt;
@@ -80,20 +98,26 @@ impl fmt::Debug for Frame {
 }
 
 /// Map a GStreamer error text to a failure class (PRD §4.5 diagnostics).
+///
+/// An RTSP 403 (Forbidden) is [`FailureKind::AccessDenied`], not a refused password: the
+/// account signed in but may not watch, and retrying can't fix that. Status codes only count
+/// the way rtspsrc writes them ("Forbidden (403)"), so source positions in the debug text such
+/// as `gstrtspsrc.c(7403)` don't change the class.
 pub fn classify_error(text: &str) -> FailureKind {
     let t = text.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| t.contains(n));
-    if has(&["401", "unauthorized", "authentication", "not authorized"]) {
+    let status = |codes: &[u16]| codes.iter().any(|code| has_status(&t, *code));
+    if has(&["forbidden"]) || status(&[403]) {
+        FailureKind::AccessDenied
+    } else if has(&["unauthorized", "authentication", "not authorized"]) || status(&[401]) {
         FailureKind::Authentication
-    } else if has(&["404", "not found", "no such stream"]) && !has(&["plugin", "element"]) {
+    } else if (has(&["not found", "no such stream"]) || status(&[404]))
+        && !has(&["plugin", "element"])
+    {
         FailureKind::NotFound
-    } else if has(&[
-        "453",
-        "503",
-        "not enough bandwidth",
-        "service unavailable",
-        "too many",
-    ]) {
+    } else if has(&["not enough bandwidth", "service unavailable", "too many"])
+        || status(&[453, 503])
+    {
         FailureKind::DeviceLimit
     } else if has(&[
         "missing plugin",
@@ -117,6 +141,18 @@ pub fn classify_error(text: &str) -> FailureKind {
     } else {
         FailureKind::Unknown
     }
+}
+
+/// Whether `text` carries status `code` as rtspsrc reports it: `({code})` at the start or
+/// after white space, as in "Forbidden (403)".
+fn has_status(text: &str, code: u16) -> bool {
+    let needle = format!("({code})");
+    text.match_indices(&needle).any(|(i, _)| {
+        text[..i]
+            .chars()
+            .next_back()
+            .is_none_or(char::is_whitespace)
+    })
 }
 
 #[cfg(test)]
@@ -143,6 +179,63 @@ mod tests {
             FailureKind::DeviceLimit
         );
         assert_eq!(classify_error("weird"), FailureKind::Unknown);
+    }
+
+    #[test]
+    fn rtsp_forbidden_is_a_permanent_access_failure() {
+        // rtspsrc reports RTSP statuses as "{error} ({debug})".
+        for text in [
+            "Unhandled error (Forbidden (403))",
+            "Could not open resource for reading. (Forbidden (403))",
+            "FORBIDDEN",
+        ] {
+            let kind = classify_error(text);
+            assert_eq!(kind, FailureKind::AccessDenied, "{text}");
+            assert!(kind.is_permanent(), "{text}");
+        }
+        // Unless the device says the account isn't authorized at all.
+        assert_eq!(
+            classify_error("Unauthorized (401)"),
+            FailureKind::Authentication
+        );
+    }
+
+    #[test]
+    fn statuses_count_only_as_rtspsrc_writes_them() {
+        // rtspsrc: "{message} ({file}({line}): {function} (): {element}:\n{reason} ({code}))".
+        let debug = |line: u32, reason: &str| {
+            format!(
+                "Unhandled error (../gst/rtsp/gstrtspsrc.c({line}): gst_rtspsrc_send (): \
+                 /GstPipeline:pipeline0/GstRTSPSrc:src:\n{reason})"
+            )
+        };
+        assert_eq!(
+            classify_error(&debug(7502, "Session Full (453)")),
+            FailureKind::DeviceLimit
+        );
+        assert_eq!(
+            classify_error(&debug(7502, "Nope (403)")),
+            FailureKind::AccessDenied
+        );
+        assert_eq!(
+            classify_error(&debug(7502, "Nope (401)")),
+            FailureKind::Authentication
+        );
+        assert_eq!(
+            classify_error(&debug(7502, "Gone (404)")),
+            FailureKind::NotFound
+        );
+        // Line numbers that look like statuses don't count.
+        for line in [401, 403, 404, 453, 503, 7403, 5401] {
+            let text = format!(
+                "Could not open resource for reading. (../gst/rtsp/gstrtspsrc.c({line}): \
+                 gst_rtspsrc_retrieve_sdp (): /GstPipeline:p/GstRTSPSrc:src:\nFailed to connect.)"
+            );
+            assert_eq!(classify_error(&text), FailureKind::Transport, "{text}");
+        }
+        assert!(has_status("(401) at the start", 401));
+        assert!(!has_status("x(401)", 401));
+        assert!(!has_status("(4011)", 401));
     }
 
     #[test]

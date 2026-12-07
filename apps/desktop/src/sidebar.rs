@@ -1,25 +1,51 @@
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use vms_domain::{Channel, Device, DeviceId, GridSize, Site, Vendor};
-use vms_security::DeviceCredential;
+use vms_application::{AppService, ProbeResult};
+use vms_domain::{Channel, Device, DeviceId, DeviceProblem, GridSize, Vendor, VmsResult};
+use vms_media::AuthRefusal;
 
-use crate::root::Root;
+use crate::device_rules::{BRANDS, CheckOutcome, check_outcome, reopen_after_check};
+use crate::location_rules::SidebarTab;
+use crate::problem_text::{error_line, problem_text};
+use crate::root::{DeviceHealth, Root, SidebarRow};
 use crate::theme::*;
 
-const VENDORS: [Vendor; 4] = [
-    Vendor::Hikvision,
-    Vendor::Dahua,
-    Vendor::Ezviz,
-    Vendor::GenericRtsp,
-];
+/// Widest the time zone next to a site's name gets before it is cut short.
+const TZ_MAX_W: f32 = 112.;
+
+/// Checks a device with its saved password. A wrong password also returns the username it
+/// was refused for, to count it. Talks to the device and the password store: call it off the
+/// UI thread.
+pub fn probe_counting_refusal(
+    app: &AppService,
+    id: &DeviceId,
+) -> (VmsResult<ProbeResult>, Option<String>) {
+    let result = app.probe_device(id);
+    let wrong = matches!(
+        check_outcome(&result),
+        CheckOutcome::Refused(DeviceProblem::CredentialsRejected { .. })
+    );
+    let user = if wrong {
+        app.device_username(id).ok().flatten()
+    } else {
+        None
+    };
+    (result, user)
+}
+
+/// A sidebar row's background: raised when selected, else the sidebar's own.
+fn row_bg(selected: bool) -> u32 {
+    if selected { RAISED } else { BG_DEEP }
+}
 
 impl Root {
-    /// Health counters for the cameras on screen (PRD dashboard).
+    /// Health counters for the cameras on screen (PRD dashboard). A dot only takes its color
+    /// when the count is above zero, so a calm grid reads calm.
     fn render_health(&self) -> Div {
         use vms_domain::SessionState as S;
         let (mut live, mut playback, mut waiting, mut offline) = (0, 0, 0, 0);
         for t in self.tiles.iter().filter(|t| t.channel.is_some()) {
-            match t.state() {
+            match t.display_state() {
                 S::Playing | S::Paused if t.playback.is_some() => playback += 1,
                 S::Playing | S::Paused => live += 1,
                 S::Offline { .. } => offline += 1,
@@ -27,124 +53,398 @@ impl Root {
                 _ => waiting += 1,
             }
         }
+        let stat = |n: usize, color: u32, what: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(dot(if n > 0 { color } else { RAISED }))
+                .child(
+                    div()
+                        .font_family(MONO)
+                        .text_color(rgb(if n > 0 { TEXT } else { MUTED }))
+                        .child(n.to_string()),
+                )
+                .child(div().text_color(rgb(MUTED)).child(what))
+        };
         div()
             .flex()
-            .gap_2()
-            .text_xs()
-            .child(
-                div()
-                    .text_color(rgb(0x22c55e))
-                    .child(format!("{live} live")),
-            )
+            .items_center()
+            .gap(px(16.))
+            .text_size(px(12.))
+            .child(stat(live, OK, "live"))
             .when(playback > 0, |d| {
-                d.child(
-                    div()
-                        .text_color(rgb(0x60a5fa))
-                        .child(format!("{playback} playback")),
-                )
+                d.child(stat(playback, ACCENT_INK, "playback"))
             })
-            .child(
-                div()
-                    .text_color(rgb(0xeab308))
-                    .child(format!("{waiting} connecting")),
-            )
-            .child(
-                div()
-                    .text_color(rgb(0xef4444))
-                    .child(format!("{offline} offline")),
-            )
+            .child(stat(waiting, WARN, "connecting"))
+            .child(stat(offline, DANGER, "offline"))
     }
 
     pub fn render_main(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let user = self
-            .app
-            .current_user()
-            .map(|u| format!("{} · {}", u.display_name, u.role.label()));
-        let top = div()
-            .h(px(40.))
-            .px_3()
-            .flex()
-            .items_center()
-            .gap_2()
-            .bg(rgb(PANEL))
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Unified VMS"),
-            )
-            .child(div().flex_1())
-            .child(self.render_health())
-            .children(GridSize::ALL.map(|g| {
-                toggle(
-                    ("grid", g.cells()),
-                    format!("{}", g.cells()),
-                    self.grid == g,
+        let user = self.app.current_user();
+        let cameras = self.has_cameras();
+        let (admin, users, audit) = (
+            self.perms.manage_device,
+            self.perms.manage_users,
+            self.perms.view_audit,
+        );
+        let grid_icon = |g: GridSize| match g {
+            GridSize::One => (crate::assets::ICON_GRID_1, "1×1 (1 camera)"),
+            GridSize::Four => (crate::assets::ICON_GRID_4, "2×2 (4 cameras)"),
+            GridSize::Nine => (crate::assets::ICON_GRID_9, "3×3 (9 cameras)"),
+            GridSize::Sixteen => (crate::assets::ICON_GRID_16, "4×4 (16 cameras)"),
+        };
+        let top =
+            div()
+                .flex_none()
+                .h(px(48.))
+                .px(px(16.))
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .bg(rgb(BG_DEEP))
+                .border_b_1()
+                .border_color(hairline())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(img(crate::assets::LOGO).size(px(20.)).flex_none())
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Unified VMS"),
+                        ),
                 )
-                .on_click(cx.listener(move |this, _, window, cx| this.set_grid(g, window, cx)))
-            }))
-            .child(
-                toggle("users", "Users", self.show_users).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.toggle_users();
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(
-                toggle("audit", "Audit", self.show_audit).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.show_audit = !this.show_audit;
-                        if this.show_audit {
-                            this.show_users = false;
-                            match this.app.audit_events(300) {
-                                Ok(a) => this.audit = a,
-                                Err(e) => {
-                                    this.show_audit = false;
-                                    this.set_status(e.to_string(), true);
-                                }
-                            }
-                        }
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(user.unwrap_or_default()),
-            )
-            .child(
-                button("logout", "Sign out")
-                    .on_click(cx.listener(|this, _, window, cx| this.logout(window, cx))),
-            );
+                .child(div().flex_1())
+                .when(cameras, |d| {
+                    d.child(self.render_health())
+                        .child(vrule())
+                        .child(segmented().children(GridSize::ALL.map(|g| {
+                            let (path, tip) = grid_icon(g);
+                            let on = self.grid == g;
+                            div()
+                                .id(("grid", g.cells()))
+                                .size(px(28.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .when(on, |d| d.bg(rgb(RAISED)))
+                                .when(!on, |d| d.hover(|s| s.bg(rgb(CARD))))
+                                .tooltip(tooltip(tip))
+                                .child(icon(path).text_color(rgb(if on { TEXT } else { MUTED })))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.set_grid(g, window, cx)
+                                }))
+                        })))
+                        .child(vrule())
+                })
+                .when_some(self.update.available_release().cloned(), |d, rel| {
+                    let label = if self.update.is_busy() || self.update.is_downloading() {
+                        "Updating…".to_string()
+                    } else {
+                        format!("Update {}", rel.tag)
+                    };
+                    d.child(
+                        icon_label_button("top-update", crate::assets::ICON_DOWNLOAD, label)
+                            .bg(rgba((ACCENT << 8) | 0x24))
+                            .border_color(rgba((ACCENT << 8) | 0x66))
+                            .hover(|s| s.bg(rgba((ACCENT << 8) | 0x38)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_update_dialog(window, cx)
+                            })),
+                    )
+                    .child(vrule())
+                })
+                .when(admin, |d| {
+                    d.child(
+                        icon_label_button("setup-file", crate::assets::ICON_SETUP, "Setup file")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_setup_chooser(window, cx)
+                            })),
+                    )
+                    .child(vrule())
+                })
+                .when(users || audit, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .when(users, |d| {
+                                d.child(
+                                    icon_toggle(
+                                        "users",
+                                        crate::assets::ICON_USERS,
+                                        "Users",
+                                        self.show_users,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.toggle_users(cx);
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(audit, |d| {
+                                d.child(
+                                    icon_toggle(
+                                        "audit",
+                                        crate::assets::ICON_AUDIT,
+                                        "Audit",
+                                        self.show_audit,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.toggle_audit(cx);
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
+                    .child(vrule())
+                })
+                .when_some(user, |d, u| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .child(div().text_size(px(13.)).child(u.display_name))
+                            .child(hint(u.role.label())),
+                    )
+                })
+                .child(
+                    icon_button("logout", crate::assets::ICON_LOG_OUT, "Sign out")
+                        .on_click(cx.listener(|this, _, window, cx| this.logout(window, cx))),
+                );
+        let center = if self.devices.is_empty() {
+            self.render_empty(cx).into_any_element()
+        } else {
+            self.render_grid(cx).into_any_element()
+        };
         div().size_full().flex().flex_col().child(top).child(
             div()
                 .flex_1()
                 .min_h_0()
                 .flex()
                 .child(self.render_sidebar(cx))
-                .child(self.render_grid(cx))
-                .child(self.render_right(cx)),
+                .child(center)
+                // Recordings need a camera; Users and Audit don't.
+                .when(cameras || self.show_users || self.show_audit, |d| {
+                    d.child(self.render_right(cx))
+                }),
         )
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let q = self.search.read(cx).text().trim().to_lowercase();
-        let hit = |s: &str| q.is_empty() || s.to_lowercase().contains(&q);
-        let mut list = div()
-            .id("tree")
+    fn toggle_audit(&mut self, cx: &mut Context<Self>) {
+        self.show_audit = !self.show_audit;
+        if self.show_audit {
+            if self.show_users {
+                self.show_users = false;
+                self.forget_new_password(cx);
+            }
+            match self.app.audit_events(300) {
+                Ok(a) => self.audit = a,
+                Err(e) => {
+                    self.show_audit = false;
+                    self.set_status(e.to_string(), true);
+                }
+            }
+        }
+    }
+
+    /// The grid area while there are no devices: the welcome card for administrators,
+    /// a note for everyone else.
+    fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let admin = self.perms.manage_device;
+        let content = if admin {
+            div()
+                .w(px(480.))
+                .flex()
+                .flex_col()
+                .gap(px(20.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Add your first recorder or camera"),
+                        )
+                        .child(hint("You need the device's IP address and password")),
+                )
+                .children(self.secrets_notice())
+                .child(div().flex().flex_col().gap(px(8.)).children(BRANDS.map(
+                    |(vendor, what)| {
+                        brand_card(
+                            SharedString::from(format!("brand-{}", vendor.as_str())),
+                            vendor.label(),
+                            what,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.open_add_device(Some(vendor), window, cx)
+                            },
+                        ))
+                    },
+                )))
+                .child(div().flex().child(
+                    text_button("import-setup", "Import a setup file").on_click(
+                        cx.listener(|this, _, window, cx| this.open_import_setup(window, cx)),
+                    ),
+                ))
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("No cameras yet"),
+                )
+                .child(hint("Ask an administrator to give you access to cameras"))
+        };
+        div()
+            .id("empty")
             .flex_1()
-            .min_h_0()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .p(px(32.))
             .flex()
             .flex_col()
-            .gap_1()
-            .overflow_y_scroll();
+            .items_center()
+            .justify_center()
+            .bg(rgb(BG))
+            .child(content)
+    }
+
+    /// Selects a sidebar row so its actions stay visible; selecting it again clears it.
+    fn select_row(&mut self, row: SidebarRow, cx: &mut Context<Self>) {
+        self.selected_row = if self.selected_row.as_ref() == Some(&row) {
+            None
+        } else {
+            Some(row)
+        };
+        cx.notify();
+    }
+
+    /// The buttons of a row's actions, on the row's own background.
+    fn row_actions(selected: bool) -> Div {
+        div()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .rounded_r(px(6.))
+            .bg(rgb(row_bg(selected)))
+    }
+
+    /// `actions` over the right end of a row, `right` from its edge: always shown on the
+    /// selected row, else only while the row is hovered. They take no room of their own, so
+    /// the name and the second line keep the whole width while the actions are hidden; a
+    /// short fade leads into them.
+    fn action_overlay(group: SharedString, selected: bool, right: f32, actions: Div) -> Div {
+        let bg = row_bg(selected);
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right(px(right))
+            .flex()
+            .when(!selected, |d| {
+                d.invisible().group_hover(group, |s| s.visible())
+            })
+            .child(div().w(px(16.)).h_full().bg(linear_gradient(
+                90.,
+                linear_color_stop(rgba(bg << 8), 0.),
+                linear_color_stop(rgb(bg), 1.),
+            )))
+            .child(actions)
+    }
+
+    /// Status dot of a device's last connection check, for administrators. A red or amber
+    /// dot opens Edit connection with what the check found.
+    fn health_dot(&self, dev: &Device, cx: &mut Context<Self>) -> AnyElement {
+        let id = SharedString::from(format!("health-{}", dev.id));
+        let did = dev.id.clone();
+        let open_edit = cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.open_edit_device(&did, false, window, cx)
+        });
+        match self.device_health.get(&dev.id) {
+            Some(DeviceHealth::Checking) => div()
+                .flex_none()
+                .size(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(crate::assets::ICON_LOADER))
+                .into_any_element(),
+            Some(DeviceHealth::Ok) => status_dot(id, OK)
+                .tooltip(tooltip("Connected"))
+                .into_any_element(),
+            Some(DeviceHealth::Warn(_)) => status_dot(id, WARN)
+                .cursor_pointer()
+                .tooltip(tooltip("Connected. Live video may not work"))
+                .on_click(open_edit)
+                .into_any_element(),
+            Some(DeviceHealth::Failed { problem, .. }) => {
+                let (title, _) =
+                    problem_text(problem, dev.vendor, &dev.host, dev.http_port, dev.rtsp_port);
+                status_dot(id, DANGER)
+                    .cursor_pointer()
+                    .tooltip(tooltip(title))
+                    .on_click(open_edit)
+                    .into_any_element()
+            }
+            None => status_dot(id, MUTED)
+                .tooltip(tooltip("Not checked"))
+                .into_any_element(),
+        }
+    }
+
+    /// Whether a device needs its password entered: none is saved, or the saved one is gone.
+    fn needs_password(&self, dev: &Device) -> bool {
+        dev.vendor != Vendor::GenericRtsp
+            && (dev.credential_ref.is_none()
+                || matches!(
+                    self.device_health.get(&dev.id),
+                    Some(DeviceHealth::Failed {
+                        problem: DeviceProblem::PasswordMissing,
+                        ..
+                    })
+                ))
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let admin = self.perms.manage_device;
+        let cameras = self.has_cameras();
+        let q = self.search.read(cx).text().trim().to_lowercase();
+        let hit = |s: &str| q.is_empty() || s.to_lowercase().contains(&q);
+        let on_screen: Vec<_> = self
+            .tiles
+            .iter()
+            .filter_map(|t| t.channel.as_ref().map(|(id, _)| id.clone()))
+            .collect();
+        let mut list = div().flex().flex_col().gap(px(2.));
+        let mut any = false;
         for site in &self.sites {
             let site_hit = hit(&site.name);
+            let site_devices = self.devices.iter().filter(|d| d.site_id == site.id).count();
             let shown: Vec<(&Device, Vec<&Channel>)> = self
                 .devices
                 .iter()
@@ -161,279 +461,580 @@ impl Root {
             if !q.is_empty() && shown.is_empty() {
                 continue;
             }
+            let first = !any;
+            any = true;
+            let site_row = SidebarRow::Site(site.id.clone());
+            let selected = self.selected_row.as_ref() == Some(&site_row);
+            let group = SharedString::from(format!("site-{}", site.id));
+            let (edit, remove) = (site.clone(), site.clone());
+            // Site: a section label, closer to its own devices than to the site above.
             list = list.child(
                 div()
-                    .mt_2()
-                    .text_sm()
-                    .font_weight(FontWeight::BOLD)
-                    .child(format!("{}  ({})", site.name, site.timezone)),
+                    .id(group.clone())
+                    .group(group.clone())
+                    .relative()
+                    .h(px(28.))
+                    .mt(px(if first { 0. } else { 16. }))
+                    .px(px(8.))
+                    .pr(px(2.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(6.))
+                    .when(selected, |d| d.bg(rgb(RAISED)))
+                    .child(icon(crate::assets::ICON_SITE))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT_2))
+                            .child(site.name.clone()),
+                    )
+                    // A long zone gives way to the site's name.
+                    .child(
+                        hint(site.timezone.clone())
+                            .flex_shrink()
+                            .min_w_0()
+                            .max_w(px(TZ_MAX_W))
+                            .truncate(),
+                    )
+                    .when_some(self.update.available_release().cloned(), |d, rel| {
+                        let label = if self.update.is_busy() || self.update.is_downloading() {
+                            "Updating…".to_string()
+                        } else {
+                            format!("Update {}", rel.tag)
+                        };
+                        d.child(
+                            icon_label_button("top-update", crate::assets::ICON_DOWNLOAD, label)
+                                .bg(rgba((ACCENT << 8) | 0x24))
+                                .border_color(rgba((ACCENT << 8) | 0x66))
+                                .hover(|s| s.bg(rgba((ACCENT << 8) | 0x38)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_update_dialog(window, cx)
+                                })),
+                        )
+                        .child(vrule())
+                    })
+                    .when(admin, |d| {
+                        d.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_row(site_row.clone(), cx)
+                            }))
+                            .child(Self::action_overlay(
+                                group.clone(),
+                                selected,
+                                2.,
+                                Self::row_actions(selected)
+                                    .child(
+                                        icon_button(
+                                            SharedString::from(format!("site-edit-{}", site.id)),
+                                            crate::assets::ICON_SETTINGS,
+                                            "Edit site",
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_edit_site(edit.clone(), window, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .when(site_devices == 0, |d| {
+                                        d.child(
+                                            icon_button(
+                                                SharedString::from(format!(
+                                                    "site-remove-{}",
+                                                    site.id
+                                                )),
+                                                crate::assets::ICON_TRASH,
+                                                "Remove site",
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_remove_site(
+                                                        remove.clone(),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                }),
+                                            ),
+                                        )
+                                    }),
+                            ))
+                    }),
             );
             for (dev, chans) in shown {
-                let did = dev.id.clone();
-                list = list.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_xs().child(format!(
-                            "{} · {} {}",
-                            dev.name,
-                            dev.vendor.label(),
-                            dev.kind.label()
-                        )))
-                        .child(
-                            button(SharedString::from(format!("probe-{}", dev.id)), "Probe")
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.probe(did.clone(), cx)),
-                                ),
-                        ),
-                );
+                let total_ch = self.channels.get(&dev.id).map_or(0, Vec::len);
+                let collapsed = q.is_empty() && self.collapsed_devices.contains(&dev.id);
+                list = list.child(self.render_device_row(dev, admin, collapsed, total_ch, cx));
+                if collapsed {
+                    continue;
+                }
                 for ch in chans {
                     let c = ch.clone();
                     let e = ch.clone();
-                    let row = div()
-                        .id(SharedString::from(format!("ch-{}", ch.id)))
-                        .flex_1()
-                        .pl_4()
-                        .rounded_sm()
-                        .text_sm()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(0x252a33)))
-                        .child(format!("- {}", ch.name))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.assign_channel(&c, window, cx)
-                        }));
-                    list = list.child(div().flex().items_center().child(row).child(
-                        button(SharedString::from(format!("edit-{}", ch.id)), "Edit").on_click(
-                            cx.listener(move |this, _, _, cx| this.open_editor(e.clone(), cx)),
-                        ),
-                    ));
+                    let shown_now = on_screen.contains(&ch.id);
+                    list = list.child(
+                        row(SharedString::from(format!("ch-{}", ch.id)))
+                            .pl(px(32.))
+                            .pr(px(2.))
+                            .child(
+                                icon(crate::assets::ICON_VIDEO).text_color(rgb(if shown_now {
+                                    ACCENT_INK
+                                } else {
+                                    MUTED
+                                })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(rgb(if shown_now { TEXT } else { TEXT_2 }))
+                                    .child(ch.name.clone()),
+                            )
+                            .when_some(self.update.available_release().cloned(), |d, rel| {
+                                let label = if self.update.is_busy() || self.update.is_downloading()
+                                {
+                                    "Updating…".to_string()
+                                } else {
+                                    format!("Update {}", rel.tag)
+                                };
+                                d.child(
+                                    icon_label_button(
+                                        "top-update",
+                                        crate::assets::ICON_DOWNLOAD,
+                                        label,
+                                    )
+                                    .bg(rgba((ACCENT << 8) | 0x24))
+                                    .border_color(rgba((ACCENT << 8) | 0x66))
+                                    .hover(|s| s.bg(rgba((ACCENT << 8) | 0x38)))
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| this.open_update_dialog(window, cx),
+                                    )),
+                                )
+                                .child(vrule())
+                            })
+                            .when(admin, |d| {
+                                d.child(
+                                    icon_button(
+                                        SharedString::from(format!("edit-{}", ch.id)),
+                                        crate::assets::ICON_PENCIL,
+                                        "Edit camera",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_editor(e.clone(), cx)
+                                        },
+                                    )),
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.assign_channel(&c, window, cx)
+                            })),
+                    );
                 }
             }
         }
+        if !q.is_empty() && !any {
+            list = list.child(div().px(px(8.)).child(hint("No cameras match")));
+        } else if self.devices.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(8.))
+                    .pt(px(if any { 8. } else { 0. }))
+                    .child(hint(if admin {
+                        "No devices yet"
+                    } else {
+                        "No cameras yet"
+                    })),
+            );
+        }
         div()
-            .w(px(300.))
+            .w(px(272.))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
-            .gap_2()
-            .p_2()
-            .bg(rgb(PANEL))
+            .bg(rgb(BG_DEEP))
             .border_r_1()
-            .border_color(rgb(BORDER))
+            .border_color(hairline())
             .child(
                 div()
+                    .flex_none()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(heading("LOCATIONS & CAMERAS"))
+                    .flex_col()
+                    .gap(px(12.))
+                    .p(px(16.))
+                    .pb(px(12.))
                     .child(
-                        button("add-dev", if self.form.open { "Close" } else { "+ Device" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.form.open = !this.form.open;
-                                cx.notify();
-                            })),
-                    ),
+                        div()
+                            .h(px(28.))
+                            .flex()
+                            .items_center()
+                            .child(heading("Cameras")),
+                    )
+                    .when(cameras, |d| d.child(self.search.clone()))
+                    .when(cameras, |d| {
+                        let loc_label = if self.groups.is_empty() {
+                            "Locations".to_string()
+                        } else {
+                            format!("Locations ({})", self.groups.len())
+                        };
+                        d.child(
+                            segmented()
+                                .w_full()
+                                .child(
+                                    toggle(
+                                        "side-tab-devices",
+                                        "Devices",
+                                        self.sidebar_tab == SidebarTab::Devices,
+                                    )
+                                    .flex_1()
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.sidebar_tab = SidebarTab::Devices;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    toggle(
+                                        "side-tab-locations",
+                                        loc_label,
+                                        self.sidebar_tab == SidebarTab::Locations,
+                                    )
+                                    .flex_1()
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.sidebar_tab = SidebarTab::Locations;
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        )
+                    }),
             )
-            .child(self.search.clone())
-            .when(self.form.open, |d| d.child(self.render_form(cx)))
-            .when_some(self.render_editor(cx), |d, e| d.child(e))
-            .child(list.child(self.render_organize(cx)))
-            .child(
-                button("demo", "Add simulator site")
-                    .on_click(cx.listener(|this, _, _, cx| this.add_simulator(cx))),
-            )
-    }
-
-    fn render_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let f = &self.form;
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(BORDER))
-            .child(field("Site name", f.site_name.clone()))
-            .child(field("Site timezone (IANA)", f.site_tz.clone()))
-            .child(div().flex().flex_wrap().gap_1().children(VENDORS.map(|v| {
-                toggle(
-                    SharedString::from(format!("v-{}", v.as_str())),
-                    v.label(),
-                    f.vendor == v,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.form.vendor = v;
-                    cx.notify();
-                }))
-            })))
-            .child(field("Device name", f.name.clone()))
-            .child(field(
-                "Host / IP (no scheme, no credentials)",
-                f.host.clone(),
-            ))
             .child(
                 div()
+                    .id("tree")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(8.))
+                    .pb(px(16.))
                     .flex()
-                    .gap_2()
-                    .child(field("HTTP port", f.http_port.clone()).flex_1())
-                    .child(field("RTSP port", f.rtsp_port.clone()).flex_1()),
+                    .flex_col()
+                    .gap(px(12.))
+                    .when_some(self.render_editor(cx), |d, e| d.child(e))
+                    .map(|d| {
+                        if cameras && self.sidebar_tab == SidebarTab::Locations {
+                            d.child(self.render_locations_sidebar(&q, cx))
+                        } else {
+                            d.child(list)
+                        }
+                    }),
             )
-            .child(
-                toggle("https", "HTTPS (verified TLS)", f.https).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.form.https = !this.form.https;
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(field("Username", f.user.clone()))
-            .child(field(
-                "Password (stored in OS credential vault)",
-                f.pass.clone(),
-            ))
-            .child(
-                primary("save-dev", "Save & probe")
-                    .on_click(cx.listener(|this, _, _, cx| this.save_device_form(cx))),
-            )
+            .when(admin, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .p(px(16.))
+                        .border_t_1()
+                        .border_color(hairline())
+                        .child(
+                            icon_label_button("add-device", crate::assets::ICON_PLUS, "Add device")
+                                .w_full()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_add_device(None, window, cx)
+                                })),
+                        ),
+                )
+            })
     }
 
-    fn ensure_site(&mut self, name: &str, tz: &str) -> vms_domain::VmsResult<Site> {
-        if let Some(s) = self
-            .sites
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(name.trim()))
-        {
-            return Ok(s.clone());
-        }
-        let site = Site::new(name, tz)?;
-        self.app.save_site(&site)?;
-        self.sites.push(site.clone());
-        Ok(site)
-    }
-
-    fn save_device_form(&mut self, cx: &mut Context<Self>) {
-        let t = |e: &Entity<crate::text_input::TextInput>| e.read(cx).text().trim().to_string();
-        let (site_name, tz) = (t(&self.form.site_name), t(&self.form.site_tz));
-        let (name, host) = (t(&self.form.name), t(&self.form.host));
-        let (http, rtsp, user) = (
-            t(&self.form.http_port),
-            t(&self.form.rtsp_port),
-            t(&self.form.user),
+    fn render_device_row(
+        &self,
+        dev: &Device,
+        admin: bool,
+        collapsed: bool,
+        camera_count: usize,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let dev_row = SidebarRow::Device(dev.id.clone());
+        let selected = self.selected_row.as_ref() == Some(&dev_row);
+        let group = SharedString::from(format!("dev-{}", dev.id));
+        // Generic RTSP devices have no connection form: only Remove (and the camera pencil).
+        let generic = dev.vendor == Vendor::GenericRtsp;
+        let action = |what: &str| SharedString::from(format!("{what}-{}", dev.id));
+        let (check, edit, remove, password, collapse_id) = (
+            dev.id.clone(),
+            dev.id.clone(),
+            dev.id.clone(),
+            dev.id.clone(),
+            dev.id.clone(),
         );
-        let pass = self.form.pass.read(cx).text();
-        let result = (|| {
-            let site = self.ensure_site(&site_name, &tz)?;
-            let mut d = Device::new(site.id, name, self.form.vendor, host);
-            let port = |s: &str| {
-                s.parse::<u16>()
-                    .map_err(|_| vms_domain::VmsError::Validation(format!("invalid port '{s}'")))
+        let second_line = if admin && self.needs_password(dev) {
+            div()
+                .id(action("password"))
+                .truncate()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(rgb(WARN))
+                .cursor_pointer()
+                .hover(|s| s.underline())
+                .child("No password · Enter password")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_edit_device(&password, true, window, cx)
+                }))
+                .into_any_element()
+        } else {
+            let suffix = if collapsed && camera_count > 0 {
+                format!(
+                    " · {camera_count} {}",
+                    if camera_count == 1 { "cam" } else { "cams" }
+                )
+            } else {
+                String::new()
             };
-            d.http_port = port(&http)?;
-            d.rtsp_port = port(&rtsp)?;
-            d.https = self.form.https;
-            let cred =
-                (!user.is_empty()).then(|| DeviceCredential::new(user.clone(), pass.clone()));
-            self.app.save_device(&mut d, cred.as_ref())?;
-            Ok::<_, vms_domain::VmsError>(d.id)
-        })();
-        self.form.pass.update(cx, |t, cx| t.set_text("", cx));
-        match result {
-            Ok(id) => {
-                self.form.open = false;
-                self.reload();
-                self.probe(id, cx);
-            }
-            Err(e) => self.set_status(e.to_string(), true),
-        }
-        cx.notify();
+            hint(format!(
+                "{} · {}{}",
+                dev.vendor.label(),
+                dev.kind.label(),
+                suffix
+            ))
+            .truncate()
+            .into_any_element()
+        };
+        div()
+            .id(group.clone())
+            .group(group.clone())
+            .relative()
+            .h(px(40.))
+            .px(px(4.))
+            .pr(px(2.))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .rounded(px(6.))
+            .when(selected, |d| d.bg(rgb(RAISED)))
+            .child(
+                icon_button(
+                    action("collapse"),
+                    if collapsed {
+                        crate::assets::ICON_CHEVRON_RIGHT
+                    } else {
+                        crate::assets::ICON_CHEVRON_DOWN
+                    },
+                    if collapsed {
+                        "Expand cameras"
+                    } else {
+                        "Collapse cameras"
+                    },
+                )
+                .size(px(22.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if !this.collapsed_devices.remove(&collapse_id) {
+                        this.collapsed_devices.insert(collapse_id.clone());
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(icon(crate::assets::ICON_DEVICE))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().child(dev.name.clone()))
+                    .child(second_line),
+            )
+            .when(admin, |d| {
+                d.cursor_pointer()
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.select_row(dev_row.clone(), cx)),
+                    )
+                    .child(Self::action_overlay(
+                        group,
+                        selected,
+                        // Left of the status dot (16 and the gap of 8), which stays visible.
+                        if generic { 2. } else { 26. },
+                        Self::row_actions(selected)
+                            .when(!generic, |d| {
+                                d.child(
+                                    icon_button(
+                                        action("check"),
+                                        crate::assets::ICON_PROBE,
+                                        "Check connection",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.check_connection(&check, window, cx)
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    icon_button(
+                                        action("edit"),
+                                        crate::assets::ICON_SETTINGS,
+                                        "Edit connection",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_edit_device(&edit, false, window, cx)
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(
+                                icon_button(
+                                    action("remove"),
+                                    crate::assets::ICON_TRASH,
+                                    "Remove device",
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_remove_device(&remove, window, cx)
+                                    },
+                                )),
+                            ),
+                    ))
+                    .when(!generic, |d| d.child(self.health_dot(dev, cx)))
+            })
     }
 
-    pub fn probe(&mut self, id: DeviceId, cx: &mut Context<Self>) {
-        self.set_status("Probing device…", false);
+    /// Checks the device's connection with its saved password and refreshes its cameras
+    /// (administrators). A refused password is counted for the lockout lines and held back
+    /// from video, searches and exports; a check that passes lets it go out again and reopens
+    /// the device's refused tiles, and the tiles an edit's failed live video check stopped
+    /// when this check's passed. Saving new connection values or removing the device
+    /// meanwhile drops the result.
+    pub fn probe(&mut self, id: DeviceId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dev) = self.devices.iter().find(|d| d.id == id).cloned() else {
+            return;
+        };
+        // One check per device at a time: a second click doesn't send the password again.
+        if self.device_health.get(&id) == Some(&DeviceHealth::Checking) {
+            return;
+        }
+        let generation = self.next_gen();
+        self.device_checks.insert(id.clone(), generation);
+        self.device_health
+            .insert(id.clone(), DeviceHealth::Checking);
+        self.set_status(format!("Checking {}…", dev.name), false);
         let app = self.app.clone();
-        cx.spawn(async move |this, cx| {
-            let res = cx
+        let session = self.session_gen;
+        cx.spawn_in(window, async move |this, cx| {
+            let (res, refused_user) = cx
                 .background_executor()
-                .spawn(async move { app.probe_device(&id) })
+                .spawn(async move { probe_counting_refusal(&app, &id) })
                 .await;
-            let _ = this.update(cx, |root, cx| {
+            let _ = this.update_in(cx, |root, window, cx| {
+                let signed_out = root.session_gen != session;
+                let current = signed_out || root.device_checks.get(&dev.id) == Some(&generation);
+                // Devices count wrong passwords per computer, across sign-outs, and a refused
+                // password stays held back while the app runs.
+                root.note_check(&dev, &res, refused_user.as_deref(), current);
+                if signed_out {
+                    return;
+                }
+                if !current {
+                    // The values it tried were replaced or the device is gone; the cameras
+                    // it may have refreshed still show.
+                    root.reload();
+                    cx.notify();
+                    return;
+                }
+                root.device_checks.remove(&dev.id);
+                let reopen = reopen_after_check(&res);
                 match res {
                     Ok(r) => {
-                        let model = r.model.unwrap_or_else(|| "unknown".into());
+                        let health = if r.warnings.is_empty() {
+                            DeviceHealth::Ok
+                        } else {
+                            DeviceHealth::Warn(r.warnings.clone())
+                        };
+                        root.device_health.insert(dev.id.clone(), health);
+                        let model = r.model.unwrap_or_else(|| dev.vendor.label().to_string());
                         root.set_status(
-                            format!("Probe ok: {} channel(s), model {model}", r.channels.len()),
+                            format!(
+                                "{}: {model}, {} camera{}",
+                                dev.name,
+                                r.channels.len(),
+                                if r.channels.len() == 1 { "" } else { "s" }
+                            ),
                             false,
-                        )
+                        );
                     }
-                    Err(e) => root.set_status(format!("Probe failed: {e}"), true),
+                    Err(e) => {
+                        let what =
+                            error_line(&e, dev.vendor, &dev.host, dev.http_port, dev.rtsp_port);
+                        root.device_health.insert(
+                            dev.id.clone(),
+                            DeviceHealth::Failed {
+                                problem: e.device_problem(),
+                                detail: e.to_string(),
+                            },
+                        );
+                        root.set_status(format!("{}: {what}", dev.name), true);
+                    }
                 }
                 root.reload();
+                root.reopen_checked_tiles(&dev.id, reopen, window, cx);
                 cx.notify();
             });
         })
         .detach();
+        cx.notify();
     }
 
-    /// Register the local `vms-simulator` (rtsp://127.0.0.1:8554/chN/main|sub) as a generic RTSP recorder.
-    fn add_simulator(&mut self, cx: &mut Context<Self>) {
-        let result = (|| {
-            let site = self.ensure_site("Simulator Lab", "Asia/Jakarta")?;
-            // Re-running setup only adds what is missing.
-            let existing: Vec<String> = self
-                .app
-                .devices(Some(&site.id))?
-                .into_iter()
-                .map(|d| d.name)
-                .collect();
-            let has = |name: &str| existing.iter().any(|n| n == name);
-            let cred = match (
-                std::env::var("VMS_SIM_USER"),
-                std::env::var("VMS_SIM_PASSWORD"),
-            ) {
-                (Ok(u), Ok(p)) => Some(DeviceCredential::new(u, p)),
-                _ => None,
-            };
-            if !has("vms-simulator") {
-                let mut d = Device::new(
-                    site.id.clone(),
-                    "vms-simulator",
-                    Vendor::GenericRtsp,
-                    "127.0.0.1",
-                );
-                d.rtsp_port = 8554;
-                self.app.save_device(&mut d, cred.as_ref())?;
-                for i in 1..=4u32 {
-                    let mut ch = Channel::new(d.id.clone(), i, format!("Sim Camera {i}"))?;
-                    ch.live_path_override = Some(format!("/ch{i}/main"));
-                    ch.sub_path_override = Some(format!("/ch{i}/sub"));
-                    self.app.save_channel(&ch)?;
+    /// What a connection check of `device` (as it was when the check started) with its saved
+    /// password means for the lockout lines and the password held back (see
+    /// [`crate::device_rules::Refusals`]). A check always sends the password, so a wrong one
+    /// counts, under `refused_user` when it's known. While the device still has the values
+    /// the check tried (`current`), a refusal holds the password back and a check that passed
+    /// lifts that.
+    pub fn note_check(
+        &mut self,
+        device: &Device,
+        result: &VmsResult<ProbeResult>,
+        refused_user: Option<&str>,
+        current: bool,
+    ) -> CheckOutcome {
+        let outcome = check_outcome(result);
+        match &outcome {
+            CheckOutcome::Refused(problem) => {
+                let detail = match result {
+                    Err(e) => e.to_string(),
+                    Ok(_) => AuthRefusal::Rejected.detail().to_string(),
+                };
+                let wrong = matches!(problem, DeviceProblem::CredentialsRejected { .. });
+                if wrong && let Some(user) = refused_user {
+                    self.refusals.sent(&device.host, user);
+                }
+                if current {
+                    self.refusals
+                        .saved_refused(&device.id, problem.clone(), &detail, true);
                 }
             }
-            if let Some(cred) = cred.as_ref().filter(|_| !has("vms-simulator NVR")) {
-                // The simulator's mock ISAPI recorder needs Digest credentials.
-                let mut nvr = Device::new(
-                    site.id.clone(),
-                    "vms-simulator NVR",
-                    Vendor::Hikvision,
-                    "127.0.0.1",
-                );
-                nvr.http_port = 8580;
-                nvr.rtsp_port = 8554;
-                self.app.save_device(&mut nvr, Some(cred))?;
+            CheckOutcome::Lifted if current => {
+                // vms-application lifted every refusal at the device's video address.
+                self.refusals.lift(&device.id);
+                self.refusals
+                    .lift_address(&self.devices, &device.host, device.rtsp_port);
             }
-            Ok::<_, vms_domain::VmsError>(())
-        })();
-        match result {
-            Ok(()) => self.set_status(
-                "Simulator site added. Start `vms-simulator`, then probe \"vms-simulator NVR\" (if added) for recordings.",
-                false,
-            ),
-            Err(e) => self.set_status(e.to_string(), true),
+            CheckOutcome::Lifted | CheckOutcome::Unchanged => {}
         }
-        self.reload();
-        cx.notify();
+        outcome
     }
 }

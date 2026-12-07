@@ -8,6 +8,33 @@ pub fn parse_timezone(name: &str) -> VmsResult<Tz> {
         .map_err(|_| VmsError::Validation(format!("unknown timezone '{name}'")))
 }
 
+/// Indonesian time zone abbreviations people type instead of IANA names.
+const TIMEZONE_ALIASES: [(&str, &str); 3] = [
+    ("WIB", "Asia/Jakarta"),
+    ("WITA", "Asia/Makassar"),
+    ("WIT", "Asia/Jayapura"),
+];
+
+/// The canonical IANA name for a time zone a person typed, or `None` when it isn't one.
+///
+/// Trims the input, matches IANA names in any letter case (`asia/jakarta` gives
+/// `Asia/Jakarta`) and accepts WIB, WITA and WIT for Asia/Jakarta, Asia/Makassar and
+/// Asia/Jayapura.
+pub fn normalize_timezone(input: &str) -> Option<String> {
+    let input = input.trim();
+    TIMEZONE_ALIASES
+        .iter()
+        .find(|(alias, _)| alias.eq_ignore_ascii_case(input))
+        .map(|(_, name)| *name)
+        .or_else(|| {
+            chrono_tz::TZ_VARIANTS
+                .iter()
+                .map(|tz| tz.name())
+                .find(|name| name.eq_ignore_ascii_case(input))
+        })
+        .map(str::to_string)
+}
+
 /// Half-open UTC interval `[start, end)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TimeRange {
@@ -152,6 +179,45 @@ mod tests {
 
     fn utc(h: u32, m: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 5, h, m, 0).unwrap()
+    }
+
+    #[test]
+    fn normalize_timezone_accepts_iana_names_and_indonesian_abbreviations() {
+        for (input, expected) in [
+            ("WIB", "Asia/Jakarta"),
+            ("wita", "Asia/Makassar"),
+            (" Wit ", "Asia/Jayapura"),
+            ("Asia/Jakarta", "Asia/Jakarta"),
+            ("asia/jakarta", "Asia/Jakarta"),
+            ("  ASIA/MAKASSAR\t", "Asia/Makassar"),
+            (
+                "america/argentina/buenos_aires",
+                "America/Argentina/Buenos_Aires",
+            ),
+            ("utc", "UTC"),
+            ("etc/gmt-7", "Etc/GMT-7"),
+        ] {
+            let name = normalize_timezone(input);
+            assert_eq!(name.as_deref(), Some(expected), "{input:?}");
+            parse_timezone(expected).unwrap();
+        }
+    }
+
+    #[test]
+    fn normalize_timezone_rejects_garbage() {
+        for input in [
+            "",
+            "   ",
+            "Mars/Olympus",
+            "Asia/Jakarta/Selatan",
+            "Asia / Jakarta",
+            "Jakarta",
+            "WIBB",
+            "GMT+7",
+            "Asia/Jakarta\u{0}",
+        ] {
+            assert_eq!(normalize_timezone(input), None, "{input:?}");
+        }
     }
 
     #[test]

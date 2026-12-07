@@ -70,9 +70,19 @@ struct NewAuditEventRef<'a> {
 
 impl Database {
     /// Append an event to the hash-chained audit log.
+    ///
+    /// Opens its own transaction. Inside a [`Database::write`] closure, run only the `*_in`
+    /// helpers (here [`Database::append_audit_in`]) and plain statements.
     pub fn append_audit(&mut self, e: &NewAuditEvent) -> VmsResult<AuditEvent> {
-        let tx = self.conn_mut().transaction().map_err(db_err)?;
-        let prev: String = tx
+        self.write(|db| db.append_audit_in(e))
+    }
+
+    /// [`Database::append_audit`] for use inside [`Database::write`], so the event commits
+    /// or rolls back with the change it records; fails outside a transaction.
+    pub fn append_audit_in(&self, e: &NewAuditEvent) -> VmsResult<AuditEvent> {
+        self.require_write("append_audit_in")?;
+        let prev: String = self
+            .conn()
             .query_row(
                 "SELECT hash FROM audit_events ORDER BY seq DESC LIMIT 1",
                 [],
@@ -93,26 +103,26 @@ impl Database {
             detail: &e.detail,
         };
         let hash = chain_hash(&prev, id.as_str(), &at_s, &r);
-        tx.execute(
-            "INSERT INTO audit_events
-             (id, at, user_id, username, action, target, outcome, detail, prev_hash, hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                id.as_str(),
-                at_s,
-                e.user_id.as_ref().map(|u| u.as_str()),
-                e.username,
-                e.action,
-                e.target,
-                r.outcome,
-                e.detail,
-                prev,
-                hash
-            ],
-        )
-        .map_err(db_err)?;
-        let seq = tx.last_insert_rowid();
-        tx.commit().map_err(db_err)?;
+        self.conn()
+            .execute(
+                "INSERT INTO audit_events
+                 (id, at, user_id, username, action, target, outcome, detail, prev_hash, hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    id.as_str(),
+                    at_s,
+                    e.user_id.as_ref().map(|u| u.as_str()),
+                    e.username,
+                    e.action,
+                    e.target,
+                    r.outcome,
+                    e.detail,
+                    prev,
+                    hash
+                ],
+            )
+            .map_err(db_err)?;
+        let seq = self.conn().last_insert_rowid();
         Ok(AuditEvent {
             seq,
             id,

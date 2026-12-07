@@ -60,7 +60,8 @@ thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-argon2 = { version = "0.5", features = ["std"] }
+argon2 = { version = "0.5", features = ["std", "zeroize"] }
+ring = "0.17"
 sha2 = "0.10"
 md-5 = "0.10"
 hex = "0.4"
@@ -89,6 +90,9 @@ opt-level = 1
 [profile.release]
 lto = "thin"
 codegen-units = 4
+# File and line numbers for Sentry stack traces. CI moves them out of the shipped binary
+# (dSYM on macOS, objcopy on Linux, PDB on Windows) and uploads them to Sentry.
+debug = "line-tables-only"
 
 # xattr 0.2.3 (pulled in by gpui via zed-async-tar) does not build with libc >= 0.2.190 on Linux.
 [patch.crates-io]

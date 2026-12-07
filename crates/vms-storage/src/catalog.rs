@@ -1,4 +1,4 @@
-use crate::{Database, bad_value, db_err, parse_ts, ts, unique_err};
+use crate::{Database, bad_value, db_err, fk_err, parse_ts, restrict_err, ts, unique_err};
 use rusqlite::{OptionalExtension, Row, params};
 use vms_domain::*;
 
@@ -107,7 +107,20 @@ impl Database {
     pub fn delete_site(&self, id: &SiteId) -> VmsResult<()> {
         self.conn()
             .execute("DELETE FROM sites WHERE id = ?1", [id.as_str()])
-            .map_err(|e| unique_err(e, "remove the site's devices before deleting it"))?;
+            .map_err(|e| restrict_err(e, "remove the site's devices before deleting it"))?;
+        Ok(())
+    }
+
+    /// Gives a site a placeholder name no one can type (names can't hold control
+    /// characters), so an import can hand its old name to another site in the same
+    /// transaction without breaking the unique-name rule.
+    pub(crate) fn park_site_name(&self, id: &SiteId) -> VmsResult<()> {
+        self.conn()
+            .execute(
+                "UPDATE sites SET name = ?2 WHERE id = ?1",
+                params![id.as_str(), format!("\u{1}{id}")],
+            )
+            .map_err(db_err)?;
         Ok(())
     }
 
@@ -126,8 +139,23 @@ impl Database {
                     area.sort_order
                 ],
             )
-            .map_err(db_err)?;
+            .map_err(fk_err)?;
         Ok(())
+    }
+
+    /// Every area of every site.
+    pub(crate) fn all_areas(&self) -> VmsResult<Vec<Area>> {
+        let mut s = self
+            .conn()
+            .prepare(
+                "SELECT id, site_id, parent_id, name, sort_order FROM areas
+                 ORDER BY site_id, sort_order, name, id",
+            )
+            .map_err(db_err)?;
+        s.query_map([], area_row)
+            .map_err(db_err)?
+            .collect::<Result<_, _>>()
+            .map_err(db_err)
     }
 
     pub fn areas(&self, site: &SiteId) -> VmsResult<Vec<Area>> {
@@ -185,7 +213,8 @@ impl Database {
 
     pub fn devices(&self, site: Option<&SiteId>) -> VmsResult<Vec<Device>> {
         let sql = format!(
-            "SELECT {DEVICE_COLS} FROM devices WHERE (?1 IS NULL OR site_id = ?1) ORDER BY name"
+            "SELECT {DEVICE_COLS} FROM devices WHERE (?1 IS NULL OR site_id = ?1)
+             ORDER BY name, id"
         );
         let mut s = self.conn().prepare(&sql).map_err(db_err)?;
         s.query_map([site.map(|s| s.as_str())], device_row)
@@ -259,6 +288,16 @@ impl Database {
             .ok_or_else(|| VmsError::not_found("channel", id))
     }
 
+    /// Every channel of every device.
+    pub(crate) fn all_channels(&self) -> VmsResult<Vec<Channel>> {
+        let sql = format!("SELECT {CHANNEL_COLS} FROM channels ORDER BY device_id, channel_index");
+        let mut s = self.conn().prepare(&sql).map_err(db_err)?;
+        s.query_map([], channel_row)
+            .map_err(db_err)?
+            .collect::<Result<_, _>>()
+            .map_err(db_err)
+    }
+
     /// Channels whose name, device name or site name contains `query` (case-insensitive).
     pub fn search_channels(&self, query: &str) -> VmsResult<Vec<Channel>> {
         let cols = CHANNEL_COLS
@@ -286,35 +325,55 @@ impl Database {
     }
 
     /// Replace all capability evidence for a device with a fresh probe result.
+    ///
+    /// Opens its own transaction. Inside a [`Database::write`] closure, run only the `*_in`
+    /// helpers (here [`Database::replace_capabilities_in`]) and plain statements.
     pub fn replace_capabilities(
         &mut self,
         device: &DeviceId,
         set: &CapabilitySet,
     ) -> VmsResult<()> {
-        let tx = self.conn_mut().transaction().map_err(db_err)?;
-        tx.execute(
-            "DELETE FROM capabilities WHERE device_id = ?1",
-            [device.as_str()],
-        )
-        .map_err(db_err)?;
-        for r in set.records() {
-            tx.execute(
-                "INSERT OR REPLACE INTO capabilities
-                 (device_id, kind, channel_index, status, evidence, firmware, probed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    device.as_str(),
-                    r.kind.as_str(),
-                    r.channel_index.unwrap_or(0),
-                    r.status.as_str(),
-                    r.evidence,
-                    r.firmware,
-                    ts(r.probed_at),
-                ],
+        self.write(|db| db.replace_capabilities_in(device, set))
+    }
+
+    /// [`Database::replace_capabilities`] for use inside [`Database::write`]; fails outside
+    /// a transaction.
+    pub fn replace_capabilities_in(&self, device: &DeviceId, set: &CapabilitySet) -> VmsResult<()> {
+        self.replace_records_in(device, set.records())
+    }
+
+    /// Replaces the device's capability records with `records`, inside a transaction.
+    pub(crate) fn replace_records_in(
+        &self,
+        device: &DeviceId,
+        records: &[CapabilityRecord],
+    ) -> VmsResult<()> {
+        self.require_write("replace_capabilities_in")?;
+        self.conn()
+            .execute(
+                "DELETE FROM capabilities WHERE device_id = ?1",
+                [device.as_str()],
             )
             .map_err(db_err)?;
+        for r in records {
+            self.conn()
+                .execute(
+                    "INSERT OR REPLACE INTO capabilities
+                     (device_id, kind, channel_index, status, evidence, firmware, probed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        device.as_str(),
+                        r.kind.as_str(),
+                        r.channel_index.unwrap_or(0),
+                        r.status.as_str(),
+                        r.evidence,
+                        r.firmware,
+                        ts(r.probed_at),
+                    ],
+                )
+                .map_err(fk_err)?;
         }
-        tx.commit().map_err(db_err)
+        Ok(())
     }
 
     pub fn capabilities(&self, device: &DeviceId) -> VmsResult<CapabilitySet> {
@@ -322,7 +381,7 @@ impl Database {
             .conn()
             .prepare(
                 "SELECT kind, channel_index, status, evidence, firmware, probed_at
-                 FROM capabilities WHERE device_id = ?1",
+                 FROM capabilities WHERE device_id = ?1 ORDER BY kind, channel_index",
             )
             .map_err(db_err)?;
         let records = s

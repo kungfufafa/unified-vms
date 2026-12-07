@@ -1,10 +1,15 @@
 //! Camera groups, saved layouts, per-user last view and the channel editor (PRD UC-02, VMS-010).
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use vms_domain::{CameraGroup, Channel, ChannelId, GridSize, SavedLayout, SiteId};
+use vms_domain::{CameraGroup, Channel, ChannelId, GridSize, GroupId, SavedLayout, SiteId, Vendor};
 
-use crate::root::Root;
-use crate::text_input::TextInput;
+use crate::dialog::{Dialog, DialogFrame};
+use crate::location_rules::{
+    ActiveView, camera_matches_filter, grid_for_location, location_summary, move_member,
+    toggle_device_members, toggle_member,
+};
+use crate::root::{Root, input};
+use crate::text_input::{Edited, TextInput};
 use crate::theme::*;
 
 pub struct ChannelEditor {
@@ -14,12 +19,22 @@ pub struct ChannelEditor {
     pub sub_path: Entity<TextInput>,
 }
 
-/// Smallest grid that fits `n` cameras (capped at 3x3).
+/// Modal dialog for creating or editing a cross-brand Location (`CameraGroup`).
+pub struct LocationDialog {
+    pub editing: Option<GroupId>,
+    pub site_id: Option<SiteId>,
+    pub name: Entity<TextInput>,
+    pub filter: Entity<TextInput>,
+    pub vendor_filter: Option<Vendor>,
+    pub selected: Vec<ChannelId>,
+    pub name_error: Option<SharedString>,
+    pub error: Option<SharedString>,
+    pub _edits: [Subscription; 2],
+}
+
+/// Smallest grid that fits `n` cameras (capped at 4×4).
 pub fn grid_for(n: usize) -> GridSize {
-    GridSize::ALL
-        .into_iter()
-        .find(|g| g.cells() >= n)
-        .unwrap_or(GridSize::Nine)
+    grid_for_location(n)
 }
 
 fn text(e: &Entity<TextInput>, cx: &Context<Root>) -> String {
@@ -46,6 +61,17 @@ impl Root {
             (Ok(g), Ok(l)) => {
                 self.groups = g;
                 self.layouts = l;
+                self.collapsed_groups
+                    .retain(|id| self.groups.iter().any(|g| &g.id == id));
+                match &self.active_view {
+                    ActiveView::Group { id, .. } if !self.groups.iter().any(|g| &g.id == id) => {
+                        self.active_view = ActiveView::Free;
+                    }
+                    ActiveView::Layout { id, .. } if !self.layouts.iter().any(|l| &l.id == id) => {
+                        self.active_view = ActiveView::Free;
+                    }
+                    _ => {}
+                }
             }
             (Err(e), _) | (_, Err(e)) => {
                 self.set_status(format!("Failed to load groups: {e}"), true)
@@ -64,25 +90,49 @@ impl Root {
         for t in &mut self.tiles {
             t.clear(window);
         }
-        self.rec.spans.clear();
-        self.rec.note = None;
+        self.rec.clear_results();
         self.selected = 0;
         self.set_grid(grid, window, cx);
-        for (i, id) in slots.iter().enumerate().take(grid.cells()) {
-            if let Some(ch) = id.as_ref().and_then(|id| self.find_channel(id)) {
-                self.open_live(i, &ch, window, cx);
-            }
-        }
+        let opens: Vec<(usize, Channel)> = slots
+            .iter()
+            .enumerate()
+            .take(grid.cells())
+            .filter_map(|(i, id)| Some((i, self.find_channel(id.as_ref()?)?)))
+            .collect();
+        self.open_live_tiles(opens, window, cx);
         self.persist_view();
         cx.notify();
     }
 
+    /// After sign-in: the user's last view, or the first cameras when there is none yet.
     pub fn restore_last_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.app.last_view() {
             Ok(Some(v)) => self.apply_slots(v.grid, v.slots(), window, cx),
-            Ok(None) => {}
+            Ok(None) => {
+                let channels = self.channels_in_sidebar_order();
+                self.auto_place(&channels, window, cx);
+            }
             Err(e) => self.set_status(format!("Could not restore view: {e}"), true),
         }
+    }
+
+    /// Shows the first nine of `channels` (in the order given) on the smallest grid that
+    /// fits them, selects the first tile and saves the view. Does nothing without cameras.
+    pub fn auto_place(
+        &mut self,
+        channels: &[Channel],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if channels.is_empty() {
+            return;
+        }
+        let slots: Vec<_> = channels
+            .iter()
+            .take(GridSize::Nine.cells())
+            .map(|c| Some(c.id.clone()))
+            .collect();
+        self.apply_slots(grid_for(slots.len()), &slots, window, cx);
     }
 
     fn selected_channel(&self) -> Option<Channel> {
@@ -92,51 +142,389 @@ impl Root {
             .and_then(|(id, _)| self.find_channel(id))
     }
 
-    fn site_of(&self, ch: &Channel) -> Option<SiteId> {
-        self.devices
-            .iter()
-            .find(|d| d.id == ch.device_id)
-            .map(|d| d.site_id.clone())
-    }
-
-    fn create_group(&mut self, cx: &mut Context<Self>) {
-        let name = text(&self.group_name, cx);
-        let selected = self.selected_channel();
-        let result = CameraGroup::new(name, selected.as_ref().and_then(|c| self.site_of(c)))
-            .and_then(|mut g| {
-                if let Some(c) = &selected {
-                    g.add(c.id.clone());
-                }
-                self.app.save_group(&g)
-            });
-        match result {
-            Ok(()) => {
-                self.group_name.update(cx, |t, cx| t.set_text("", cx));
-                self.set_status("Group created", false);
+    pub fn open_location_dialog(
+        &mut self,
+        group: Option<CameraGroup>,
+        prefill_from_grid: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (editing, site_id, initial_name, selected) = match group {
+            Some(g) => {
+                let valid: Vec<ChannelId> = g
+                    .members
+                    .into_iter()
+                    .filter(|id| self.find_channel(id).is_some())
+                    .collect();
+                (Some(g.id), g.site_id, g.name, valid)
             }
-            Err(e) => self.set_status(e.to_string(), true),
-        }
-        self.reload_organize();
-        cx.notify();
+            None => {
+                let mut pre = Vec::new();
+                if prefill_from_grid {
+                    for slot in self.tile_slots().into_iter().flatten() {
+                        if !pre.contains(&slot) {
+                            pre.push(slot);
+                        }
+                    }
+                } else if let Some(ch) = self.selected_channel() {
+                    pre.push(ch.id);
+                }
+                (None, None, String::new(), pre)
+            }
+        };
+        let name = input(cx, "e.g. Parkiran, Lobi, Gudang", false, &initial_name);
+        let filter = input(cx, "Filter by camera, device, or brand", false, "");
+        let edits = [
+            cx.subscribe(&name, |root, _, _: &Edited, cx| {
+                if let Some(Dialog::Location(d)) = &mut root.dialog {
+                    d.name_error = None;
+                    d.error = None;
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&filter, |_, _, _: &Edited, cx| cx.notify()),
+        ];
+        self.open_dialog(
+            Dialog::Location(Box::new(LocationDialog {
+                editing,
+                site_id,
+                name,
+                filter,
+                vendor_filter: None,
+                selected,
+                name_error: None,
+                error: None,
+                _edits: edits,
+            })),
+            window,
+            cx,
+        );
     }
 
-    fn edit_group(&mut self, idx: usize, add: bool, cx: &mut Context<Self>) {
-        let (Some(mut g), Some(ch)) = (self.groups.get(idx).cloned(), self.selected_channel())
-        else {
-            self.set_status("Select a tile showing a camera first.", true);
-            cx.notify();
+    pub fn save_location_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::Location(d)) = &mut self.dialog else {
             return;
         };
-        if add {
-            g.add(ch.id.clone());
-        } else {
-            g.remove(&ch.id);
+        let name = text(&d.name, cx);
+        let site_id = d.site_id.clone();
+        let editing = d.editing.clone();
+        let selected = d.selected.clone();
+        let mut group = match CameraGroup::new(name, site_id) {
+            Ok(g) => g,
+            Err(e) => {
+                d.name_error = Some(e.to_string().into());
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(id) = editing {
+            group.id = id;
         }
-        if let Err(e) = self.app.save_group(&g) {
+        group.members = selected;
+        if let Err(e) = group.validate().and_then(|_| self.app.save_group(&group)) {
+            if let Some(Dialog::Location(d)) = &mut self.dialog {
+                d.error = Some(e.to_string().into());
+                cx.notify();
+            }
+            return;
+        }
+        let saved_id = group.id.clone();
+        let saved_name = group.name.clone();
+        self.close_dialog(window, cx);
+        self.reload_organize();
+        self.open_group(saved_id, window, cx);
+        self.set_status(format!("Saved location \"{saved_name}\""), false);
+        cx.notify();
+    }
+
+    pub fn delete_location_group(
+        &mut self,
+        id: &GroupId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_active =
+            matches!(&self.active_view, ActiveView::Group { id: cur, .. } if cur == id);
+        if let Err(e) = self.app.delete_group(id) {
             self.set_status(e.to_string(), true);
+        } else {
+            self.set_status("Location deleted", false);
         }
         self.reload_organize();
+        if was_active {
+            self.open_free_view(window, cx);
+        }
         cx.notify();
+    }
+
+    pub fn location_dialog_frame(&self, d: &LocationDialog, cx: &mut Context<Self>) -> DialogFrame {
+        let title = if d.editing.is_some() {
+            "Edit location"
+        } else {
+            "New location"
+        };
+        let query = d.filter.read(cx).text();
+        let mut vendors: Vec<Vendor> = Vec::new();
+        for dev in &self.devices {
+            if !vendors.contains(&dev.vendor) {
+                vendors.push(dev.vendor);
+            }
+        }
+
+        let mut selected_list = div()
+            .id("loc-selected")
+            .max_h(px(148.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p(px(6.))
+            .rounded(px(8.))
+            .bg(rgb(BG_DEEP))
+            .border_1()
+            .border_color(hairline());
+        let total_sel = d.selected.len();
+        for (idx, cid) in d.selected.iter().enumerate() {
+            let (cam_name, brand_meta) = match self.find_channel(cid) {
+                Some(ch) => {
+                    let meta_str = self
+                        .device_of(cid)
+                        .map(|dev| format!("{} · {}", dev.vendor.label(), dev.name))
+                        .unwrap_or_default();
+                    (ch.name, meta_str)
+                }
+                None => ("Missing camera".to_string(), String::new()),
+            };
+            selected_list = selected_list.child(
+                div()
+                    .h(px(28.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(6.))
+                    .hover(|s| s.bg(rgb(RAISED)))
+                    .child(meta(format!("#{}", idx + 1)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .child(cam_name),
+                    )
+                    .when(!brand_meta.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .max_w(px(160.))
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(rgb(MUTED))
+                                .child(brand_meta),
+                        )
+                    })
+                    .when(idx > 0, |row| {
+                        row.child(
+                            icon_button(("loc-up", idx), crate::assets::ICON_ARROW_UP, "Move up")
+                                .size(px(22.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(Dialog::Location(loc)) = &mut this.dialog {
+                                        move_member(&mut loc.selected, idx, -1);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
+                    .when(idx + 1 < total_sel, |row| {
+                        row.child(
+                            icon_button(
+                                ("loc-dn", idx),
+                                crate::assets::ICON_ARROW_DOWN,
+                                "Move down",
+                            )
+                            .size(px(22.))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Some(Dialog::Location(loc)) = &mut this.dialog {
+                                        move_member(&mut loc.selected, idx, 1);
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        )
+                    })
+                    .child(
+                        icon_button(("loc-rm", idx), crate::assets::ICON_X, "Remove")
+                            .size(px(22.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(Dialog::Location(loc)) = &mut this.dialog {
+                                    loc.selected.remove(idx);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+        }
+
+        let mut picker = div()
+            .id("loc-picker")
+            .max_h(px(240.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(8.))
+            .rounded(px(8.))
+            .bg(rgb(BG_DEEP))
+            .border_1()
+            .border_color(hairline());
+        let mut any_match = false;
+        for (di, dev) in self.devices.iter().enumerate() {
+            let chans = self.channels.get(&dev.id).map(Vec::as_slice).unwrap_or(&[]);
+            let matching: Vec<&Channel> = chans
+                .iter()
+                .filter(|c| {
+                    camera_matches_filter(&query, d.vendor_filter, &c.name, &dev.name, dev.vendor)
+                })
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            any_match = true;
+            let dev_ids: Vec<ChannelId> = matching.iter().map(|c| c.id.clone()).collect();
+            let all_on = !dev_ids.is_empty() && dev_ids.iter().all(|id| d.selected.contains(id));
+            let toggle_ids = dev_ids.clone();
+            let mut block = div().flex().flex_col().gap(px(2.)).child(
+                div()
+                    .h(px(26.))
+                    .px(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(icon(crate::assets::ICON_DEVICE))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT))
+                            .child(dev.name.clone()),
+                    )
+                    .child(hint(dev.vendor.label()))
+                    .child(
+                        text_button(
+                            ("loc-dev-all", di),
+                            if all_on { "Clear" } else { "Select all" },
+                        )
+                        .text_size(px(11.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(Dialog::Location(loc)) = &mut this.dialog {
+                                toggle_device_members(&mut loc.selected, &toggle_ids);
+                                cx.notify();
+                            }
+                        })),
+                    ),
+            );
+            for (ci, ch) in matching.iter().enumerate() {
+                let cid = ch.id.clone();
+                let checked = d.selected.contains(&cid);
+                let row_id = SharedString::from(format!("loc-pick-{di}-{ci}"));
+                block = block.child(div().pl(px(16.)).child(
+                    checkbox(row_id, ch.name.clone(), checked).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Some(Dialog::Location(loc)) = &mut this.dialog {
+                                toggle_member(&mut loc.selected, cid.clone());
+                                cx.notify();
+                            }
+                        },
+                    )),
+                ));
+            }
+            picker = picker.child(block);
+        }
+        if !any_match {
+            picker = picker.child(div().p(px(8.)).child(hint("No matching cameras")));
+        }
+
+        let mut frame = DialogFrame::new(title)
+            .width(560.)
+            .body_id("loc-dialog-body")
+            .child(
+                field("Location name", d.name.clone())
+                    .when_some(d.name_error.clone(), |f, e| f.child(field_error(e)))
+                    .child(hint(location_summary(total_sel))),
+            )
+            .when(total_sel > 0, |f| {
+                f.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(label(format!("Grid order ({total_sel})")))
+                        .child(selected_list),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(label("Cameras from any device / brand"))
+                    .child(d.filter.clone())
+                    .when(vendors.len() > 1, |col| {
+                        col.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .child(
+                                    chip("loc-v-all", "All", d.vendor_filter.is_none()).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Some(Dialog::Location(loc)) = &mut this.dialog {
+                                                loc.vendor_filter = None;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ),
+                                )
+                                .children(vendors.into_iter().map(|v| {
+                                    chip(
+                                        SharedString::from(format!("loc-v-{}", v.as_str())),
+                                        v.label(),
+                                        d.vendor_filter == Some(v),
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if let Some(Dialog::Location(loc)) = &mut this.dialog {
+                                                loc.vendor_filter = Some(v);
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
+                                })),
+                        )
+                    })
+                    .child(picker),
+            )
+            .when_some(d.error.clone(), |f, e| f.child(field_error(e)))
+            .footer_right(
+                button("loc-cancel", "Cancel")
+                    .on_click(cx.listener(|this, _, window, cx| this.cancel_dialog(window, cx))),
+            )
+            .footer_right(primary("loc-save", "Save location").on_click(
+                cx.listener(|this, _, window, cx| this.save_location_dialog(window, cx)),
+            ));
+        if let Some(gid) = d.editing.clone() {
+            frame = frame.footer_left(danger("loc-delete", "Delete").on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.close_dialog(window, cx);
+                    this.delete_location_group(&gid, window, cx);
+                },
+            )));
+        }
+        frame
     }
 
     fn save_layout(&mut self, cx: &mut Context<Self>) {
@@ -202,6 +590,7 @@ impl Root {
                 self.editor = None;
                 self.reload();
                 // Reopen live tiles so a changed stream path takes effect.
+                let mut reopen = Vec::new();
                 for i in 0..self.tiles.len() {
                     let Some((id, n)) = &mut self.tiles[i].channel else {
                         continue;
@@ -211,9 +600,10 @@ impl Root {
                     }
                     *n = ch.name.clone();
                     if self.tiles[i].playback.is_none() {
-                        self.open_live(i, &ch, window, cx);
+                        reopen.push((i, ch.clone()));
                     }
                 }
+                self.open_live_tiles(reopen, window, cx);
                 self.set_status(format!("Saved camera \"{}\"", ch.name), false);
             }
             Err(e) => self.set_status(e.to_string(), true),
@@ -224,26 +614,27 @@ impl Root {
     pub fn render_editor(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let ed = self.editor.as_ref()?;
         Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_2()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(BORDER))
-                .child(heading(format!("CAMERA · channel {}", ed.channel.index)))
-                .child(field("Label", ed.name.clone()))
-                .child(field(
-                    "Main stream RTSP path (no host/credentials)",
-                    ed.live_path.clone(),
-                ))
-                .child(field("Sub stream RTSP path", ed.sub_path.clone()))
+            card()
                 .child(
                     div()
                         .flex()
-                        .gap_2()
-                        .child(primary("save-ch", "Save").on_click(
+                        .items_baseline()
+                        .justify_between()
+                        .child(heading("Edit camera"))
+                        .child(meta(format!("Channel {}", ed.channel.index))),
+                )
+                .child(field("Label", ed.name.clone()))
+                .child(field("Main stream path", ed.live_path.clone()))
+                .child(field_hint(
+                    "Sub stream path",
+                    ed.sub_path.clone(),
+                    "RTSP path only, without host or credentials",
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(primary("save-ch", "Save").flex_1().on_click(
                             cx.listener(|this, _, window, cx| this.save_editor(window, cx)),
                         ))
                         .child(button("cancel-ch", "Cancel").on_click(cx.listener(
@@ -256,127 +647,258 @@ impl Root {
         )
     }
 
-    pub fn render_organize(&self, cx: &mut Context<Self>) -> Div {
-        let mut out = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .mt_3()
-            .child(heading("GROUPS"))
-            .child(
+    pub fn render_locations_sidebar(&self, q: &str, cx: &mut Context<Self>) -> Div {
+        let admin = self.perms.manage_device;
+        let on_screen: Vec<_> = self
+            .tiles
+            .iter()
+            .filter_map(|t| t.channel.as_ref().map(|(id, _)| id.clone()))
+            .collect();
+        let hit = |s: &str| q.is_empty() || s.to_lowercase().contains(q);
+        let section = |title: &'static str| {
+            div()
+                .h(px(24.))
+                .mt(px(12.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(TEXT_2))
+                .child(title)
+        };
+        let mut out = div().flex().flex_col().gap(px(4.)).when(admin, |d| {
+            d.child(
+                div().px(px(4.)).pb(px(4.)).child(
+                    icon_label_button("new-loc-side", crate::assets::ICON_PLUS, "New location")
+                        .w_full()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_location_dialog(None, false, window, cx)
+                        })),
+                ),
+            )
+        });
+        let mut any_loc = false;
+        for (i, g) in self.groups.iter().enumerate() {
+            let group_hit = hit(&g.name);
+            let members: Vec<(Channel, Option<String>)> = g
+                .members
+                .iter()
+                .filter_map(|cid| {
+                    let ch = self.find_channel(cid)?;
+                    let brand = self.device_of(cid).map(|d| d.vendor.label().to_string());
+                    let dev_name = self.device_of(cid).map(|d| d.name.as_str()).unwrap_or("");
+                    if group_hit
+                        || hit(&ch.name)
+                        || hit(dev_name)
+                        || brand.as_deref().is_some_and(hit)
+                    {
+                        Some((ch, brand))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !q.is_empty() && !group_hit && members.is_empty() {
+                continue;
+            }
+            any_loc = true;
+            let active = matches!(&self.active_view, ActiveView::Group { id, .. } if *id == g.id);
+            let collapsed = q.is_empty() && self.collapsed_groups.contains(&g.id);
+            let gid_toggle = g.id.clone();
+            let gid_open = g.id.clone();
+            let gid_del = g.id.clone();
+            let g_edit = g.clone();
+            out = out.child(
                 div()
                     .flex()
-                    .gap_1()
-                    .child(div().flex_1().child(self.group_name.clone()))
+                    .items_center()
+                    .gap(px(2.))
                     .child(
-                        button("add-group", "+ Group")
-                            .on_click(cx.listener(|this, _, _, cx| this.create_group(cx))),
-                    ),
+                        icon_button(
+                            ("loc-col", i),
+                            if collapsed {
+                                crate::assets::ICON_CHEVRON_RIGHT
+                            } else {
+                                crate::assets::ICON_CHEVRON_DOWN
+                            },
+                            if collapsed { "Expand" } else { "Collapse" },
+                        )
+                        .size(px(24.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.collapsed_groups.remove(&gid_toggle) {
+                                this.collapsed_groups.insert(gid_toggle.clone());
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        row(("group", i))
+                            .flex_1()
+                            .min_w_0()
+                            .when(active, |r| r.bg(rgb(RAISED)))
+                            .child(icon(crate::assets::ICON_GROUP).text_color(rgb(if active {
+                                ACCENT_INK
+                            } else {
+                                MUTED
+                            })))
+                            .child(div().flex_1().min_w_0().truncate().child(g.name.clone()))
+                            .child(meta(g.members.len().to_string()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_group(gid_open.clone(), window, cx)
+                            })),
+                    )
+                    .when(admin, |d| {
+                        d.child(
+                            icon_button(("gedit", i), crate::assets::ICON_PENCIL, "Edit location")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_location_dialog(
+                                        Some(g_edit.clone()),
+                                        false,
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        )
+                        .child(
+                            icon_button(("gdel", i), crate::assets::ICON_X, "Delete location")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.delete_location_group(&gid_del, window, cx)
+                                })),
+                        )
+                    }),
             );
-        for (i, g) in self.groups.iter().enumerate() {
-            out = out.child(self.render_group_row(i, g, cx));
+            if !collapsed {
+                for (ci, (ch, brand)) in members.into_iter().enumerate() {
+                    let c = ch.clone();
+                    let shown_now = on_screen.contains(&ch.id);
+                    out = out.child(
+                        row(("loc-ch", i * 1000 + ci))
+                            .pl(px(32.))
+                            .pr(px(6.))
+                            .child(
+                                icon(crate::assets::ICON_VIDEO).text_color(rgb(if shown_now {
+                                    ACCENT_INK
+                                } else {
+                                    MUTED
+                                })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(rgb(if shown_now { TEXT } else { TEXT_2 }))
+                                    .child(ch.name.clone()),
+                            )
+                            .when_some(brand, |r, b| {
+                                r.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(b))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.assign_channel(&c, window, cx)
+                            })),
+                    );
+                }
+            }
         }
-        out = out.child(div().mt_2().child(heading("LAYOUTS"))).child(
+        if !any_loc {
+            out = out.child(div().px(px(8.)).py(px(4.)).child(hint(if q.is_empty() {
+                if admin {
+                    "Create a location to group cameras from Hikvision, Dahua & EZVIZ in one fixed grid"
+                } else {
+                    "No locations yet"
+                }
+            } else {
+                "No locations match"
+            })));
+        }
+
+        out = out.child(section("Saved layouts")).child(
             div()
                 .flex()
-                .gap_1()
-                .child(div().flex_1().child(self.layout_name.clone()))
+                .flex_col()
+                .gap(px(8.))
+                .px(px(8.))
+                .pb(px(4.))
+                .child(self.layout_name.clone())
                 .child(
-                    toggle("layout-shared", "Shared", self.layout_shared).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.layout_shared = !this.layout_shared;
-                            cx.notify();
-                        },
-                    )),
-                )
-                .child(
-                    button("save-layout", "Save view")
-                        .on_click(cx.listener(|this, _, _, cx| this.save_layout(cx))),
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().when(admin, |d| {
+                            d.child(
+                                checkbox("layout-shared", "Shared", self.layout_shared).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.layout_shared = !this.layout_shared;
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                        }))
+                        .child(
+                            button("save-layout", "Save view")
+                                .on_click(cx.listener(|this, _, _, cx| this.save_layout(cx))),
+                        ),
                 ),
         );
         for (i, l) in self.layouts.iter().enumerate() {
-            out = out.child(self.render_layout_row(i, l, cx));
+            if !hit(&l.name) {
+                continue;
+            }
+            out = out.child(self.render_layout_row(i, l, admin, cx));
         }
-        out.when(self.groups.is_empty() && self.layouts.is_empty(), |d| {
-            d.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("Select a camera tile, then create a group or save the view."),
-            )
-        })
+        out
     }
 
-    fn render_group_row(&self, i: usize, g: &CameraGroup, cx: &mut Context<Self>) -> Div {
-        let members = g.members.clone();
-        let gid = g.id.clone();
+    fn render_layout_row(
+        &self,
+        i: usize,
+        l: &SavedLayout,
+        admin: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        // Anyone may delete their own layouts; shared ones need device management.
+        let deletable = admin || l.owner.is_some();
+        let lid_open = l.id.clone();
+        let lid_del = l.id.clone();
+        let grid_icon = match l.grid {
+            GridSize::One => crate::assets::ICON_GRID_1,
+            GridSize::Four => crate::assets::ICON_GRID_4,
+            GridSize::Nine => crate::assets::ICON_GRID_9,
+            GridSize::Sixteen => crate::assets::ICON_GRID_16,
+        };
         div()
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(2.))
             .child(
-                div()
-                    .id(("group", i))
+                row(("layout", i))
                     .flex_1()
-                    .text_sm()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x252a33)))
-                    .child(format!("{} ({})", g.name, g.members.len()))
+                    .min_w_0()
+                    .child(icon(grid_icon))
+                    .child(div().flex_1().min_w_0().truncate().child(l.name.clone()))
+                    .when(l.owner.is_none(), |d| d.child(hint("Shared")))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        let slots: Vec<_> = members.iter().cloned().map(Some).collect();
-                        this.apply_slots(grid_for(slots.len()), &slots, window, cx)
+                        this.open_layout(lid_open.clone(), window, cx)
                     })),
             )
-            .child(
-                button(("gadd", i), "+")
-                    .on_click(cx.listener(move |this, _, _, cx| this.edit_group(i, true, cx))),
-            )
-            .child(
-                button(("grm", i), "-")
-                    .on_click(cx.listener(move |this, _, _, cx| this.edit_group(i, false, cx))),
-            )
-            .child(
-                button(("gdel", i), "x").on_click(cx.listener(move |this, _, _, cx| {
-                    if let Err(e) = this.app.delete_group(&gid) {
-                        this.set_status(e.to_string(), true);
-                    }
-                    this.reload_organize();
-                    cx.notify();
-                })),
-            )
-    }
-
-    fn render_layout_row(&self, i: usize, l: &SavedLayout, cx: &mut Context<Self>) -> Div {
-        let (grid, slots, lid) = (l.grid, l.slots().to_vec(), l.id.clone());
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                div()
-                    .id(("layout", i))
-                    .flex_1()
-                    .text_sm()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x252a33)))
-                    .child(format!(
-                        "{} · {} tiles{}",
-                        l.name,
-                        l.grid.cells(),
-                        if l.owner.is_none() { " · shared" } else { "" }
-                    ))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.apply_slots(grid, &slots, window, cx)
-                    })),
-            )
-            .child(
-                button(("ldel", i), "x").on_click(cx.listener(move |this, _, _, cx| {
-                    if let Err(e) = this.app.delete_layout(&lid) {
-                        this.set_status(e.to_string(), true);
-                    }
-                    this.reload_organize();
-                    cx.notify();
-                })),
-            )
+            .when(deletable, |d| {
+                d.child(
+                    icon_button(("ldel", i), crate::assets::ICON_X, "Delete layout").on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            let was_active = matches!(&this.active_view, ActiveView::Layout { id, .. } if *id == lid_del);
+                            if let Err(e) = this.app.delete_layout(&lid_del) {
+                                this.set_status(e.to_string(), true);
+                            }
+                            this.reload_organize();
+                            if was_active {
+                                this.open_free_view(window, cx);
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                )
+            })
     }
 }

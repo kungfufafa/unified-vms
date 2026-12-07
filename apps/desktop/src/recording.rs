@@ -2,13 +2,19 @@ use chrono::{Duration, Utc};
 use chrono_tz::Tz;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use vms_domain::{ChannelId, RecordingKind, RecordingSpan, TimeRange, VmsError};
+use vms_domain::{
+    CapabilityKind, CapabilityStatus, ChannelId, Device, DeviceProblem, RecordingKind,
+    RecordingSpan, TimeRange, Vendor, VmsError,
+};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::device_rules::{export_refusal, refused_sign_in, search_held_back, search_refusal};
+use crate::problem_text::held_back_line;
 use crate::root::Root;
 use crate::theme::*;
+use crate::tile::Want;
 
 /// Export clip lengths offered in the panel (RTSP capture runs in real time).
 const CLIP_SECS: [(i64, &str); 4] = [(30, "30s"), (60, "1m"), (300, "5m"), (900, "15m")];
@@ -55,12 +61,25 @@ fn seek_target(
         .or_else(|| vms_domain::seek_range(spans, at))
 }
 
+/// Timeline colors. Continuous footage is the neutral base; events carry the color.
 fn kind_color(k: RecordingKind) -> u32 {
     match k {
-        RecordingKind::Continuous => ACCENT,
-        RecordingKind::Motion => WARN,
+        RecordingKind::Continuous => 0x5b5b62,
+        RecordingKind::Motion => ACCENT_INK,
         RecordingKind::Alarm => DANGER,
-        _ => OK,
+        RecordingKind::Event => WARN,
+        _ => TEXT_2,
+    }
+}
+
+fn kind_label(k: RecordingKind) -> &'static str {
+    match k {
+        RecordingKind::Continuous => "Continuous",
+        RecordingKind::Event => "Event",
+        RecordingKind::Motion => "Motion",
+        RecordingKind::Alarm => "Alarm",
+        RecordingKind::Manual => "Manual",
+        RecordingKind::Other => "Other",
     }
 }
 
@@ -79,31 +98,150 @@ impl Root {
         tz.and_then(|t| t.parse().ok()).unwrap_or(Tz::UTC)
     }
 
+    /// Whether recordings of the camera can be searched from here, as far as its device's
+    /// capabilities tell. EZVIZ cameras keep them on the memory card or in the cloud, and
+    /// plain RTSP devices have no search at all.
+    fn can_search_recordings(&self, cid: &ChannelId) -> bool {
+        let Some(ch) = self.find_channel(cid) else {
+            return true;
+        };
+        let Some(dev) = self.devices.iter().find(|d| d.id == ch.device_id) else {
+            return true;
+        };
+        let status = self
+            .capabilities
+            .get(&dev.id)
+            .map_or(CapabilityStatus::Unknown, |c| {
+                c.status(CapabilityKind::RecordingSearch, Some(ch.index))
+            });
+        match status {
+            CapabilityStatus::Supported | CapabilityStatus::Partial => true,
+            CapabilityStatus::Unsupported | CapabilityStatus::RequiresIntegration => false,
+            CapabilityStatus::Unknown => !matches!(dev.vendor, Vendor::Ezviz | Vendor::GenericRtsp),
+        }
+    }
+
+    /// The line for a device whose saved password is held back after `problem`.
+    fn held_back_text(&self, device: &Device, problem: &DeviceProblem) -> String {
+        held_back_line(
+            problem,
+            device.vendor,
+            &device.host,
+            device.http_port,
+            device.rtsp_port,
+            self.perms.manage_device,
+        )
+    }
+
+    /// A recording search or a clip export (`video`) of `device`, which its tiles signed in to
+    /// as `user`, got `problem` with its saved password (`detail` is the error's redacted
+    /// text). A refused password or a lock is held back, as vms-media and vms-application now
+    /// do, and a wrong password that reached the device counts. A search asking for Basic is
+    /// about the web API: video still signs in.
+    fn hold_refused(
+        &mut self,
+        (device, user): (&Device, Option<String>),
+        problem: &DeviceProblem,
+        detail: &str,
+        video: bool,
+        attempts: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if (refused_sign_in(problem) || video)
+            && self
+                .refusals
+                .saved_refused(&device.id, problem.clone(), detail, false)
+            && attempts > 0
+        {
+            self.count_refused(device, user, attempts, cx);
+        }
+    }
+
+    /// Searches the selected camera's recordings in the background. One search runs at a
+    /// time; results of a search the panel no longer waits for (another camera, a sign-out)
+    /// are dropped. Nothing is sent while the device's saved password is held back.
     fn search(&mut self, cx: &mut Context<Self>) {
+        if self.rec.busy {
+            return;
+        }
         let Some((cid, _)) = self.tiles[self.selected].channel.clone() else {
             return self.set_status("Select a tile showing a camera first", true);
         };
+        if let Some((device, problem)) = self.held_back(&cid)
+            && search_held_back(&problem)
+        {
+            self.rec.note = Some(self.held_back_text(&device, &problem));
+            return cx.notify();
+        }
+        let device = self.device_of(&cid).cloned();
+        if let Some(ref d) = device
+            && self.rec.in_flight_devices.contains(&d.id)
+        {
+            self.set_status(
+                "A recording search for this device is already running",
+                false,
+            );
+            return cx.notify();
+        }
+        let user = device.as_ref().and_then(|d| self.tile_user(&d.id));
         let now = Utc::now();
         let Ok(range) = TimeRange::new(now - Duration::hours(self.rec.hours), now) else {
             return;
         };
+        let generation = self.next_gen();
+        let session = self.session_gen;
+        let mut in_flight_devices = std::mem::take(&mut self.rec.in_flight_devices);
+        if let Some(ref d) = device {
+            in_flight_devices.insert(d.id.clone());
+        }
         self.rec = crate::root::RecState {
             hours: self.rec.hours,
             clip_secs: self.rec.clip_secs,
             export_cancel: self.rec.export_cancel.take(),
+            in_flight_devices,
             range: Some(range),
             channel: Some(cid.clone()),
             busy: true,
+            search: generation,
             ..Default::default()
         };
         let app = self.app.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
+            let (res, attempts) = cx
                 .background_executor()
-                .spawn(async move { app.search_recordings(&cid, range) })
+                .spawn(async move { app.search_recordings_with_attempts(&cid, range) })
                 .await;
             let _ = this.update(cx, |root, cx| {
+                if root.session_gen == session
+                    && let Some(ref d) = device
+                {
+                    root.rec.in_flight_devices.remove(&d.id);
+                }
+                let refused = match (&res, &device) {
+                    (Err(e), Some(device)) => {
+                        search_refusal(e).map(|problem| (device, problem, e.to_string()))
+                    }
+                    _ => None,
+                };
+                // Devices count wrong passwords per computer, across sign-outs.
+                if let Some((device, problem, detail)) = &refused {
+                    root.hold_refused((device, user), problem, detail, false, attempts, cx);
+                }
+                if root.session_gen != session {
+                    return;
+                }
+                if let Some((device, problem, detail)) = &refused {
+                    root.mark_refused(device, problem, detail);
+                }
+                if root.rec.search != generation {
+                    return;
+                }
                 root.rec.busy = false;
+                root.rec.search = 0;
+                if let Some((device, problem, _)) = &refused {
+                    root.rec.note = Some(root.held_back_text(device, problem));
+                    return cx.notify();
+                }
                 match res {
                     Ok(spans) => {
                         root.rec.note = spans
@@ -130,29 +268,24 @@ impl Root {
         match target {
             Some(range) => self.play(range, window, cx),
             None => {
-                self.set_status("No recording at or after that time.", true);
+                self.set_status("No recording at or after that time", true);
                 cx.notify();
             }
         }
     }
 
+    /// Plays `range` on the selected tile. The stream is looked up off the UI thread; what
+    /// the tile shows keeps playing until it is found.
     fn play(&mut self, range: TimeRange, window: &mut Window, cx: &mut Context<Self>) {
         let idx = self.selected;
-        let Some(ch) = self.tiles[idx].channel.clone() else {
+        let Some((cid, _)) = self.tiles[idx].channel.clone() else {
             return;
         };
-        if !self.results_match(&ch.0) {
+        if !self.results_match(&cid) {
             return;
         }
-        match self.app.playback_stream(&ch.0, range) {
-            Ok(d) => {
-                self.rec.mark = Some(range.start);
-                let cfg = self.live_config();
-                self.tiles[idx].start(ch, d, cfg, window);
-            }
-            Err(e) => self.set_status(e.to_string(), true),
-        }
-        cx.notify();
+        let open = self.wait_for_playback(idx, cid, Want::Play(range));
+        self.run_lookups(vec![open], window, cx);
     }
 
     fn back_to_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -184,8 +317,15 @@ impl Root {
         if !self.results_match(&cid) {
             return;
         }
+        if let Some((device, problem)) = self.held_back(&cid) {
+            let line = self.held_back_text(&device, &problem);
+            self.set_status(format!("{}: {line}", device.name), true);
+            return cx.notify();
+        }
+        let device = self.device_of(&cid).cloned();
+        let user = device.as_ref().and_then(|d| self.tile_user(&d.id));
         if self.rec.export_cancel.is_some() {
-            self.set_status("An export is already running; cancel it or wait.", true);
+            self.set_status("An export is already running. Cancel it or wait", true);
             return cx.notify();
         }
         let Some(range) = clip_range(span.range, self.rec.mark, self.rec.clip_secs) else {
@@ -193,6 +333,7 @@ impl Root {
         };
         let dir = crate::data_dir().join("exports");
         let app = self.app.clone();
+        let session = self.session_gen;
         let cancel = Arc::new(AtomicBool::new(false));
         self.rec.export_cancel = Some(cancel.clone());
         self.set_status(
@@ -226,14 +367,24 @@ impl Root {
                         ),
                         false,
                     ),
-                    Ok(j) => root.set_status(
-                        format!(
-                            "Export {}: {}",
-                            j.state.as_str(),
-                            j.error.unwrap_or_default()
-                        ),
-                        true,
-                    ),
+                    Ok(j) => {
+                        let error = j.error.unwrap_or_default();
+                        match export_refusal(&error).zip(device.as_ref()) {
+                            // The device refused the saved password, or video asks for Basic.
+                            Some((refusal, device)) => {
+                                let problem = refusal.problem();
+                                // Devices count wrong passwords per computer, across sign-outs.
+                                root.hold_refused((device, user), &problem, &error, true, 1, cx);
+                                if root.session_gen == session {
+                                    root.mark_refused(device, &problem, &error);
+                                    let line = root.held_back_text(device, &problem);
+                                    root.set_status(format!("Export failed: {line}"), true);
+                                }
+                            }
+                            None => root
+                                .set_status(format!("Export {}: {error}", j.state.as_str()), true),
+                        }
+                    }
                     Err(e) => root.set_status(format!("Export failed: {e}"), true),
                 }
                 cx.notify();
@@ -245,202 +396,410 @@ impl Root {
     pub fn render_right(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = div()
             .id("right")
-            .w(px(340.))
+            .w(px(320.))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
-            .gap_2()
-            .p_2()
-            .bg(rgb(PANEL))
+            .gap(px(16.))
+            .p(px(16.))
+            .bg(rgb(BG_DEEP))
             .border_l_1()
-            .border_color(rgb(BORDER))
+            .border_color(hairline())
             .overflow_y_scroll()
             // Shown on every panel view so a running export can always be cancelled.
             .when(self.rec.export_cancel.is_some(), |d| {
                 d.child(
-                    button("cancel-export", "Cancel export").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            if let Some(c) = &this.rec.export_cancel {
-                                c.store(true, Ordering::SeqCst);
-                            }
-                            cx.notify();
-                        },
-                    )),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .p(px(12.))
+                        .rounded(px(10.))
+                        .bg(rgb(CARD))
+                        .border_1()
+                        .border_color(hairline())
+                        .child(dot(ACCENT_INK))
+                        .child(div().flex_1().child("Exporting clip"))
+                        .child(button("cancel-export", "Cancel").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if let Some(c) = &this.rec.export_cancel {
+                                    c.store(true, Ordering::SeqCst);
+                                }
+                                cx.notify();
+                            },
+                        ))),
                 )
             });
         if self.show_users {
             return panel.child(self.render_users(cx));
         }
         if self.show_audit {
-            return panel.child(heading("AUDIT LOG (newest first)")).children(
-                self.audit.iter().map(|e| {
+            return panel
+                .child(
                     div()
-                        .text_xs()
+                        .flex()
+                        .items_baseline()
+                        .justify_between()
+                        .child(heading("Audit log"))
+                        .child(hint("Newest first")),
+                )
+                .child(div().flex().flex_col().children(self.audit.iter().map(|e| {
+                    let ok = e.outcome == "ok" || e.outcome == "success";
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .py(px(8.))
                         .border_b_1()
-                        .border_color(rgb(BORDER))
-                        .py_1()
-                        .child(format!(
-                            "{}  {}  {}  {}  [{}]",
-                            e.at.format("%Y-%m-%d %H:%M:%S"),
-                            e.username.clone().unwrap_or_else(|| "-".into()),
-                            e.action,
-                            e.target,
-                            e.outcome
-                        ))
-                }),
-            );
+                        .border_color(hairline())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(meta(e.at.format("%Y-%m-%d %H:%M:%S").to_string()))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .text_size(px(12.))
+                                        .text_color(rgb(if ok { MUTED } else { DANGER }))
+                                        .when(!ok, |d| d.child(dot(DANGER)))
+                                        .child(e.outcome.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .child(
+                                    div().text_color(rgb(TEXT_2)).child(
+                                        e.username.clone().unwrap_or_else(|| "system".into()),
+                                    ),
+                                )
+                                .child(e.action.clone()),
+                        )
+                        .when(!e.target.is_empty(), |d| {
+                            d.child(hint(e.target.clone()).truncate())
+                        })
+                })));
         }
         let tile = &self.tiles[self.selected];
         let Some((cid, name)) = tile.channel.clone() else {
-            return panel.child(heading("RECORDINGS")).child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child("Select a tile showing a camera."),
-            );
+            return panel.child(heading("Recordings")).child(hint(
+                "Select a tile that shows a camera to search its recordings",
+            ));
         };
+        let searchable = self.can_search_recordings(&cid);
+        // The device refused its saved password (or video found Basic sign-in): it isn't sent
+        // until a connection check passes or it changes, and the panel says why.
+        let held = self.held_back(&cid);
+        let search_held = held.as_ref().is_some_and(|(_, p)| search_held_back(p));
+        let held_line = held
+            .as_ref()
+            .map(|(device, problem)| self.held_back_text(device, problem))
+            .filter(|line| self.rec.note.as_ref() != Some(line));
+        let can_export = self.perms.export.contains(&cid) && held.is_none();
         let tz = self.site_tz(&cid);
         let fmt =
             |t: chrono::DateTime<Utc>| t.with_timezone(&tz).format("%m-%d %H:%M:%S").to_string();
-        let timeline = self
-            .rec
-            .range
-            .filter(|_| !self.rec.spans.is_empty())
-            .map(|r| {
-                let total = r.duration().num_milliseconds().max(1) as f32;
-                let min_len = Duration::milliseconds((total * MIN_MARKER) as i64);
-                let painted: Vec<RecordingSpan> = self
-                    .rec
-                    .spans
-                    .iter()
-                    .map(|s| RecordingSpan {
-                        range: TimeRange::new(
-                            s.range.start,
-                            s.range.end.max(s.range.start + min_len),
-                        )
-                        .unwrap_or(s.range),
-                        ..*s
-                    })
-                    .collect();
-                div()
-                    .h(px(28.))
-                    .w_full()
-                    .relative()
-                    .bg(rgb(0x0b0d10))
-                    .rounded_sm()
-                    .children(self.rec.spans.iter().enumerate().map(|(i, s)| {
-                        let left = (s.range.start - r.start).num_milliseconds() as f32 / total;
-                        let width =
-                            (s.range.duration().num_milliseconds() as f32 / total).max(MIN_MARKER);
-                        div()
-                            .id(("span", i))
-                            .absolute()
-                            .top_0()
-                            .h_full()
-                            .left(relative(left))
-                            .w(relative(width))
-                            .bg(rgb(kind_color(s.kind)))
-                    }))
-                    // Click anywhere to seek; gaps jump to the next recording.
-                    .children(
-                        vms_domain::timeline_segments(r, &painted, SEEK_SLICES)
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, seg)| {
-                                let at = seek_target(&self.rec.spans, &painted, seg.start);
-                                let left = (seg.start - r.start).num_milliseconds() as f32 / total;
-                                let width = seg.duration().num_milliseconds() as f32 / total;
+        let hm = |t: chrono::DateTime<Utc>| t.with_timezone(&tz).format("%H:%M").to_string();
+        let hms = |t: chrono::DateTime<Utc>| t.with_timezone(&tz).format("%H:%M:%S").to_string();
+        let timeline =
+            self.rec
+                .range
+                .filter(|_| !self.rec.spans.is_empty())
+                .map(|r| {
+                    let total = r.duration().num_milliseconds().max(1) as f32;
+                    let min_len = Duration::milliseconds((total * MIN_MARKER) as i64);
+                    let painted: Vec<RecordingSpan> = self
+                        .rec
+                        .spans
+                        .iter()
+                        .map(|s| RecordingSpan {
+                            range: TimeRange::new(
+                                s.range.start,
+                                s.range.end.max(s.range.start + min_len),
+                            )
+                            .unwrap_or(s.range),
+                            ..*s
+                        })
+                        .collect();
+                    let mark = self
+                        .rec
+                        .mark
+                        .filter(|m| r.start <= *m && *m < r.end)
+                        .map(|m| (m - r.start).num_milliseconds() as f32 / total);
+                    let mut kinds: Vec<RecordingKind> = Vec::new();
+                    for s in &self.rec.spans {
+                        if !kinds.contains(&s.kind) {
+                            kinds.push(s.kind);
+                        }
+                    }
+                    let bar = div()
+                        .h(px(32.))
+                        .w_full()
+                        .relative()
+                        .overflow_hidden()
+                        .rounded(px(6.))
+                        .bg(rgb(BG))
+                        .border_1()
+                        .border_color(hairline())
+                        .children(self.rec.spans.iter().enumerate().map(|(i, s)| {
+                            let left = (s.range.start - r.start).num_milliseconds() as f32 / total;
+                            let width = (s.range.duration().num_milliseconds() as f32 / total)
+                                .max(MIN_MARKER);
+                            div()
+                                .id(("span", i))
+                                .absolute()
+                                .top(px(6.))
+                                .bottom(px(6.))
+                                .left(relative(left))
+                                .w(relative(width))
+                                .rounded(px(2.))
+                                .bg(rgb(kind_color(s.kind)))
+                        }))
+                        .when_some(mark, |d, m| {
+                            d.child(
                                 div()
-                                    .id(("seek", i))
                                     .absolute()
                                     .top_0()
-                                    .h_full()
-                                    .left(relative(left))
-                                    .w(relative(width))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        // Adjacent slices share an edge; only one may act.
-                                        cx.stop_propagation();
-                                        this.seek(at, window, cx)
-                                    }))
+                                    .bottom_0()
+                                    .left(relative(m))
+                                    .w(px(2.))
+                                    .bg(rgb(TEXT)),
+                            )
+                        })
+                        // Click anywhere to seek; gaps jump to the next recording.
+                        .children(
+                            vms_domain::timeline_segments(r, &painted, SEEK_SLICES)
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, seg)| {
+                                    let at = seek_target(&self.rec.spans, &painted, seg.start);
+                                    let left =
+                                        (seg.start - r.start).num_milliseconds() as f32 / total;
+                                    let width = seg.duration().num_milliseconds() as f32 / total;
+                                    div()
+                                        .id(("seek", i))
+                                        .absolute()
+                                        .top_0()
+                                        .h_full()
+                                        .left(relative(left))
+                                        .w(relative(width))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            // Adjacent slices share an edge; only one may act.
+                                            cx.stop_propagation();
+                                            this.seek(at, window, cx)
+                                        }))
+                                }),
+                        );
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(bar)
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .child(meta(hm(r.start)))
+                                .child(meta(hm(r.end))),
+                        )
+                        .child(div().flex().flex_wrap().gap(px(12.)).children(
+                            kinds.into_iter().map(|k| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(TEXT_2))
+                                    .child(
+                                        div().size(px(8.)).rounded(px(2.)).bg(rgb(kind_color(k))),
+                                    )
+                                    .child(kind_label(k))
                             }),
-                    )
-            });
+                        ))
+                });
         panel
-            .child(heading("RECORDINGS"))
-            .child(div().text_sm().child(format!("{name}  ·  times in {tz}")))
             .child(
                 div()
                     .flex()
-                    .gap_1()
-                    .children([1i64, 6, 24].map(|h| {
-                        toggle(("hours", h as usize), format!("{h}h"), self.rec.hours == h)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.rec.hours = h;
-                                cx.notify();
-                            }))
-                    }))
-                    .child(
-                        primary("search", "Search")
-                            .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
-                    ),
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(heading("Recordings"))
+                    .child(div().truncate().text_color(rgb(TEXT_2)).child(name))
+                    .when(searchable, |d| d.child(hint(format!("Times in {tz}")))),
             )
-            .when(self.rec.busy, |d| {
-                d.child(div().text_sm().text_color(rgb(MUTED)).child("Searching…"))
+            .when(!searchable, |d| {
+                d.child(hint(
+                    "Live view only. Recordings on this camera can't be played here",
+                ))
             })
-            .when_some(self.rec.note.clone(), |d, n| {
-                d.child(div().text_sm().text_color(rgb(WARN)).child(n))
-            })
-            .when_some(timeline, |d, t| d.child(t))
-            .when(!self.rec.spans.is_empty(), |d| {
+            .when(searchable, |d| {
                 d.child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_1()
-                        .text_xs()
-                        .child("Clip")
-                        .children(CLIP_SECS.map(|(secs, label)| {
-                            toggle(("clip", secs as usize), label, self.rec.clip_secs == secs)
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(segmented().children([1i64, 6, 24].map(|h| {
+                            toggle(("hours", h as usize), format!("{h}h"), self.rec.hours == h)
+                                .h(px(26.))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.rec.clip_secs = secs;
+                                    this.rec.hours = h;
                                     cx.notify();
                                 }))
-                        }))
-                        .child(match self.rec.mark {
-                            Some(m) => format!("from {}", fmt(m)),
-                            None => "from span start".to_string(),
+                        })))
+                        .child(if self.rec.busy || search_held {
+                            primary_disabled("search", "Search")
+                        } else {
+                            primary("search", "Search")
+                                .on_click(cx.listener(|this, _, _, cx| this.search(cx)))
                         }),
                 )
             })
+            .when(self.rec.busy, |d| d.child(hint("Searching…")))
+            .when_some(held_line.filter(|_| searchable), |d, line| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(12.))
+                        .text_color(rgb(WARN))
+                        .child(dot(WARN))
+                        .child(line),
+                )
+            })
+            .when_some(self.rec.note.clone(), |d, n| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(12.))
+                        .text_color(rgb(WARN))
+                        .child(dot(WARN))
+                        .child(n),
+                )
+            })
+            .when_some(timeline, |d, t| d.child(t))
             .when(tile.playback.is_some(), |d| {
                 d.child(
-                    button("live", "Back to live")
+                    icon_label_button("live", crate::assets::ICON_VIDEO, "Back to live")
+                        .w_full()
                         .on_click(cx.listener(|this, _, window, cx| this.back_to_live(window, cx))),
                 )
             })
-            .children(self.rec.spans.iter().enumerate().map(|(i, s)| {
-                let span = *s;
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .child(format!(
-                        "{} → {}  {:?}",
-                        fmt(s.range.start),
-                        fmt(s.range.end),
-                        s.kind
-                    ))
-                    .child(button(("play", i), "Play").on_click(
-                        cx.listener(move |this, _, window, cx| this.play(span.range, window, cx)),
-                    ))
-                    .child(
-                        button(("export", i), "Export")
-                            .on_click(cx.listener(move |this, _, _, cx| this.export(span, cx))),
-                    )
-            }))
+            .when(!self.rec.spans.is_empty() && can_export, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(label("Clip length"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(segmented().children(CLIP_SECS.map(|(secs, text)| {
+                                    toggle(
+                                        ("clip", secs as usize),
+                                        text,
+                                        self.rec.clip_secs == secs,
+                                    )
+                                    .h(px(26.))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.rec.clip_secs = secs;
+                                            cx.notify();
+                                        },
+                                    ))
+                                })))
+                                .child(meta(match self.rec.mark {
+                                    Some(m) => format!("from {}", hms(m)),
+                                    None => "from start".to_string(),
+                                })),
+                        ),
+                )
+            })
+            .when(!self.rec.spans.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .pb(px(4.))
+                                .child(label("Recordings found"))
+                                .child(meta(self.rec.spans.len().to_string())),
+                        )
+                        .children(self.rec.spans.iter().enumerate().map(|(i, s)| {
+                            let span = *s;
+                            div()
+                                .h(px(40.))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .border_t_1()
+                                .border_color(hairline())
+                                .child(
+                                    div()
+                                        .size(px(8.))
+                                        .rounded(px(2.))
+                                        .bg(rgb(kind_color(s.kind))),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .font_family(MONO)
+                                                .text_size(px(12.))
+                                                .truncate()
+                                                .child(format!(
+                                                    "{} → {}",
+                                                    fmt(s.range.start),
+                                                    hms(s.range.end)
+                                                )),
+                                        )
+                                        .child(hint(kind_label(s.kind))),
+                                )
+                                .child(
+                                    icon_button(("play", i), crate::assets::ICON_PLAY, "Play")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.play(span.range, window, cx)
+                                        })),
+                                )
+                                .when(can_export, |d| {
+                                    d.child(
+                                        icon_button(
+                                            ("export", i),
+                                            crate::assets::ICON_DOWNLOAD,
+                                            "Export clip",
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.export(span, cx)
+                                            }),
+                                        ),
+                                    )
+                                })
+                        })),
+                )
+            })
     }
 }
 
@@ -462,5 +821,14 @@ mod tests {
         assert_eq!((c.start, c.end), (t(0), t(1)));
         let c = clip_range(span, None, 30).unwrap();
         assert_eq!(c.start, t(0));
+    }
+
+    #[test]
+    fn clear_results_keeps_in_flight_device_guards() {
+        let mut rec = crate::root::RecState::new();
+        let dev = vms_domain::DeviceId::new();
+        rec.in_flight_devices.insert(dev.clone());
+        rec.clear_results();
+        assert!(rec.in_flight_devices.contains(&dev));
     }
 }

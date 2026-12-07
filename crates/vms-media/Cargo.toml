@@ -11,9 +11,11 @@ vms-domain.workspace = true
 vms-security.workspace = true
 gstreamer.workspace = true
 gstreamer-app.workspace = true
+gstreamer-rtsp.workspace = true
 gstreamer-video.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
+ring.workspace = true
 tracing.workspace = true
 
 [lints]

@@ -14,8 +14,13 @@ vms-vendors.workspace = true
 vms-media.workspace = true
 vms-recording.workspace = true
 chrono.workspace = true
+hex.workspace = true
 parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

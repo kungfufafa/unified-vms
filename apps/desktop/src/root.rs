@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,12 +6,17 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use vms_application::AppService;
 use vms_domain::{
-    CameraGroup, Channel, Device, DeviceId, GridSize, RecordingSpan, SavedLayout, SessionState,
-    Site, TimeRange, Vendor,
+    Action, CameraGroup, CapabilitySet, Channel, ChannelId, Device, DeviceId, DeviceProblem,
+    GridSize, GroupId, RecordingSpan, SavedLayout, SessionState, Site, SiteId, TimeRange,
 };
 use vms_storage::AuditEvent;
 
+use crate::device_rules::Refusals;
+use crate::dialog::Dialog;
+use crate::location_rules::{ActiveView, SidebarTab};
+use crate::login::LoginForm;
 use crate::organize::ChannelEditor;
+use crate::setup_transfer::SetupChecks;
 use crate::text_input::TextInput;
 use crate::theme::*;
 use crate::tile::Tile;
@@ -22,18 +27,25 @@ pub enum Screen {
     Main,
 }
 
-pub struct DeviceForm {
-    pub open: bool,
-    pub vendor: Vendor,
-    pub https: bool,
-    pub site_name: Entity<TextInput>,
-    pub site_tz: Entity<TextInput>,
-    pub name: Entity<TextInput>,
-    pub host: Entity<TextInput>,
-    pub http_port: Entity<TextInput>,
-    pub rtsp_port: Entity<TextInput>,
-    pub user: Entity<TextInput>,
-    pub pass: Entity<TextInput>,
+/// A sidebar row that shows its actions without hover.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SidebarRow {
+    Site(SiteId),
+    Device(DeviceId),
+}
+
+/// How the last connection check of a device went this session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceHealth {
+    Checking,
+    Ok,
+    /// Connected, with warnings from the check (live video may not work).
+    Warn(Vec<String>),
+    /// The check failed: the problem and the error's redacted detail.
+    Failed {
+        problem: DeviceProblem,
+        detail: String,
+    },
 }
 
 #[derive(Default)]
@@ -42,6 +54,9 @@ pub struct RecState {
     pub spans: Vec<RecordingSpan>,
     pub range: Option<TimeRange>,
     pub busy: bool,
+    /// The search the panel waits for (a [`Root::next_gen`] number), 0 when none. Results
+    /// of any other search are dropped.
+    pub search: u64,
     pub note: Option<String>,
     /// Channel the current results belong to.
     pub channel: Option<vms_domain::ChannelId>,
@@ -50,6 +65,8 @@ pub struct RecState {
     pub clip_secs: i64,
     /// Cancel flag of the running export, if any.
     pub export_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Devices that currently have a recording search running in the background.
+    pub in_flight_devices: HashSet<DeviceId>,
 }
 
 impl RecState {
@@ -60,23 +77,57 @@ impl RecState {
             ..Self::default()
         }
     }
+
+    /// Drops the results and the search still running, for a tile that now shows another
+    /// camera. The panel's settings, running export and in-flight device guards stay.
+    pub fn clear_results(&mut self) {
+        self.spans.clear();
+        self.note = None;
+        self.busy = false;
+        self.search = 0;
+    }
+}
+
+/// What the signed-in user may do, for showing controls. Read at every reload (sign-in
+/// included), so rendering never queries the database; actions still check on their own.
+#[derive(Default)]
+pub struct Perms {
+    pub manage_device: bool,
+    pub manage_users: bool,
+    pub view_audit: bool,
+    /// Cameras whose recordings the user may export.
+    pub export: HashSet<ChannelId>,
 }
 
 pub struct Root {
     pub app: Arc<AppService>,
     pub screen: Screen,
+    /// No account exists yet: the sign-in card creates the first administrator.
     pub bootstrap: bool,
     pub status: Option<(SharedString, bool)>,
-    pub login_user: Entity<TextInput>,
-    pub login_pass: Entity<TextInput>,
-    pub login_display: Entity<TextInput>,
+    pub login: LoginForm,
     pub sites: Vec<Site>,
     pub devices: Vec<Device>,
     pub channels: HashMap<DeviceId, Vec<Channel>>,
+    /// What each device can do, read with the catalog.
+    pub capabilities: HashMap<DeviceId, CapabilitySet>,
+    /// Connection checks run this session (administrators only).
+    pub device_health: HashMap<DeviceId, DeviceHealth>,
+    /// The running connection check of each device (a [`Root::next_gen`] number). Saving
+    /// new connection values or removing the device drops it, so its result is ignored.
+    pub device_checks: HashMap<DeviceId, u64>,
+    /// Permission flags for the controls, read at reload.
+    pub perms: Perms,
     pub grid: GridSize,
     pub tiles: Vec<Tile>,
     pub selected: usize,
-    pub form: DeviceForm,
+    pub active_view: ActiveView,
+    /// Remembers the ad-hoc Free grid while viewing a Location or Saved Layout tab.
+    pub free_view: Option<(GridSize, Vec<Option<ChannelId>>)>,
+    pub sidebar_tab: SidebarTab,
+    pub collapsed_devices: HashSet<DeviceId>,
+    pub collapsed_groups: HashSet<GroupId>,
+    pub selected_row: Option<SidebarRow>,
     pub rec: RecState,
     pub show_audit: bool,
     pub show_users: bool,
@@ -91,9 +142,52 @@ pub struct Root {
     pub editor: Option<ChannelEditor>,
     /// Restore the user's last view on the next frame (needs a `Window`).
     pub pending_restore: bool,
+    /// The open dialog, drawn over everything else.
+    pub dialog: Option<Dialog>,
+    /// Focus of the dialog card itself, for dialogs (or steps) without fields.
+    pub dialog_focus: FocusHandle,
+    /// Where focus was before the dialog opened; restored when it closes.
+    pub dialog_prev_focus: Option<FocusHandle>,
+    /// False when this computer's password store failed its check after an administrator
+    /// signed in: device passwords can't be saved or read.
+    pub secrets_ok: bool,
+    /// Bumped at every sign-in attempt and sign-out. Background tasks capture it and drop
+    /// their result when it changed.
+    pub session_gen: u64,
+    /// Wrong passwords sent from this computer while the app runs, and the devices whose
+    /// saved password vms-media holds back after a refusal. Kept across sign-outs: devices
+    /// count wrong passwords per computer, and the hold lasts while the app runs.
+    pub refusals: Refusals,
+    /// The site a device was last added to this session; Review preselects it.
+    pub last_site: Option<SiteId>,
+    /// Source of [`Root::next_gen`].
+    pub task_gen: u64,
+    /// This computer's time zone (IANA name), read in the background at start. A new
+    /// site's time zone starts with it.
+    pub local_tz: Option<String>,
+    /// The connection checks started after an import. They outlive the dialog; dropping
+    /// them (at sign-out) stops them.
+    pub setup_checks: Option<SetupChecks>,
+    /// A native file panel is open. macOS panels don't block the window, so no second one
+    /// opens until it closes (it can outlive its dialog and the session).
+    pub picker_open: bool,
+    pub update: crate::update_ui::UpdateManager,
 }
 
-fn input(
+/// Title of the notice shown while this computer's password store can't be used.
+pub const SECRETS_TITLE: &str = "This computer can't save device passwords";
+
+/// What to do about it.
+pub fn secrets_help() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "Install and unlock GNOME Keyring or KWallet, then restart Unified VMS"
+    } else {
+        "Device passwords can't be saved or read."
+    }
+}
+
+/// A text input owned by `Root`, optionally prefilled.
+pub fn input(
     cx: &mut Context<Root>,
     placeholder: &str,
     masked: bool,
@@ -110,15 +204,20 @@ fn input(
 }
 
 impl Root {
-    pub fn new(app: Arc<AppService>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(app: Arc<AppService>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let bootstrap = app.needs_bootstrap().unwrap_or(false);
-        cx.spawn(async move |this, cx| {
+        // The frame timer: repaints while video changes, reopens tiles whose sub stream
+        // wasn't found (stream lookups never start from a render), and marks devices whose
+        // saved password video was refused.
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(40))
                     .await;
                 let alive = this
-                    .update(cx, |root, cx| {
+                    .update_in(cx, |root, window, cx| {
+                        root.retry_sub_streams_on_main(window, cx);
+                        root.note_refusals();
                         let dirty = root.tiles.iter().any(|t| {
                             t.has_new_frame()
                                 || (t.session.is_some() && t.state() != SessionState::Playing)
@@ -134,37 +233,46 @@ impl Root {
             }
         })
         .detach();
-        let form = DeviceForm {
-            open: false,
-            vendor: Vendor::Hikvision,
-            https: false,
-            site_name: input(cx, "e.g. Jakarta HQ", false, ""),
-            site_tz: input(cx, "Asia/Jakarta", false, "Asia/Jakarta"),
-            name: input(cx, "e.g. NVR Lobby", false, ""),
-            host: input(cx, "192.168.1.64", false, ""),
-            http_port: input(cx, "80", false, "80"),
-            rtsp_port: input(cx, "554", false, "554"),
-            user: input(cx, "username", false, ""),
-            pass: input(cx, "password", true, ""),
-        };
+        // Reading the zone can touch files (/etc/localtime): not on the UI thread.
+        cx.spawn(async move |this, cx| {
+            let zone = cx
+                .background_executor()
+                .spawn(async {
+                    iana_time_zone::get_timezone()
+                        .ok()
+                        .and_then(|tz| vms_application::normalize_timezone(&tz))
+                })
+                .await;
+            let _ = this.update(cx, |root, _| root.local_tz = zone);
+        })
+        .detach();
         let search = input(cx, "Search cameras", false, "");
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
-        Self {
+        let login = LoginForm::new(cx);
+        window.focus(&login.user.focus_handle(cx));
+        let mut root = Self {
             screen: Screen::Login,
             bootstrap,
             status: None,
-            login_user: input(cx, "username", false, ""),
-            login_pass: input(cx, "password", true, ""),
-            login_display: input(cx, "display name", false, ""),
+            login,
             sites: Vec::new(),
             devices: Vec::new(),
             channels: HashMap::new(),
+            capabilities: HashMap::new(),
+            device_health: HashMap::new(),
+            device_checks: HashMap::new(),
+            perms: Perms::default(),
             grid: GridSize::Four,
             tiles: (0..GridSize::Four.cells())
                 .map(|_| Tile::default())
                 .collect(),
             selected: 0,
-            form,
+            active_view: ActiveView::Free,
+            free_view: None,
+            sidebar_tab: SidebarTab::Devices,
+            collapsed_devices: HashSet::new(),
+            collapsed_groups: HashSet::new(),
+            selected_row: None,
             rec: RecState::new(),
             show_audit: false,
             show_users: false,
@@ -175,6 +283,8 @@ impl Root {
                 new_display: input(cx, "display name", false, ""),
                 new_pass: input(cx, "password", true, ""),
                 new_role: vms_domain::Role::Operator,
+                new_grants: Vec::new(),
+                creating: false,
             },
             audit: Vec::new(),
             groups: Vec::new(),
@@ -185,16 +295,39 @@ impl Root {
             layout_shared: false,
             editor: None,
             pending_restore: false,
+            dialog: None,
+            dialog_focus: cx.focus_handle(),
+            dialog_prev_focus: None,
+            secrets_ok: true,
+            session_gen: 0,
+            refusals: Refusals::default(),
+            last_site: None,
+            task_gen: 0,
+            local_tz: None,
+            setup_checks: None,
+            picker_open: false,
+            update: crate::update_ui::UpdateManager::new(),
             app,
-        }
+        };
+        root.start_startup_update_check(cx);
+        root
     }
 
+    /// A new generation number for a background task of a dialog (a connection test, a
+    /// save, a removal). The task's result counts only while the dialog still waits for
+    /// that number.
+    pub fn next_gen(&mut self) -> u64 {
+        self.task_gen += 1;
+        self.task_gen
+    }
+
+    /// Shows `msg` in the status bar. The text never goes to telemetry: it can name sites,
+    /// devices and addresses, so an error only logs a fixed code locally.
     pub fn set_status(&mut self, msg: impl Into<SharedString>, error: bool) {
-        let msg = msg.into();
         if error {
-            tracing::warn!("{msg}");
+            crate::telemetry::status_error();
         }
-        self.status = Some((msg, error));
+        self.status = Some((msg.into(), error));
     }
 
     pub fn reload(&mut self) {
@@ -202,46 +335,230 @@ impl Root {
             let sites = self.app.sites()?;
             let devices = self.app.devices(None)?;
             let mut channels = HashMap::new();
+            let mut capabilities = HashMap::new();
             for d in &devices {
                 channels.insert(d.id.clone(), self.app.channels(&d.id)?);
+                capabilities.insert(d.id.clone(), self.app.capabilities(&d.id)?);
             }
-            Ok::<_, vms_domain::VmsError>((sites, devices, channels))
+            Ok::<_, vms_domain::VmsError>((sites, devices, channels, capabilities))
         })();
         match result {
-            Ok((s, d, c)) => {
+            Ok((s, d, c, caps)) => {
                 self.sites = s;
                 self.devices = d;
                 self.channels = c;
+                self.capabilities = caps;
+                self.device_health
+                    .retain(|id, _| self.devices.iter().any(|d| &d.id == id));
+                self.device_checks
+                    .retain(|id, _| self.devices.iter().any(|d| &d.id == id));
+                self.collapsed_devices
+                    .retain(|id| self.devices.iter().any(|d| &d.id == id));
+                // A password held back since before a sign-out still is: its row says so, and
+                // Check connection opens Edit connection instead of sending a refused one
+                // again (a lock is checked again).
+                for d in &self.devices {
+                    if let Some((problem, detail)) = self.refusals.held(&d.id) {
+                        self.device_health.entry(d.id.clone()).or_insert_with(|| {
+                            DeviceHealth::Failed {
+                                problem: problem.clone(),
+                                detail: detail.clone(),
+                            }
+                        });
+                    }
+                }
                 self.reload_organize();
             }
             Err(e) => self.set_status(format!("Failed to load catalog: {e}"), true),
         }
+        self.refresh_perms();
     }
 
-    fn render_status(&self) -> impl IntoElement {
+    /// Reads the permission flags the controls depend on (see [`Perms`]).
+    pub fn refresh_perms(&mut self) {
+        let app = &self.app;
+        self.perms = Perms {
+            manage_device: app.can(Action::ManageDevice),
+            manage_users: app.can(Action::ManageUsers),
+            view_audit: app.can(Action::ViewAudit),
+            export: self
+                .channels
+                .values()
+                .flatten()
+                .filter(|c| app.can_on_channel(&c.id, Action::Export))
+                .map(|c| c.id.clone())
+                .collect(),
+        };
+    }
+
+    /// Whether any camera is visible to the signed-in user.
+    pub fn has_cameras(&self) -> bool {
+        self.channels.values().any(|c| !c.is_empty())
+    }
+
+    /// Every visible camera in sidebar order: by site, then device, then channel.
+    pub fn channels_in_sidebar_order(&self) -> Vec<Channel> {
+        self.sites
+            .iter()
+            .flat_map(|s| self.devices.iter().filter(move |d| d.site_id == s.id))
+            .flat_map(|d| self.channels.get(&d.id).into_iter().flatten())
+            .cloned()
+            .collect()
+    }
+
+    pub fn device_of(&self, channel: &vms_domain::ChannelId) -> Option<&Device> {
+        let ch = self
+            .channels
+            .values()
+            .flatten()
+            .find(|c| &c.id == channel)?;
+        self.devices.iter().find(|d| d.id == ch.device_id)
+    }
+
+    /// Checks this computer's password store off the UI thread (it may show an OS
+    /// prompt). Runs after an administrator signs in.
+    pub fn check_secrets(&mut self, cx: &mut Context<Self>) {
+        let app = self.app.clone();
+        let session = self.session_gen;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { app.secrets_ok() })
+                .await;
+            if let Err(e) = &result {
+                tracing::warn!(error = %e, "the password store failed its check");
+            }
+            let _ = this.update(cx, |root, cx| {
+                if root.session_gen == session {
+                    root.secrets_ok = result.is_ok();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The notice shown wherever device passwords are entered while the password store
+    /// can't be used.
+    pub fn secrets_notice(&self) -> Option<Div> {
+        (!self.secrets_ok).then(|| notice(NoticeKind::Warn, SECRETS_TITLE, secrets_help()))
+    }
+
+    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (msg, err) = self
             .status
             .clone()
             .unwrap_or_else(|| ("Ready".into(), false));
+        let version_btn = match &self.update.status {
+            crate::update_ui::UpdateStatus::Available(rel)
+            | crate::update_ui::UpdateStatus::DownloadedManual { release: rel, .. } => div()
+                .id("status-update")
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .bg(rgba((ACCENT << 8) | 0x24))
+                .text_color(rgb(ACCENT_INK))
+                .hover(|s| s.bg(rgba((ACCENT << 8) | 0x38)))
+                .tooltip(tooltip("Open software update"))
+                .on_click(cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)))
+                .child(dot(ACCENT_INK))
+                .child(format!("Update {} available", rel.tag))
+                .into_any_element(),
+            crate::update_ui::UpdateStatus::Downloading {
+                downloaded, total, ..
+            } => {
+                let text = if *total > 0 {
+                    let pct =
+                        ((*downloaded as f64 / *total as f64) * 100.0).clamp(0.0, 100.0) as u32;
+                    format!("Downloading update… {pct}%")
+                } else {
+                    "Downloading update…".to_string()
+                };
+                div()
+                    .id("status-update")
+                    .cursor_pointer()
+                    .text_color(rgb(ACCENT_INK))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)),
+                    )
+                    .child(text)
+                    .into_any_element()
+            }
+            crate::update_ui::UpdateStatus::Verifying { .. }
+            | crate::update_ui::UpdateStatus::Installing { .. } => div()
+                .id("status-update")
+                .cursor_pointer()
+                .text_color(rgb(ACCENT_INK))
+                .on_click(cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)))
+                .child("Updating…")
+                .into_any_element(),
+            crate::update_ui::UpdateStatus::Checking => div()
+                .id("status-update")
+                .cursor_pointer()
+                .text_color(rgb(TEXT_2))
+                .on_click(cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)))
+                .child("Checking updates…")
+                .into_any_element(),
+            _ => div()
+                .id("status-update")
+                .font_family(MONO)
+                .cursor_pointer()
+                .text_color(rgb(MUTED))
+                .hover(|s| s.text_color(rgb(TEXT)))
+                .tooltip(tooltip("Check for updates"))
+                .on_click(cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)))
+                .child(self.update.current.display.clone())
+                .into_any_element(),
+        };
         div()
-            .h(px(26.))
-            .px_3()
+            .flex_none()
+            .h(px(28.))
+            .px(px(16.))
             .flex()
             .items_center()
             .justify_between()
-            .bg(rgb(PANEL))
+            .gap(px(16.))
+            .bg(rgb(BG_DEEP))
             .border_t_1()
-            .border_color(rgb(BORDER))
-            .text_xs()
+            .border_color(hairline())
+            .text_size(px(12.))
             .child(
                 div()
-                    .text_color(rgb(if err { DANGER } else { MUTED }))
-                    .child(msg),
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .text_color(rgb(if err { DANGER } else { TEXT_2 }))
+                    .when(err, |d| d.child(dot(DANGER)))
+                    .child(div().truncate().child(msg)),
             )
             .child(
                 div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
                     .text_color(rgb(MUTED))
-                    .child(format!("secrets: {}", self.app.secret_backend())),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .when(!self.secrets_ok, |d| {
+                                d.text_color(rgb(WARN))
+                                    .child(dot(WARN))
+                                    .child("Secrets: unavailable")
+                            })
+                            .when(self.secrets_ok, |d| {
+                                d.child(format!("Secrets: {}", self.app.secret_backend()))
+                            }),
+                    )
+                    .child(div().w(px(1.)).h(px(12.)).bg(hairline()))
+                    .child(version_btn),
             )
     }
 }
@@ -253,19 +570,21 @@ impl Render for Root {
         }
         if self.screen == Screen::Main && self.app.current_user().is_none() {
             self.logout(window, cx);
-            self.set_status("Session ended: account disabled or removed", true);
+            self.login.notice = Some("Your session ended. Sign in again.".into());
         }
         if self.pending_restore && self.screen == Screen::Main {
             self.pending_restore = false;
             self.restore_last_view(window, cx);
         }
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
-            .font_family("Segoe UI")
+            .text_size(px(13.))
+            .font_family(FONT)
             .child(
                 div()
                     .flex_1()
@@ -277,6 +596,7 @@ impl Render for Root {
                         d.child(self.render_main(cx))
                     }),
             )
-            .child(self.render_status())
+            .child(self.render_status(cx))
+            .children(self.render_dialog(cx))
     }
 }

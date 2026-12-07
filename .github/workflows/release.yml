@@ -76,13 +76,29 @@ jobs:
           echo "PKG_CONFIG_ALLOW_CROSS=1" >> "$GITHUB_ENV"
           echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
+      # SENTRY_DSN (a repository variable) is baked into the binary so field errors reach the
+      # unified-vms Sentry project; without it the build simply reports nothing. VMS_RELEASE
+      # names the Sentry release after the tag, like unified-vms@1.2.0.
       - name: Build
         shell: bash
+        env:
+          SENTRY_DSN: ${{ vars.SENTRY_DSN }}
         run: |
+          export VMS_RELEASE="${GITHUB_REF_NAME}"
+          [[ "$GITHUB_REF" == refs/tags/v* ]] || export VMS_RELEASE="dev-${GITHUB_SHA::7}"
           if [ "$RUNNER_OS" != macOS ]; then
             cargo build --release --locked -p unified-vms
+            if [ "$RUNNER_OS" = Linux ]; then
+              # Keep the line tables in unified-vms.debug for Sentry and ship a stripped binary.
+              bin=target/release/unified-vms
+              objcopy --only-keep-debug "$bin" "$bin.debug"
+              objcopy --strip-debug --strip-unneeded "$bin"
+              objcopy --add-gnu-debuglink="$bin.debug" "$bin"
+            fi
             exit 0
           fi
+          # Line tables go to a .dSYM next to each binary; the binary itself is stripped.
+          export CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed CARGO_PROFILE_RELEASE_STRIP=debuginfo
           for t in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build --release --locked -p unified-vms --target "$t"
           done
@@ -187,6 +203,47 @@ jobs:
             dist/*.dmg
             dist/*.tar.gz
           if-no-files-found: error
+      # Debug symbols turn release stack traces into file:line in Sentry. Needs the
+      # SENTRY_AUTH_TOKEN secret (an organization auth token); without it this step is skipped.
+      # It runs last, after signing, notarization and the artifact upload, with a pinned
+      # sentry-cli whose checksum is checked, so a bad download can't reach the release.
+      # To update: pick a release on github.com/getsentry/sentry-cli and copy each asset's sha256.
+      - name: Upload debug symbols to Sentry
+        shell: bash
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: developer-hof
+          SENTRY_PROJECT: unified-vms
+          SENTRY_CLI_VERSION: 3.8.2
+        run: |
+          if [ -z "$SENTRY_AUTH_TOKEN" ]; then
+            echo "::notice::No SENTRY_AUTH_TOKEN secret: debug symbols were not uploaded to Sentry"
+            exit 0
+          fi
+          case "$RUNNER_OS" in
+            macOS)
+              asset=sentry-cli-Darwin-universal
+              sum=2d1b118fa46960ba5e8e0cca9a6e197366905776a0ddc5a89c7d05a3908b77db
+              files=(target/aarch64-apple-darwin/release/unified-vms.dSYM target/x86_64-apple-darwin/release/unified-vms.dSYM) ;;
+            Linux)
+              asset=sentry-cli-Linux-x86_64
+              sum=c958865f9d4000183509ea21b1f04925d5390de6d8d87386b9e69f2b305070c3
+              files=(target/release/unified-vms.debug) ;;
+            Windows)
+              asset=sentry-cli-Windows-x86_64.exe
+              sum=50009f23c49d6e9ff7624204c7035855303b49c5e326708ee783c1fdf783ac83
+              files=(target/release/unified_vms.pdb target/release/unified-vms.exe) ;;
+          esac
+          mkdir -p .sentry-cli
+          cli=".sentry-cli/$asset"
+          curl -fsSL "https://github.com/getsentry/sentry-cli/releases/download/$SENTRY_CLI_VERSION/$asset" -o "$cli"
+          if command -v sha256sum > /dev/null; then
+            echo "$sum  $cli" | sha256sum -c -
+          else
+            echo "$sum  $cli" | shasum -a 256 -c -
+          fi
+          chmod +x "$cli"
+          "$cli" debug-files upload --include-sources "${files[@]}"
 
   publish:
     name: publish GitHub release

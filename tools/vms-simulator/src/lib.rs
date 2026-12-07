@@ -28,6 +28,10 @@ pub struct SimConfig {
     pub fps: u32,
     /// Digest credentials required when set.
     pub credentials: Option<(String, String)>,
+    /// Seconds of video a replay (`/Streaming/tracks/N01`) plays before it ends, like a
+    /// recorder's replay at its end time; each replay then starts its own. None: replays are
+    /// the endless live main stream.
+    pub replay_secs: Option<u32>,
 }
 
 impl Default for SimConfig {
@@ -40,6 +44,7 @@ impl Default for SimConfig {
             height: 720,
             fps: 25,
             credentials: None,
+            replay_secs: None,
         }
     }
 }
@@ -49,22 +54,25 @@ pub fn path(channel: u32, sub: bool) -> String {
     format!("/ch{channel}/{}", if sub { "sub" } else { "main" })
 }
 
-/// Generic `/chN/main|sub` paths plus Hikvision-style live and replay paths.
+/// Generic `/chN/main|sub` paths plus Hikvision-style live paths.
 fn mount_paths(ch: u32, sub: bool) -> Vec<String> {
     let track = ch * 100 + if sub { 2 } else { 1 };
-    let mut v = vec![path(ch, sub), format!("/Streaming/Channels/{track}")];
-    if !sub {
-        v.push(format!("/Streaming/tracks/{track}"));
-    }
-    v
+    vec![path(ch, sub), format!("/Streaming/Channels/{track}")]
 }
 
-fn launch(pattern: &str, w: u32, h: u32, fps: u32) -> String {
+/// The Hikvision-style replay path of channel N's main stream.
+fn replay_path(ch: u32) -> String {
+    format!("/Streaming/tracks/{}", ch * 100 + 1)
+}
+
+/// The pipeline of a stream; it ends after `frames` frames when given.
+fn launch(pattern: &str, w: u32, h: u32, fps: u32, frames: Option<u32>) -> String {
     // H.264 4:2:0 needs even dimensions.
     let (w, h) = (w & !1, h & !1);
     let kbps = (w * h / 900).clamp(256, 4096);
+    let frames = frames.map_or(String::new(), |n| format!(" num-buffers={n}"));
     format!(
-        "( videotestsrc is-live=true pattern={pattern} ! video/x-raw,width={w},height={h},framerate={fps}/1 \
+        "( videotestsrc is-live=true{frames} pattern={pattern} ! video/x-raw,width={w},height={h},framerate={fps}/1 \
          ! clockoverlay halignment=right valignment=top ! x264enc tune=zerolatency speed-preset=ultrafast \
          bitrate={kbps} key-int-max={fps} ! rtph264pay name=pay0 pt=96 config-interval=1 )"
     )
@@ -94,25 +102,42 @@ impl SimServer {
             auth.add_digest(user, pass, &token);
             server.set_auth(Some(&auth));
         }
+        // A shared factory serves every client the same running stream (live view); an
+        // unshared one starts a stream per client (a replay).
+        let factory = |launch: String, shared: bool| {
+            let factory = rtsp::RTSPMediaFactory::new();
+            factory.set_launch(&launch);
+            factory.set_shared(shared);
+            if cfg.credentials.is_some() {
+                factory.add_role_from_structure(
+                    &gst::Structure::builder(role)
+                        .field(rtsp::RTSP_PERM_MEDIA_FACTORY_ACCESS, true)
+                        .field(rtsp::RTSP_PERM_MEDIA_FACTORY_CONSTRUCT, true)
+                        .build(),
+                );
+            }
+            factory
+        };
         for ch in 1..=cfg.cameras.max(1) {
             let pattern = PATTERNS[(ch as usize - 1) % PATTERNS.len()];
             for (sub, w, h) in [
                 (false, cfg.width, cfg.height),
                 (true, cfg.width / 3, cfg.height / 3),
             ] {
-                let factory = rtsp::RTSPMediaFactory::new();
-                factory.set_launch(&launch(pattern, w.max(160), h.max(90), cfg.fps));
-                factory.set_shared(true);
-                if cfg.credentials.is_some() {
-                    factory.add_role_from_structure(
-                        &gst::Structure::builder(role)
-                            .field(rtsp::RTSP_PERM_MEDIA_FACTORY_ACCESS, true)
-                            .field(rtsp::RTSP_PERM_MEDIA_FACTORY_CONSTRUCT, true)
-                            .build(),
-                    );
-                }
+                let (w, h) = (w.max(160), h.max(90));
+                let live = factory(launch(pattern, w, h, cfg.fps, None), true);
                 for p in mount_paths(ch, sub) {
-                    mounts.add_factory(&p, factory.clone());
+                    mounts.add_factory(&p, live.clone());
+                }
+                if !sub {
+                    let replay = match cfg.replay_secs {
+                        Some(secs) => {
+                            let frames = Some(cfg.fps.max(1) * secs.max(1));
+                            factory(launch(pattern, w, h, cfg.fps, frames), false)
+                        }
+                        None => live,
+                    };
+                    mounts.add_factory(&replay_path(ch), replay);
                 }
             }
         }

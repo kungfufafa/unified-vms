@@ -25,6 +25,20 @@ chrono-tz.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 unicode-segmentation = "1"
+# The workstation's time zone, to prefill a new site's.
+iana-time-zone = "0.1"
+# In-app update checks and SHA-256 verification.
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+ureq.workspace = true
+# Error, crash, trace and log reporting. ureq + rustls avoids OpenSSL on Linux.
+sentry = { version = "0.49.6", default-features = false, features = ["backtrace", "contexts", "debug-images", "logs", "panic", "release-health", "tracing", "ureq", "rustls"] }
+
+[dev-dependencies]
+tiny_http.workspace = true
 
 [build-dependencies]
 embed-resource = "3"
@@ -32,6 +46,10 @@ embed-resource = "3"
 # Compile Metal shaders at runtime so builds do not need Xcode's offline Metal toolchain.
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui = { workspace = true, features = ["runtime_shaders"] }
+# Dock icon for runs outside the .app bundle (`cargo run`).
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSBundle", "NSString"] }
 
 [lints]
 workspace = true

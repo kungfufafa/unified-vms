@@ -1,0 +1,562 @@
+//! Modal dialogs (spec §6.1): one at a time, drawn over the whole window, with a focus
+//! order of their own. `Root` owns the open [`Dialog`]; each kind renders through
+//! [`DialogFrame`], and later stages add their kinds to the enum.
+use std::rc::Rc;
+
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+use vms_domain::{Site, VmsError};
+
+use crate::device_wizard::{DeviceWizard, RemoveDevice};
+use crate::organize::LocationDialog;
+use crate::problem_text::{message, sentence};
+use crate::root::{Root, SidebarRow, input};
+use crate::setup_transfer::SetupTransfer;
+use crate::text_input::{Edited, FocusNext, FocusPrev, TextInput};
+use crate::theme::*;
+
+actions!(dialog, [Confirm, Cancel]);
+
+/// Enter confirms from a dialog's text field and on the sign-in card; Escape cancels a
+/// dialog; Tab and Shift-Tab stay inside the dialog. Bind after `text_input::bind_keys`.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("enter", Confirm, Some("Dialog > TextInput")),
+        KeyBinding::new("enter", Confirm, Some("Login > TextInput")),
+        KeyBinding::new("escape", Cancel, Some("Dialog > TextInput")),
+        KeyBinding::new("escape", Cancel, Some("Dialog")),
+        KeyBinding::new("tab", FocusNext, Some("Dialog")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("Dialog")),
+    ]);
+}
+
+/// The open dialog.
+pub enum Dialog {
+    EditSite(EditSite),
+    RemoveSite(RemoveSite),
+    /// Add a device (Brand, Connect, Review) or edit one.
+    Device(Box<DeviceWizard>),
+    RemoveDevice(RemoveDevice),
+    /// Create or edit a cross-brand location (camera group).
+    Location(Box<LocationDialog>),
+    /// The setup file chooser, Export and Import.
+    Setup(Box<SetupTransfer>),
+    /// Software update check, download, and install.
+    Update,
+}
+
+/// "Edit site": the site's name and time zone.
+pub struct EditSite {
+    pub site: Site,
+    pub name: Entity<TextInput>,
+    pub timezone: Entity<TextInput>,
+    pub name_error: Option<SharedString>,
+    pub timezone_error: Option<SharedString>,
+    pub error: Option<SharedString>,
+    /// Clear a field's error as soon as the person edits it.
+    _edits: [Subscription; 2],
+}
+
+/// "Remove site?": only offered for sites without devices.
+pub struct RemoveSite {
+    pub site: Site,
+    pub error: Option<SharedString>,
+}
+
+impl Dialog {
+    /// The fields of the current step in Tab order. The first one gets focus when the
+    /// dialog opens or its step changes; without fields the dialog itself has focus.
+    pub fn focus_order(&self, cx: &App) -> Vec<FocusHandle> {
+        match self {
+            Dialog::EditSite(d) => vec![d.name.focus_handle(cx), d.timezone.focus_handle(cx)],
+            Dialog::Device(w) => w.focus_order(cx),
+            Dialog::Location(d) => vec![d.name.focus_handle(cx), d.filter.focus_handle(cx)],
+            Dialog::Setup(s) => s.focus_order(cx),
+            Dialog::RemoveSite(_) | Dialog::RemoveDevice(_) | Dialog::Update => Vec::new(),
+        }
+    }
+
+    /// Whether the dialog waits for a task. A busy dialog can't be dismissed.
+    pub fn busy(&self) -> bool {
+        match self {
+            Dialog::EditSite(_) | Dialog::RemoveSite(_) | Dialog::Location(_) | Dialog::Update => {
+                false
+            }
+            Dialog::Device(w) => w.saving.is_some(),
+            Dialog::RemoveDevice(d) => d.removing.is_some(),
+            Dialog::Setup(s) => s.busy(),
+        }
+    }
+
+    /// Clears the password, code and passphrase fields, before the dialog goes away.
+    pub fn forget_secrets(&self, cx: &mut App) {
+        match self {
+            Dialog::Device(w) => w.pass.update(cx, |t, cx| t.set_text("", cx)),
+            Dialog::Setup(s) => s.forget_secrets(cx),
+            Dialog::EditSite(_)
+            | Dialog::RemoveSite(_)
+            | Dialog::RemoveDevice(_)
+            | Dialog::Location(_)
+            | Dialog::Update => {}
+        }
+    }
+}
+
+/// The frame every dialog shares: a scrim over the window, and a card with the title, a
+/// scrolling body and the footer actions. The card holds the "Dialog" key context, so
+/// Enter confirms, Escape cancels and Tab cycles through the focus order.
+pub struct DialogFrame {
+    title: SharedString,
+    width: f32,
+    /// Step labels and the index of the current one.
+    steps: Option<(&'static [&'static str], usize)>,
+    body_id: ElementId,
+    body: Vec<AnyElement>,
+    footer_left: Vec<AnyElement>,
+    footer_right: Vec<AnyElement>,
+    focus_order: Vec<FocusHandle>,
+}
+
+impl FluentBuilder for DialogFrame {}
+
+impl DialogFrame {
+    pub fn new(title: impl Into<SharedString>) -> Self {
+        Self {
+            title: title.into(),
+            width: 440.,
+            steps: None,
+            body_id: "dialog-body".into(),
+            body: Vec::new(),
+            footer_left: Vec::new(),
+            footer_right: Vec::new(),
+            focus_order: Vec::new(),
+        }
+    }
+
+    /// Step labels under the title ("Brand · Connect · Review"), `current` in full text.
+    pub fn steps(mut self, labels: &'static [&'static str], current: usize) -> Self {
+        self.steps = Some((labels, current));
+        self
+    }
+
+    /// Scroll id of the body; key it by step so each step starts at the top.
+    pub fn body_id(mut self, id: impl Into<ElementId>) -> Self {
+        self.body_id = id.into();
+        self
+    }
+
+    /// Card width in pixels (440 by default).
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
+    }
+
+    /// Adds a block to the body.
+    pub fn child(mut self, child: impl IntoElement) -> Self {
+        self.body.push(child.into_any_element());
+        self
+    }
+
+    /// Adds an action to the left side of the footer, like "Back".
+    pub fn footer_left(mut self, action: impl IntoElement) -> Self {
+        self.footer_left.push(action.into_any_element());
+        self
+    }
+
+    /// Adds an action to the right side of the footer, left to right.
+    pub fn footer_right(mut self, action: impl IntoElement) -> Self {
+        self.footer_right.push(action.into_any_element());
+        self
+    }
+
+    /// Fields Tab cycles through, in order (from [`Dialog::focus_order`]).
+    pub fn focus_order(mut self, order: Vec<FocusHandle>) -> Self {
+        self.focus_order = order;
+        self
+    }
+
+    pub fn render(self, focus: &FocusHandle, cx: &mut Context<Root>) -> AnyElement {
+        let next = Rc::new(self.focus_order);
+        let prev = next.clone();
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000a6))
+            .occlude()
+            .child(
+                div()
+                    .id("dialog")
+                    .key_context("Dialog")
+                    .track_focus(focus)
+                    .on_action(
+                        cx.listener(|root, _: &Confirm, window, cx| {
+                            root.confirm_dialog(window, cx)
+                        }),
+                    )
+                    .on_action(
+                        cx.listener(|root, _: &Cancel, window, cx| root.cancel_dialog(window, cx)),
+                    )
+                    .capture_action(cx.listener(move |root, _: &FocusNext, window, cx| {
+                        cycle_focus(&next, &root.dialog_focus, true, window);
+                        cx.stop_propagation();
+                    }))
+                    .capture_action(cx.listener(move |root, _: &FocusPrev, window, cx| {
+                        cycle_focus(&prev, &root.dialog_focus, false, window);
+                        cx.stop_propagation();
+                    }))
+                    .w(px(self.width))
+                    .max_h(relative(0.9))
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(CARD))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(hairline())
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(20.))
+                            .pt(px(20.))
+                            .pb(px(12.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(self.title),
+                            )
+                            .when_some(self.steps, |d, (labels, current)| {
+                                d.child(step_labels(labels, current))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(self.body_id)
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px(px(20.))
+                            .pb(px(4.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(16.))
+                            .children(self.body),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(20.))
+                            .py(px(16.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .children(self.footer_left)
+                            .child(div().flex_1())
+                            .children(self.footer_right),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+/// "Brand · Connect · Review" with the current step in full text.
+fn step_labels(labels: &'static [&'static str], current: usize) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(px(12.))
+        .text_color(rgb(MUTED))
+        .children(labels.iter().enumerate().map(|(i, step)| {
+            div()
+                .flex()
+                .gap(px(6.))
+                .when(i > 0, |d| d.child("·"))
+                .child(
+                    div()
+                        .when(i == current, |d| d.text_color(rgb(TEXT)))
+                        .child(*step),
+                )
+        }))
+}
+
+/// Moves focus to the next (or previous) handle of `order`, wrapping around; `fallback`
+/// takes focus when the step has no fields.
+fn cycle_focus(order: &[FocusHandle], fallback: &FocusHandle, forward: bool, window: &mut Window) {
+    let n = order.len();
+    if n == 0 {
+        window.focus(fallback);
+        return;
+    }
+    let at = order.iter().position(|h| h.is_focused(window));
+    let next = match (at, forward) {
+        (Some(i), true) => (i + 1) % n,
+        (Some(i), false) => (i + n - 1) % n,
+        (None, true) => 0,
+        (None, false) => n - 1,
+    };
+    window.focus(&order[next]);
+}
+
+/// A field with its error (if any) and a hint under the input.
+fn checked_field(
+    label_text: &'static str,
+    input: &Entity<TextInput>,
+    error: Option<&SharedString>,
+    hint_text: Option<&'static str>,
+) -> Div {
+    field(label_text, input.clone())
+        .when_some(error.cloned(), |d, e| d.child(field_error(e)))
+        .when_some(hint_text, |d, h| d.child(hint(h)))
+}
+
+impl Root {
+    /// Opens `dialog` over everything else and focuses its first field. Focus goes back
+    /// to where it was when the dialog closes.
+    pub fn open_dialog(&mut self, dialog: Dialog, window: &mut Window, cx: &mut Context<Self>) {
+        match self.dialog.take() {
+            // A dialog replaced by another one still lets go of its secrets.
+            Some(replaced) => replaced.forget_secrets(cx),
+            None => self.dialog_prev_focus = window.focused(cx),
+        }
+        self.dialog = Some(dialog);
+        self.refocus_dialog(window, cx);
+        cx.notify();
+    }
+
+    /// Closes the dialog (dropping it and its inputs) and restores the focus saved when
+    /// it opened.
+    pub fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.dialog.take() else {
+            return;
+        };
+        dialog.forget_secrets(cx);
+        match self.dialog_prev_focus.take() {
+            Some(prev) => window.focus(&prev),
+            None => window.blur(),
+        }
+        cx.notify();
+    }
+
+    /// Focuses the first field of the dialog's current step, else the dialog itself. Call
+    /// it after every step change and after a native panel (file picker) returns.
+    pub fn refocus_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = &self.dialog else { return };
+        match dialog.focus_order(cx).first() {
+            Some(first) => window.focus(first),
+            None => window.focus(&self.dialog_focus),
+        }
+    }
+
+    /// Escape or Cancel: closes the dialog unless it waits for a task. After an import it
+    /// closes as "Done" does; on the export's "Replace …?" it goes back to the form, as that
+    /// step's Cancel does.
+    pub fn cancel_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.dialog {
+            Some(dialog) if dialog.busy() => {}
+            Some(Dialog::Update) if self.update.is_busy() || self.update.is_downloading() => {}
+            Some(Dialog::Setup(s)) if s.imported() => self.close_import(window, cx),
+            Some(Dialog::Setup(s)) if s.replacing() => self.keep_existing_file(window, cx),
+            _ => self.close_dialog(window, cx),
+        }
+    }
+
+    /// Enter in a dialog field.
+    fn confirm_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.dialog {
+            Some(Dialog::EditSite(_)) => self.save_site_dialog(window, cx),
+            Some(Dialog::Device(_)) => self.confirm_device_wizard(window, cx),
+            Some(Dialog::Location(d)) => {
+                if d.name.focus_handle(cx).is_focused(window) {
+                    self.save_location_dialog(window, cx);
+                }
+            }
+            Some(Dialog::Setup(_)) => self.confirm_setup(window, cx),
+            // Removing takes a click on the button.
+            Some(Dialog::RemoveSite(_) | Dialog::RemoveDevice(_) | Dialog::Update) | None => {}
+        }
+    }
+
+    /// The open dialog, drawn last so it covers the window.
+    pub fn render_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dialog = self.dialog.as_ref()?;
+        let frame = match dialog {
+            Dialog::EditSite(d) => self.edit_site_frame(d, cx),
+            Dialog::RemoveSite(d) => self.remove_site_frame(d, cx),
+            Dialog::Device(w) => self.device_wizard_frame(w, cx),
+            Dialog::RemoveDevice(d) => self.remove_device_frame(d, cx),
+            Dialog::Location(d) => self.location_dialog_frame(d, cx),
+            Dialog::Setup(s) => self.setup_frame(s, cx),
+            Dialog::Update => self.update_dialog_frame(cx),
+        };
+        Some(
+            frame
+                .focus_order(dialog.focus_order(cx))
+                .render(&self.dialog_focus, cx),
+        )
+    }
+
+    pub fn open_edit_site(&mut self, site: Site, window: &mut Window, cx: &mut Context<Self>) {
+        let name = input(cx, "e.g. Jakarta office", false, &site.name);
+        let timezone = input(cx, "Asia/Jakarta", false, &site.timezone);
+        let edits = [
+            cx.subscribe(&name, |root, _, _: &Edited, cx| {
+                if let Some(Dialog::EditSite(d)) = &mut root.dialog {
+                    d.name_error = None;
+                    d.error = None;
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&timezone, |root, _, _: &Edited, cx| {
+                if let Some(Dialog::EditSite(d)) = &mut root.dialog {
+                    d.timezone_error = None;
+                    d.error = None;
+                    cx.notify();
+                }
+            }),
+        ];
+        let dialog = EditSite {
+            site,
+            name,
+            timezone,
+            name_error: None,
+            timezone_error: None,
+            error: None,
+            _edits: edits,
+        };
+        self.open_dialog(Dialog::EditSite(dialog), window, cx);
+    }
+
+    fn save_site_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::EditSite(d)) = &mut self.dialog else {
+            return;
+        };
+        let mut site = d.site.clone();
+        site.name = d.name.read(cx).text().trim().to_string();
+        let typed = d.timezone.read(cx).text();
+        d.error = None;
+        d.timezone_error = None;
+        match vms_application::normalize_timezone(&typed) {
+            Some(tz) => site.timezone = tz,
+            None => d.timezone_error = Some("Unknown time zone".into()),
+        }
+        // The time zone is either valid now or still the saved one, so only the name fails.
+        d.name_error = site.validate().err().map(|e| message(&e).into());
+        let invalid = if d.name_error.is_some() {
+            Some(d.name.focus_handle(cx))
+        } else if d.timezone_error.is_some() {
+            Some(d.timezone.focus_handle(cx))
+        } else {
+            None
+        };
+        if let Some(field) = invalid {
+            window.focus(&field);
+            cx.notify();
+            return;
+        }
+        match self.app.save_site(&site) {
+            Ok(()) => {
+                self.close_dialog(window, cx);
+                self.reload();
+                self.set_status(format!("Saved {}", site.name), false);
+            }
+            Err(e) => {
+                if let Some(Dialog::EditSite(d)) = &mut self.dialog {
+                    match &e {
+                        VmsError::Validation(m) if m.contains("name") => {
+                            d.name_error = Some(sentence(m).into());
+                            window.focus(&d.name.focus_handle(cx));
+                        }
+                        _ => d.error = Some(message(&e).into()),
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn edit_site_frame(&self, d: &EditSite, cx: &mut Context<Self>) -> DialogFrame {
+        DialogFrame::new("Edit site")
+            .child(checked_field(
+                "Site name",
+                &d.name,
+                d.name_error.as_ref(),
+                None,
+            ))
+            .child(checked_field(
+                "Time zone",
+                &d.timezone,
+                d.timezone_error.as_ref(),
+                Some("For example Asia/Jakarta (WIB), Asia/Makassar (WITA) or Asia/Jayapura (WIT)"),
+            ))
+            .when_some(d.error.clone(), |f, e| {
+                f.child(notice(NoticeKind::Error, "Couldn't save the site", e))
+            })
+            .footer_right(
+                button("site-cancel", "Cancel")
+                    .on_click(cx.listener(|this, _, window, cx| this.cancel_dialog(window, cx))),
+            )
+            .footer_right(
+                primary("site-save", "Save")
+                    .on_click(cx.listener(|this, _, window, cx| this.save_site_dialog(window, cx))),
+            )
+    }
+
+    pub fn open_remove_site(&mut self, site: Site, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_dialog(
+            Dialog::RemoveSite(RemoveSite { site, error: None }),
+            window,
+            cx,
+        );
+    }
+
+    fn remove_site(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::RemoveSite(d)) = &self.dialog else {
+            return;
+        };
+        let (id, name) = (d.site.id.clone(), d.site.name.clone());
+        match self.app.delete_site(&id) {
+            Ok(()) => {
+                self.close_dialog(window, cx);
+                if self.selected_row == Some(SidebarRow::Site(id)) {
+                    self.selected_row = None;
+                }
+                self.reload();
+                self.set_status(format!("Removed {name}"), false);
+            }
+            Err(e) => {
+                if let Some(Dialog::RemoveSite(d)) = &mut self.dialog {
+                    d.error = Some(message(&e).into());
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn remove_site_frame(&self, d: &RemoveSite, cx: &mut Context<Self>) -> DialogFrame {
+        DialogFrame::new("Remove site?")
+            .width(400.)
+            .child(
+                div()
+                    .text_color(rgb(TEXT_2))
+                    .child(format!("{} is removed from this computer", d.site.name)),
+            )
+            .when_some(d.error.clone(), |f, e| {
+                f.child(notice(NoticeKind::Error, "Couldn't remove the site", e))
+            })
+            .footer_right(
+                button("site-keep", "Cancel")
+                    .on_click(cx.listener(|this, _, window, cx| this.cancel_dialog(window, cx))),
+            )
+            .footer_right(
+                danger("site-remove", "Remove site")
+                    .on_click(cx.listener(|this, _, window, cx| this.remove_site(window, cx))),
+            )
+    }
+}
