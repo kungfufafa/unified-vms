@@ -350,15 +350,19 @@ impl Root {
                     .px(px(12.))
                     .py(px(10.))
                     .rounded(px(8.))
-                    .bg(rgb(BG_DEEP))
+                    .bg(rgb(colors().bg_deep))
                     .border_1()
                     .border_color(hairline())
-                    .child(div().text_color(rgb(TEXT_2)).child("Installed version"))
+                    .child(
+                        div()
+                            .text_color(rgb(colors().text_2))
+                            .child("Installed version"),
+                    )
                     .child(
                         div()
                             .font_family(MONO)
                             .text_size(px(12.))
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(colors().text))
                             .child(self.update.current.display.clone()),
                     ),
             );
@@ -409,10 +413,10 @@ impl Root {
                             .gap(px(10.))
                             .p(px(12.))
                             .rounded(px(10.))
-                            .bg(rgb(RAISED))
+                            .bg(rgb(colors().raised))
                             .border_1()
                             .border_color(hairline())
-                            .child(icon(ICON_CHECK).text_color(rgb(OK)))
+                            .child(icon(ICON_CHECK).text_color(rgb(colors().ok)))
                             .child(
                                 div()
                                     .flex_1()
@@ -469,7 +473,7 @@ impl Root {
                                         div()
                                             .font_family(MONO)
                                             .text_size(px(12.))
-                                            .text_color(rgb(TEXT_2))
+                                            .text_color(rgb(colors().text_2))
                                             .child(size_text),
                                     ),
                             )
@@ -484,12 +488,12 @@ impl Root {
                             .overflow_y_scroll()
                             .p(px(12.))
                             .rounded(px(8.))
-                            .bg(rgb(BG_DEEP))
+                            .bg(rgb(colors().bg_deep))
                             .border_1()
                             .border_color(hairline())
                             .text_size(px(12.))
                             .line_height(px(18.))
-                            .text_color(rgb(TEXT_2))
+                            .text_color(rgb(colors().text_2))
                             .child(rel.notes.clone()),
                     )
                     .when(export_running, |f| {
@@ -581,7 +585,7 @@ impl Root {
                                         div()
                                             .font_family(MONO)
                                             .text_size(px(12.))
-                                            .text_color(rgb(TEXT_2))
+                                            .text_color(rgb(colors().text_2))
                                             .child(fig),
                                     ),
                             )
@@ -590,14 +594,14 @@ impl Root {
                                     .w_full()
                                     .h(px(6.))
                                     .rounded_full()
-                                    .bg(rgb(RAISED))
+                                    .bg(rgb(colors().raised))
                                     .overflow_hidden()
                                     .child(
                                         div()
                                             .h_full()
                                             .w(relative(ratio))
                                             .rounded_full()
-                                            .bg(rgb(ACCENT)),
+                                            .bg(rgb(colors().accent)),
                                     ),
                             )
                             .child(hint("SHA-256 checksum will be verified before installing.")),
@@ -637,13 +641,16 @@ impl Root {
                 frame = frame
                     .child(notice_lines(
                         NoticeKind::Info,
-                        format!("{} downloaded and verified (SHA-256 OK)", release.tag),
+                        format!(
+                            "{} downloaded and verified (SHA-256 colors().ok)",
+                            release.tag
+                        ),
                         vec![
                             notice_text("Saved to:").into_any_element(),
                             div()
                                 .font_family(MONO)
                                 .text_size(px(11.))
-                                .text_color(rgb(TEXT))
+                                .text_color(rgb(colors().text))
                                 .child(path.display().to_string())
                                 .into_any_element(),
                         ],

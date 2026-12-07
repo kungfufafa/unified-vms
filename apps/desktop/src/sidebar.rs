@@ -33,9 +33,13 @@ pub fn probe_counting_refusal(
     (result, user)
 }
 
-/// A sidebar row's background: raised when selected, else the sidebar's own.
+/// A sidebar row's background follows the navigation selection color.
 fn row_bg(selected: bool) -> u32 {
-    if selected { RAISED } else { BG_DEEP }
+    if selected {
+        colors().selected
+    } else {
+        colors().bg_deep
+    }
 }
 
 impl Root {
@@ -58,189 +62,135 @@ impl Root {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(dot(if n > 0 { color } else { RAISED }))
+                .child(dot(if n > 0 { color } else { colors().raised }))
                 .child(
                     div()
                         .font_family(MONO)
-                        .text_color(rgb(if n > 0 { TEXT } else { MUTED }))
+                        .text_color(rgb(if n > 0 { colors().text } else { colors().muted }))
                         .child(n.to_string()),
                 )
-                .child(div().text_color(rgb(MUTED)).child(what))
+                .child(div().text_color(rgb(colors().muted)).child(what))
         };
         div()
             .flex()
             .items_center()
             .gap(px(16.))
             .text_size(px(12.))
-            .child(stat(live, OK, "live"))
+            .child(stat(live, colors().ok, "live"))
             .when(playback > 0, |d| {
-                d.child(stat(playback, ACCENT_INK, "playback"))
+                d.child(stat(playback, colors().accent_ink, "playback"))
             })
-            .child(stat(waiting, WARN, "connecting"))
-            .child(stat(offline, DANGER, "offline"))
+            .when(waiting > 0, |d| {
+                d.child(stat(waiting, colors().warn, "connecting"))
+            })
+            .when(offline > 0, |d| {
+                d.child(stat(offline, colors().danger, "offline"))
+            })
     }
 
     pub fn render_main(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let user = self.app.current_user();
         let cameras = self.has_cameras();
-        let (admin, users, audit) = (
-            self.perms.manage_device,
-            self.perms.manage_users,
-            self.perms.view_audit,
-        );
         let grid_icon = |g: GridSize| match g {
             GridSize::One => (crate::assets::ICON_GRID_1, "1×1 (1 camera)"),
             GridSize::Four => (crate::assets::ICON_GRID_4, "2×2 (4 cameras)"),
             GridSize::Nine => (crate::assets::ICON_GRID_9, "3×3 (9 cameras)"),
             GridSize::Sixteen => (crate::assets::ICON_GRID_16, "4×4 (16 cameras)"),
         };
-        let top =
-            div()
-                .flex_none()
-                .h(px(48.))
-                .px(px(16.))
-                .flex()
-                .items_center()
-                .gap(px(16.))
-                .bg(rgb(BG_DEEP))
-                .border_b_1()
-                .border_color(hairline())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(img(crate::assets::LOGO).size(px(20.)).flex_none())
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child("Unified VMS"),
-                        ),
-                )
-                .child(div().flex_1())
-                .when(cameras, |d| {
-                    d.child(self.render_health())
-                        .child(vrule())
-                        .child(segmented().children(GridSize::ALL.map(|g| {
-                            let (path, tip) = grid_icon(g);
-                            let on = self.grid == g;
-                            div()
-                                .id(("grid", g.cells()))
-                                .size(px(28.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(8.))
-                                .cursor_pointer()
-                                .when(on, |d| d.bg(rgb(RAISED)))
-                                .when(!on, |d| d.hover(|s| s.bg(rgb(CARD))))
-                                .tooltip(tooltip(tip))
-                                .child(icon(path).text_color(rgb(if on { TEXT } else { MUTED })))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.set_grid(g, window, cx)
-                                }))
-                        })))
-                        .child(vrule())
-                })
-                .when_some(self.update.available_release().cloned(), |d, rel| {
-                    let label = if self.update.is_busy() || self.update.is_downloading() {
-                        "Updating…".to_string()
-                    } else {
-                        format!("Update {}", rel.tag)
-                    };
-                    d.child(
-                        icon_label_button("top-update", crate::assets::ICON_DOWNLOAD, label)
-                            .bg(rgba((ACCENT << 8) | 0x24))
-                            .border_color(rgba((ACCENT << 8) | 0x66))
-                            .hover(|s| s.bg(rgba((ACCENT << 8) | 0x38)))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_update_dialog(window, cx)
-                            })),
-                    )
+        let top = div()
+            .flex_none()
+            .h(px(56.))
+            .px(px(20.))
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .bg(rgb(colors().card))
+            .border_b_1()
+            .border_color(hairline())
+            .child(icon(crate::assets::ICON_VIDEO).text_color(rgb(colors().accent_ink)))
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Live view"),
+            )
+            .child(div().flex_1())
+            .when(cameras, |d| {
+                d.child(self.render_health())
                     .child(vrule())
-                })
-                .when(admin, |d| {
-                    d.child(
-                        icon_label_button("setup-file", crate::assets::ICON_SETUP, "Setup file")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_setup_chooser(window, cx)
-                            })),
-                    )
-                    .child(vrule())
-                })
-                .when(users || audit, |d| {
-                    d.child(
+                    .child(segmented().children(GridSize::ALL.map(|g| {
+                        let (path, tip) = grid_icon(g);
+                        let on = self.grid == g;
                         div()
+                            .id(("grid", g.cells()))
+                            .size(px(28.))
                             .flex()
                             .items_center()
-                            .gap(px(4.))
-                            .when(users, |d| {
-                                d.child(
-                                    icon_toggle(
-                                        "users",
-                                        crate::assets::ICON_USERS,
-                                        "Users",
-                                        self.show_users,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.toggle_users(cx);
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(audit, |d| {
-                                d.child(
-                                    icon_toggle(
-                                        "audit",
-                                        crate::assets::ICON_AUDIT,
-                                        "Audit",
-                                        self.show_audit,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.toggle_audit(cx);
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                            }),
-                    )
-                    .child(vrule())
-                })
-                .when_some(user, |d, u| {
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .child(div().text_size(px(13.)).child(u.display_name))
-                            .child(hint(u.role.label())),
-                    )
-                })
-                .child(
-                    icon_button("logout", crate::assets::ICON_LOG_OUT, "Sign out")
-                        .on_click(cx.listener(|this, _, window, cx| this.logout(window, cx))),
-                );
+                            .justify_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .when(on, |d| d.bg(rgb(colors().selected)))
+                            .when(!on, |d| d.hover(|s| s.bg(rgb(colors().hover))))
+                            .tooltip(tooltip(tip))
+                            .child(icon(path).text_color(rgb(if on {
+                                colors().accent_ink
+                            } else {
+                                colors().muted
+                            })))
+                            .on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.set_grid(g, window, cx)
+                                }),
+                            )
+                    })))
+            })
+            .when_some(self.update.available_release().cloned(), |d, rel| {
+                let label = if self.update.is_busy() || self.update.is_downloading() {
+                    "Updating…".to_string()
+                } else {
+                    format!("Update {}", rel.tag)
+                };
+                d.child(
+                    icon_label_button("top-update", crate::assets::ICON_DOWNLOAD, label).on_click(
+                        cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)),
+                    ),
+                )
+            });
         let center = if self.devices.is_empty() {
             self.render_empty(cx).into_any_element()
         } else {
             self.render_grid(cx).into_any_element()
         };
-        div().size_full().flex().flex_col().child(top).child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .child(self.render_sidebar(cx))
-                .child(center)
-                // Recordings need a camera; Users and Audit don't.
-                .when(cameras || self.show_users || self.show_audit, |d| {
-                    d.child(self.render_right(cx))
-                }),
-        )
+        div()
+            .size_full()
+            .flex()
+            .child(self.render_sidebar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .m(px(12.))
+                    .ml_0()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(hairline())
+                    .bg(rgb(colors().card))
+                    .overflow_hidden()
+                    .child(top)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .child(center)
+                            // Recordings need a camera; Users and Audit don't.
+                            .when(cameras || self.show_users || self.show_audit, |d| {
+                                d.child(self.render_right(cx))
+                            }),
+                    ),
+            )
     }
 
     fn toggle_audit(&mut self, cx: &mut Context<Self>) {
@@ -328,7 +278,7 @@ impl Root {
             .flex_col()
             .items_center()
             .justify_center()
-            .bg(rgb(BG))
+            .bg(rgb(colors().card))
             .child(content)
     }
 
@@ -394,10 +344,10 @@ impl Root {
                 .justify_center()
                 .child(icon(crate::assets::ICON_LOADER))
                 .into_any_element(),
-            Some(DeviceHealth::Ok) => status_dot(id, OK)
+            Some(DeviceHealth::Ok) => status_dot(id, colors().ok)
                 .tooltip(tooltip("Connected"))
                 .into_any_element(),
-            Some(DeviceHealth::Warn(_)) => status_dot(id, WARN)
+            Some(DeviceHealth::Warn(_)) => status_dot(id, colors().warn)
                 .cursor_pointer()
                 .tooltip(tooltip("Connected. Live video may not work"))
                 .on_click(open_edit)
@@ -405,13 +355,13 @@ impl Root {
             Some(DeviceHealth::Failed { problem, .. }) => {
                 let (title, _) =
                     problem_text(problem, dev.vendor, &dev.host, dev.http_port, dev.rtsp_port);
-                status_dot(id, DANGER)
+                status_dot(id, colors().danger)
                     .cursor_pointer()
                     .tooltip(tooltip(title))
                     .on_click(open_edit)
                     .into_any_element()
             }
-            None => status_dot(id, MUTED)
+            None => status_dot(id, colors().muted)
                 .tooltip(tooltip("Not checked"))
                 .into_any_element(),
         }
@@ -481,7 +431,7 @@ impl Root {
                     .items_center()
                     .gap(px(8.))
                     .rounded(px(6.))
-                    .when(selected, |d| d.bg(rgb(RAISED)))
+                    .when(selected, |d| d.bg(rgb(colors().selected)))
                     .child(icon(crate::assets::ICON_SITE))
                     .child(
                         div()
@@ -490,7 +440,7 @@ impl Root {
                             .truncate()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT_2))
+                            .text_color(rgb(colors().text_2))
                             .child(site.name.clone()),
                     )
                     // A long zone gives way to the site's name.
@@ -501,23 +451,6 @@ impl Root {
                             .max_w(px(TZ_MAX_W))
                             .truncate(),
                     )
-                    .when_some(self.update.available_release().cloned(), |d, rel| {
-                        let label = if self.update.is_busy() || self.update.is_downloading() {
-                            "Updating…".to_string()
-                        } else {
-                            format!("Update {}", rel.tag)
-                        };
-                        d.child(
-                            icon_label_button("top-update", crate::assets::ICON_DOWNLOAD, label)
-                                .bg(rgba((ACCENT << 8) | 0x24))
-                                .border_color(rgba((ACCENT << 8) | 0x66))
-                                .hover(|s| s.bg(rgba((ACCENT << 8) | 0x38)))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_update_dialog(window, cx)
-                                })),
-                        )
-                        .child(vrule())
-                    })
                     .when(admin, |d| {
                         d.cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -583,9 +516,9 @@ impl Root {
                             .pr(px(2.))
                             .child(
                                 icon(crate::assets::ICON_VIDEO).text_color(rgb(if shown_now {
-                                    ACCENT_INK
+                                    colors().accent_ink
                                 } else {
-                                    MUTED
+                                    colors().muted
                                 })),
                             )
                             .child(
@@ -593,31 +526,13 @@ impl Root {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_color(rgb(if shown_now { TEXT } else { TEXT_2 }))
+                                    .text_color(rgb(if shown_now {
+                                        colors().text
+                                    } else {
+                                        colors().text_2
+                                    }))
                                     .child(ch.name.clone()),
                             )
-                            .when_some(self.update.available_release().cloned(), |d, rel| {
-                                let label = if self.update.is_busy() || self.update.is_downloading()
-                                {
-                                    "Updating…".to_string()
-                                } else {
-                                    format!("Update {}", rel.tag)
-                                };
-                                d.child(
-                                    icon_label_button(
-                                        "top-update",
-                                        crate::assets::ICON_DOWNLOAD,
-                                        label,
-                                    )
-                                    .bg(rgba((ACCENT << 8) | 0x24))
-                                    .border_color(rgba((ACCENT << 8) | 0x66))
-                                    .hover(|s| s.bg(rgba((ACCENT << 8) | 0x38)))
-                                    .on_click(cx.listener(
-                                        |this, _, window, cx| this.open_update_dialog(window, cx),
-                                    )),
-                                )
-                                .child(vrule())
-                            })
                             .when(admin, |d| {
                                 d.child(
                                     icon_button(
@@ -655,14 +570,77 @@ impl Root {
             );
         }
         div()
-            .w(px(272.))
+            .w(px(256.))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG_DEEP))
-            .border_r_1()
-            .border_color(hairline())
+            .bg(rgb(colors().bg_deep))
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(76.))
+                    .px(px(16.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(img(crate::assets::LOGO).size(px(32.)).flex_none())
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(17.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Unified VMS"),
+                    )
+                    .child(self.render_theme_toggle(cx)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(12.))
+                    .pb(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        nav_item(
+                            "nav-live",
+                            crate::assets::ICON_VIDEO,
+                            "Live view",
+                            !self.show_users && !self.show_audit,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.show_users {
+                                this.toggle_users(cx);
+                            }
+                            this.show_audit = false;
+                            cx.notify();
+                        })),
+                    )
+                    .when(self.perms.manage_users, |d| {
+                        d.child(
+                            nav_item("users", crate::assets::ICON_USERS, "Users", self.show_users)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_users(cx);
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(self.perms.view_audit, |d| {
+                        d.child(
+                            nav_item(
+                                "audit",
+                                crate::assets::ICON_AUDIT,
+                                "Audit log",
+                                self.show_audit,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_audit(cx);
+                                cx.notify();
+                            })),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .flex_none()
@@ -671,6 +649,8 @@ impl Root {
                     .gap(px(12.))
                     .p(px(16.))
                     .pb(px(12.))
+                    .border_t_1()
+                    .border_color(hairline())
                     .child(
                         div()
                             .h(px(28.))
@@ -743,7 +723,10 @@ impl Root {
                 d.child(
                     div()
                         .flex_none()
-                        .p(px(16.))
+                        .p(px(12.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
                         .border_t_1()
                         .border_color(hairline())
                         .child(
@@ -752,6 +735,44 @@ impl Root {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_add_device(None, window, cx)
                                 })),
+                        )
+                        .child(
+                            nav_item("setup-file", crate::assets::ICON_SETUP, "Setup file", false)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_setup_chooser(window, cx)
+                                })),
+                        ),
+                )
+            })
+            .when_some(self.app.current_user(), |d, user| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .m(px(12.))
+                        .mt_0()
+                        .p(px(12.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(hairline())
+                        .bg(rgb(colors().card))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(div().truncate().child(user.display_name))
+                                .child(hint(user.role.label())),
+                        )
+                        .child(
+                            icon_button("logout", crate::assets::ICON_LOG_OUT, "Sign out")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.logout(window, cx)),
+                                ),
                         ),
                 )
             })
@@ -784,7 +805,7 @@ impl Root {
                 .truncate()
                 .text_size(px(12.))
                 .line_height(px(16.))
-                .text_color(rgb(WARN))
+                .text_color(rgb(colors().warn))
                 .cursor_pointer()
                 .hover(|s| s.underline())
                 .child("No password · Enter password")
@@ -822,7 +843,7 @@ impl Root {
             .items_center()
             .gap(px(4.))
             .rounded(px(6.))
-            .when(selected, |d| d.bg(rgb(RAISED)))
+            .when(selected, |d| d.bg(rgb(colors().selected)))
             .child(
                 icon_button(
                     action("collapse"),

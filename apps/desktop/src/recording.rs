@@ -65,10 +65,10 @@ fn seek_target(
 fn kind_color(k: RecordingKind) -> u32 {
     match k {
         RecordingKind::Continuous => 0x5b5b62,
-        RecordingKind::Motion => ACCENT_INK,
-        RecordingKind::Alarm => DANGER,
-        RecordingKind::Event => WARN,
-        _ => TEXT_2,
+        RecordingKind::Motion => colors().accent_ink,
+        RecordingKind::Alarm => colors().danger,
+        RecordingKind::Event => colors().warn,
+        _ => colors().text_2,
     }
 }
 
@@ -403,7 +403,7 @@ impl Root {
             .flex_col()
             .gap(px(16.))
             .p(px(16.))
-            .bg(rgb(BG_DEEP))
+            .bg(rgb(colors().card))
             .border_l_1()
             .border_color(hairline())
             .overflow_y_scroll()
@@ -416,10 +416,10 @@ impl Root {
                         .gap(px(8.))
                         .p(px(12.))
                         .rounded(px(10.))
-                        .bg(rgb(CARD))
+                        .bg(rgb(colors().card))
                         .border_1()
                         .border_color(hairline())
-                        .child(dot(ACCENT_INK))
+                        .child(dot(colors().accent_ink))
                         .child(div().flex_1().child("Exporting clip"))
                         .child(button("cancel-export", "Cancel").on_click(cx.listener(
                             |this, _, _, cx| {
@@ -466,8 +466,12 @@ impl Root {
                                         .items_center()
                                         .gap(px(6.))
                                         .text_size(px(12.))
-                                        .text_color(rgb(if ok { MUTED } else { DANGER }))
-                                        .when(!ok, |d| d.child(dot(DANGER)))
+                                        .text_color(rgb(if ok {
+                                            colors().muted
+                                        } else {
+                                            colors().danger
+                                        }))
+                                        .when(!ok, |d| d.child(dot(colors().danger)))
                                         .child(e.outcome.clone()),
                                 ),
                         )
@@ -476,7 +480,7 @@ impl Root {
                                 .flex()
                                 .gap(px(8.))
                                 .child(
-                                    div().text_color(rgb(TEXT_2)).child(
+                                    div().text_color(rgb(colors().text_2)).child(
                                         e.username.clone().unwrap_or_else(|| "system".into()),
                                     ),
                                 )
@@ -545,7 +549,7 @@ impl Root {
                         .relative()
                         .overflow_hidden()
                         .rounded(px(6.))
-                        .bg(rgb(BG))
+                        .bg(rgb(colors().bg))
                         .border_1()
                         .border_color(hairline())
                         .children(self.rec.spans.iter().enumerate().map(|(i, s)| {
@@ -570,7 +574,7 @@ impl Root {
                                     .bottom_0()
                                     .left(relative(m))
                                     .w(px(2.))
-                                    .bg(rgb(TEXT)),
+                                    .bg(rgb(colors().text)),
                             )
                         })
                         // Click anywhere to seek; gaps jump to the next recording.
@@ -617,7 +621,7 @@ impl Root {
                                     .items_center()
                                     .gap(px(6.))
                                     .text_size(px(12.))
-                                    .text_color(rgb(TEXT_2))
+                                    .text_color(rgb(colors().text_2))
                                     .child(
                                         div().size(px(8.)).rounded(px(2.)).bg(rgb(kind_color(k))),
                                     )
@@ -632,7 +636,12 @@ impl Root {
                     .flex_col()
                     .gap(px(4.))
                     .child(heading("Recordings"))
-                    .child(div().truncate().text_color(rgb(TEXT_2)).child(name))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(rgb(colors().text_2))
+                            .child(name),
+                    )
                     .when(searchable, |d| d.child(hint(format!("Times in {tz}")))),
             )
             .when(!searchable, |d| {
@@ -671,8 +680,8 @@ impl Root {
                         .items_center()
                         .gap(px(8.))
                         .text_size(px(12.))
-                        .text_color(rgb(WARN))
-                        .child(dot(WARN))
+                        .text_color(rgb(colors().warn))
+                        .child(dot(colors().warn))
                         .child(line),
                 )
             })
@@ -683,8 +692,8 @@ impl Root {
                         .items_center()
                         .gap(px(8.))
                         .text_size(px(12.))
-                        .text_color(rgb(WARN))
-                        .child(dot(WARN))
+                        .text_color(rgb(colors().warn))
+                        .child(dot(colors().warn))
                         .child(n),
                 )
             })

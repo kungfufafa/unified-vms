@@ -52,6 +52,8 @@ icons! {
     ICON_SETUP => "arrow-left-right.svg",
     ICON_COPY => "copy.svg",
     ICON_KEY => "key-round.svg",
+    ICON_SUN => "sun.svg",
+    ICON_MOON => "moon.svg",
 }
 
 pub const LOGO: &str = "brand/unified-vms.png";

@@ -27,10 +27,10 @@ pub struct Open {
 /// Color of the session-state dot.
 pub fn state_color(s: &SessionState) -> u32 {
     match s {
-        SessionState::Playing => OK,
-        SessionState::Offline { .. } => DANGER,
-        SessionState::Idle | SessionState::Ended | SessionState::Paused => MUTED,
-        _ => WARN,
+        SessionState::Playing => 0x4cc38a,
+        SessionState::Offline { .. } => 0xff777d,
+        SessionState::Idle | SessionState::Ended | SessionState::Paused => VIDEO_MUTED,
+        _ => 0xd6a23e,
     }
 }
 
@@ -740,9 +740,13 @@ impl Root {
             .items_center()
             .gap(px(4.))
             .child(
-                toggle("tab-free", "Free", self.active_view == ActiveView::Free)
-                    .h(px(28.))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_free_view(window, cx))),
+                toggle(
+                    "tab-free",
+                    "Free view",
+                    self.active_view == ActiveView::Free,
+                )
+                .h(px(28.))
+                .on_click(cx.listener(|this, _, window, cx| this.open_free_view(window, cx))),
             );
         for (i, g) in self.groups.iter().enumerate() {
             let active = matches!(&self.active_view, ActiveView::Group { id, .. } if *id == g.id);
@@ -840,7 +844,8 @@ impl Root {
                     )
                     .h(px(28.))
                     .when(!*locked, |b| {
-                        b.border_color(rgb(WARN)).text_color(rgb(WARN))
+                        b.border_color(rgb(colors().warn))
+                            .text_color(rgb(colors().warn))
                     });
                     let lock_btn = if admin {
                         lock_btn.on_click(cx.listener(|this, _, _, cx| this.toggle_view_lock(cx)))
@@ -889,7 +894,8 @@ impl Root {
                 )
                 .h(px(28.))
                 .when(!*locked, |b| {
-                    b.border_color(rgb(WARN)).text_color(rgb(WARN))
+                    b.border_color(rgb(colors().warn))
+                        .text_color(rgb(colors().warn))
                 });
                 let lock_btn = if can_edit {
                     lock_btn.on_click(cx.listener(|this, _, _, cx| this.toggle_view_lock(cx)))
@@ -909,12 +915,12 @@ impl Root {
 
         div()
             .flex_none()
-            .h(px(40.))
+            .h(px(44.))
             .px(px(12.))
             .flex()
             .items_center()
             .gap(px(8.))
-            .bg(rgb(BG_DEEP))
+            .bg(rgb(colors().card))
             .border_b_1()
             .border_color(hairline())
             .child(tabs)
@@ -943,7 +949,7 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .bg(rgb(BG))
+            .bg(rgb(colors().bg))
             .children((0..cols).map(|r| {
                 div()
                     .flex_1()
@@ -1028,6 +1034,7 @@ impl Root {
                 .rounded(px(6.))
                 .bg(rgba(0x000000b3))
                 .text_size(px(12.))
+                .text_color(rgb(VIDEO_TEXT))
         };
         let locked = is_locked(&self.active_view);
         let editing_group = matches!(
@@ -1056,12 +1063,12 @@ impl Root {
             .relative()
             .overflow_hidden()
             .rounded(px(8.))
-            .bg(rgb(0x000000))
+            .bg(rgb(VIDEO_BG))
             .border_1()
             .border_color(if selected {
-                rgb(ACCENT_INK)
+                rgb(colors().accent_ink)
             } else {
-                hairline()
+                rgb(0x343a46)
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.selected = i;
@@ -1094,10 +1101,14 @@ impl Root {
                             ))
                             .when(show_brand, |s| {
                                 s.when_some(dev, |s, dev| {
-                                    s.child(div().text_color(rgb(MUTED)).child(dev.vendor.label()))
+                                    s.child(
+                                        div()
+                                            .text_color(rgb(VIDEO_MUTED))
+                                            .child(dev.vendor.label()),
+                                    )
                                 })
                             })
-                            .child(div().text_color(rgb(TEXT_2)).child(
+                            .child(div().text_color(rgb(VIDEO_MUTED)).child(
                                 match (t.playback, t.quality) {
                                     (Some(_), _) => "Playback",
                                     (None, Some(q)) => q.label(),
@@ -1111,7 +1122,7 @@ impl Root {
                                 .bottom(px(8.))
                                 .left(px(8.))
                                 .font_family(MONO)
-                                .text_color(rgb(TEXT_2))
+                                .text_color(rgb(VIDEO_MUTED))
                                 .child(s),
                         )
                     })
@@ -1128,7 +1139,7 @@ impl Root {
                                 .bg(rgba(0x000000b3))
                                 .when(editing_group && global_pos > 0, |bar| {
                                     bar.child(
-                                        icon_button(
+                                        video_button(
                                             ("tleft", i),
                                             crate::assets::ICON_ARROW_LEFT,
                                             "Move earlier",
@@ -1143,7 +1154,7 @@ impl Root {
                                 })
                                 .when(editing_group && global_pos + 1 < group_len, |bar| {
                                     bar.child(
-                                        icon_button(
+                                        video_button(
                                             ("tright", i),
                                             crate::assets::ICON_ARROW_RIGHT,
                                             "Move later",
@@ -1157,7 +1168,7 @@ impl Root {
                                     )
                                 })
                                 .child(
-                                    icon_button(
+                                    video_button(
                                         ("close", i),
                                         crate::assets::ICON_X,
                                         if editing_group {
@@ -1190,15 +1201,20 @@ impl Root {
                         .items_center()
                         .justify_center()
                         .gap(px(8.))
-                        .bg(rgb(BG_DEEP))
-                        .child(icon(crate::assets::ICON_VIDEO))
-                        .child(hint(if locked {
-                            "Empty slot"
-                        } else if selected {
-                            "Pick a camera from the list to show it here"
-                        } else {
-                            "Empty"
-                        })),
+                        .px(px(12.))
+                        .text_center()
+                        .bg(rgb(VIDEO_BG))
+                        .child(icon(crate::assets::ICON_VIDEO).text_color(rgb(VIDEO_MUTED)))
+                        .child(
+                            hint(if locked {
+                                "Empty slot"
+                            } else if selected {
+                                "Pick a camera from the list to show it here"
+                            } else {
+                                "Empty"
+                            })
+                            .text_color(rgb(VIDEO_MUTED)),
+                        ),
                 ),
             })
             .into_any_element()

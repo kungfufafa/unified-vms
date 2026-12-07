@@ -173,6 +173,7 @@ fn main() {
     Application::new()
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
+            theme::init();
             #[cfg(target_os = "macos")]
             set_dock_icon();
             text_input::bind_keys(cx);

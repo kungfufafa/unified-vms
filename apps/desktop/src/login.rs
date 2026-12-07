@@ -148,9 +148,17 @@ impl Root {
         };
         div()
             .size_full()
+            .relative()
             .flex()
             .items_center()
             .justify_center()
+            .child(
+                div()
+                    .absolute()
+                    .top(px(20.))
+                    .right(px(20.))
+                    .child(self.render_theme_toggle(cx)),
+            )
             .child(
                 div()
                     .key_context("Login")
@@ -162,7 +170,7 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(24.))
-                    .bg(rgb(CARD))
+                    .bg(rgb(colors().card))
                     .rounded(px(16.))
                     .border_1()
                     .border_color(hairline())
@@ -197,8 +205,8 @@ impl Root {
                                 .items_center()
                                 .gap(px(8.))
                                 .text_size(px(12.))
-                                .text_color(rgb(TEXT_2))
-                                .child(dot(WARN))
+                                .text_color(rgb(colors().text_2))
+                                .child(dot(colors().warn))
                                 .child(n),
                         )
                     })

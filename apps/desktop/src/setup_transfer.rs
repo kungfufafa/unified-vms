@@ -2067,10 +2067,10 @@ fn option_card(
         .px(px(16.))
         .py(px(12.))
         .rounded(px(10.))
-        .bg(rgb(RAISED))
+        .bg(rgb(colors().raised))
         .border_1()
         .border_color(hairline())
-        .child(icon(path).text_color(rgb(TEXT_2)))
+        .child(icon(path).text_color(rgb(colors().text_2)))
         .child(
             div()
                 .flex_1()
@@ -2082,18 +2082,18 @@ fn option_card(
                     div()
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(colors().text))
                         .child(title),
                 )
                 .child(
                     div()
                         .text_size(px(12.))
-                        .text_color(rgb(TEXT_2))
+                        .text_color(rgb(colors().text_2))
                         .child(subtitle),
                 ),
         );
     if enabled {
-        card.cursor_pointer().hover(|s| s.bg(rgb(HOVER)))
+        card.cursor_pointer().hover(|s| s.bg(rgb(colors().hover)))
     } else {
         card.opacity(0.5)
     }
@@ -2134,14 +2134,14 @@ fn section(title: &'static str, rows: Vec<String>) -> Div {
             div()
                 .text_size(px(12.))
                 .line_height(px(16.))
-                .text_color(rgb(TEXT_2))
+                .text_color(rgb(colors().text_2))
                 .child(row)
         }))
 }
 
 /// A line of body text.
 fn body_line(text: impl Into<SharedString>) -> Div {
-    div().text_color(rgb(TEXT_2)).child(text.into())
+    div().text_color(rgb(colors().text_2)).child(text.into())
 }
 
 /// "Cancel" in a footer; it does nothing (and looks it) while the dialog is busy.
@@ -2309,7 +2309,7 @@ impl Root {
                             .items_center()
                             .gap(px(10.))
                             .rounded(px(8.))
-                            .bg(rgb(BG_DEEP))
+                            .bg(rgb(colors().bg_deep))
                             .border_1()
                             .border_color(hairline())
                             .child(icon(ICON_KEY))
@@ -2320,7 +2320,7 @@ impl Root {
                                     .truncate()
                                     .font_family(MONO)
                                     .text_size(px(14.))
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(colors().text))
                                     .child(generated.expose().to_string()),
                             )
                             .child(
@@ -2383,7 +2383,7 @@ impl Root {
                         .truncate()
                         .font_family(MONO)
                         .text_size(px(12.))
-                        .text_color(rgb(TEXT_2))
+                        .text_color(rgb(colors().text_2))
                         .child(name),
                 )
             });
@@ -2621,7 +2621,7 @@ fn saved_frame(saved: &SavedSetup, cx: &mut Context<Root>) -> DialogFrame {
                         .truncate()
                         .font_family(MONO)
                         .text_size(px(13.))
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(colors().text))
                         .child(file_name),
                 )
                 .child(meta(folder).truncate()),
@@ -2733,16 +2733,17 @@ fn accounts_section(
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(colors().text))
                     .child(who),
             )
             .child(
                 div()
                     .flex_none()
                     .when(admin, |d| {
-                        d.text_color(rgb(TEXT)).font_weight(FontWeight::MEDIUM)
+                        d.text_color(rgb(colors().text))
+                            .font_weight(FontWeight::MEDIUM)
                     })
-                    .when(!admin, |d| d.text_color(rgb(MUTED)))
+                    .when(!admin, |d| d.text_color(rgb(colors().muted)))
                     .child(what),
             )
     });

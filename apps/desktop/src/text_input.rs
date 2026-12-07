@@ -549,7 +549,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), rgb(theme::MUTED).into())
+            (input.placeholder.clone(), rgb(theme::colors().muted).into())
         } else {
             (content, style.color)
         };
@@ -603,7 +603,7 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
-                    rgb(theme::ACCENT_INK),
+                    rgb(theme::colors().accent_ink),
                 )),
             )
         } else {
@@ -686,7 +686,7 @@ impl Render for TextInput {
                 .size(px(22.))
                 .rounded(px(4.))
                 .cursor(CursorStyle::PointingHand)
-                .hover(|s| s.bg(rgb(theme::HOVER)))
+                .hover(|s| s.bg(rgb(theme::colors().hover)))
                 .tooltip(theme::tooltip(tip))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_reveal(cx)))
                 .child(theme::icon(icon))
@@ -728,12 +728,12 @@ impl Render for TextInput {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(if focused {
-                        rgb(theme::ACCENT_INK)
+                        rgb(theme::colors().accent_ink)
                     } else {
                         theme::hairline()
                     })
-                    .bg(rgb(theme::RAISED))
-                    .text_color(rgb(theme::TEXT))
+                    .bg(rgb(theme::colors().raised))
+                    .text_color(rgb(theme::colors().text))
                     .child(TextElement { input: cx.entity() })
                     .children(eye),
             )

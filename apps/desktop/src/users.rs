@@ -206,7 +206,7 @@ impl Root {
             let selected = self.admin.edit.as_ref().is_some_and(|(e, _)| e.id == u.id);
             row(("user", i))
                 .h(px(40.))
-                .when(selected, |d| d.bg(rgb(RAISED)))
+                .when(selected, |d| d.bg(rgb(colors().raised)))
                 .child(
                     div()
                         .flex_none()
@@ -215,9 +215,13 @@ impl Root {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(rgb(if selected { HOVER } else { RAISED }))
+                        .bg(rgb(if selected {
+                            colors().hover
+                        } else {
+                            colors().raised
+                        }))
                         .text_size(px(12.))
-                        .text_color(rgb(TEXT_2))
+                        .text_color(rgb(colors().text_2))
                         .child(
                             u.display_name
                                 .chars()
