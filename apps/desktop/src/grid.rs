@@ -1070,10 +1070,7 @@ impl Root {
             } else {
                 rgb(0x343a46)
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.selected = i;
-                cx.notify();
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.select_tile(i, cx)))
             .when_some(t.image.clone(), |d, image| {
                 d.child(
                     img(ImageSource::Render(image))

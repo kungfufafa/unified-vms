@@ -413,6 +413,59 @@ impl Root {
         })
     }
 
+    pub fn select_tile(&mut self, index: usize, cx: &mut Context<Self>) {
+        let channel = self.tiles[index].channel.as_ref().map(|(id, _)| id);
+        if self.rec.channel.as_ref() != channel {
+            self.rec.clear_results();
+        }
+        self.selected = index;
+        cx.notify();
+    }
+
+    /// On narrow windows the recordings drawer covers some tiles. Keep their cameras
+    /// reachable here by moving through the populated tiles in screen order.
+    fn render_recording_header(&self, overlay: bool, cx: &mut Context<Self>) -> Div {
+        let title = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(heading("Recordings"));
+        if !overlay {
+            return title;
+        }
+        let populated = |tile: &crate::tile::Tile| tile.channel.is_some();
+        let previous = self.tiles[..self.selected].iter().rposition(populated);
+        let next = self.tiles[self.selected + 1..]
+            .iter()
+            .position(populated)
+            .map(|i| self.selected + 1 + i);
+        if previous.is_none() && next.is_none() {
+            return title;
+        }
+        let step = |id, path, tip, target: Option<usize>| {
+            icon_button(id, path, tip)
+                .when(target.is_none(), |d| d.opacity(0.4).cursor_default())
+                .when_some(target, |d, i| {
+                    d.on_click(cx.listener(move |this, _, _, cx| this.select_tile(i, cx)))
+                })
+        };
+        title.child(
+            segmented()
+                .child(step(
+                    "recording-prev-camera",
+                    crate::assets::ICON_CHEVRON_LEFT,
+                    "Previous camera on the grid",
+                    previous,
+                ))
+                .child(step(
+                    "recording-next-camera",
+                    crate::assets::ICON_CHEVRON_RIGHT,
+                    "Next camera on the grid",
+                    next,
+                )),
+        )
+    }
+
     pub fn render_recordings(&self, overlay: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = div()
             .id("right")
@@ -430,8 +483,9 @@ impl Root {
             .overflow_y_scroll()
             .when(overlay, |d| d.absolute().top_0().right_0().occlude());
         let tile = &self.tiles[self.selected];
+        let header = self.render_recording_header(overlay, cx);
         let Some((cid, name)) = tile.channel.clone() else {
-            return panel.child(heading("Recordings")).child(hint(
+            return panel.child(header).child(hint(
                 "Select a tile that shows a camera to search its recordings",
             ));
         };
@@ -573,7 +627,7 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(heading("Recordings"))
+                    .child(header)
                     .child(
                         div()
                             .truncate()
