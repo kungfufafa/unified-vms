@@ -609,10 +609,18 @@ impl Root {
     }
 
     pub fn assign_channel(&mut self, ch: &Channel, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self
-            .tiles
-            .iter()
-            .position(|tile| tile.channel.as_ref().is_some_and(|(id, _)| *id == ch.id))
+        // An empty editable slot is an explicit assignment target, even when this camera
+        // already appears in another slot.
+        let filling_slot = self.tiles[self.selected].channel.is_none()
+            && matches!(
+                self.active_view,
+                ActiveView::Free | ActiveView::Layout { locked: false, .. }
+            );
+        if !filling_slot
+            && let Some(index) = self
+                .tiles
+                .iter()
+                .position(|tile| tile.channel.as_ref().is_some_and(|(id, _)| *id == ch.id))
         {
             self.select_tile(index, window, cx);
             return;
