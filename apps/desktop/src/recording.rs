@@ -437,18 +437,22 @@ impl Root {
             self.rec.clear_results();
         }
         self.selected = index;
-        self.show_recordings = channel.is_some();
+        self.show_recordings = channel.is_some_and(|id| self.can_search_recordings(id));
         cx.notify();
     }
 
     /// On narrow windows the camera list is hidden while the panel is open. The arrows
-    /// move through the populated tiles in screen order.
+    /// move through the cameras with searchable recordings in screen order.
     fn render_recording_header(&self, compact: bool, cx: &mut Context<Self>) -> Div {
-        let populated = |tile: &crate::tile::Tile| tile.channel.is_some();
-        let previous = self.tiles[..self.selected].iter().rposition(populated);
+        let searchable = |tile: &crate::tile::Tile| {
+            tile.channel
+                .as_ref()
+                .is_some_and(|(id, _)| self.can_search_recordings(id))
+        };
+        let previous = self.tiles[..self.selected].iter().rposition(searchable);
         let next = self.tiles[self.selected + 1..]
             .iter()
-            .position(populated)
+            .position(searchable)
             .map(|i| self.selected + 1 + i);
         let step = |id, path, tip, target: Option<usize>| {
             icon_button(id, path, tip)
@@ -482,13 +486,13 @@ impl Root {
                                 .child(step(
                                     "recording-prev-camera",
                                     crate::assets::ICON_CHEVRON_LEFT,
-                                    "Previous camera on the grid",
+                                    "Previous camera with recordings",
                                     previous,
                                 ))
                                 .child(step(
                                     "recording-next-camera",
                                     crate::assets::ICON_CHEVRON_RIGHT,
-                                    "Next camera on the grid",
+                                    "Next camera with recordings",
                                     next,
                                 )),
                         )
