@@ -13,6 +13,9 @@ use crate::theme::*;
 /// Widest the time zone next to a site's name gets before it is cut short.
 const TZ_MAX_W: f32 = 112.;
 
+/// Below this height the sidebar scrolls as a whole to make room for the camera list.
+const SHORT_WINDOW_HEIGHT: f32 = 580.;
+
 /// Checks a device with its saved password. A wrong password also returns the username it
 /// was refused for, to count it. Talks to the device and the password store: call it off the
 /// UI thread.
@@ -88,7 +91,7 @@ impl Root {
             })
     }
 
-    pub fn render_main(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_main(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cameras = self.has_cameras();
         let grid_icon = |g: GridSize| match g {
             GridSize::One => (crate::assets::ICON_GRID_1, "1×1 (1 camera)"),
@@ -163,7 +166,7 @@ impl Root {
         div()
             .size_full()
             .flex()
-            .child(self.render_sidebar(cx))
+            .child(self.render_sidebar(window.viewport_size().height < px(SHORT_WINDOW_HEIGHT), cx))
             .child(
                 div()
                     .flex_1()
@@ -380,7 +383,7 @@ impl Root {
                 ))
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, short_window: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let admin = self.perms.manage_device;
         let cameras = self.has_cameras();
         let q = self.search.read(cx).text().trim().to_lowercase();
@@ -570,12 +573,14 @@ impl Root {
             );
         }
         div()
+            .id("sidebar")
             .w(px(256.))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
             .bg(rgb(colors().bg_deep))
+            .when(short_window, |d| d.overflow_y_scroll())
             .child(
                 div()
                     .flex_none()
@@ -702,9 +707,8 @@ impl Root {
             .child(
                 div()
                     .id("tree")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
+                    .when(short_window, |d| d.flex_none())
+                    .when(!short_window, |d| d.flex_1().min_h_0().overflow_y_scroll())
                     .px(px(8.))
                     .pb(px(16.))
                     .flex()

@@ -616,7 +616,7 @@ impl Render for Root {
                         d.child(self.render_login(cx))
                     })
                     .when(self.screen == Screen::Main, |d| {
-                        d.child(self.render_main(cx))
+                        d.child(self.render_main(window, cx))
                     }),
             )
             .child(self.render_status(cx))
