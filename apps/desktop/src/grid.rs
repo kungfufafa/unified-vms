@@ -616,14 +616,17 @@ impl Root {
                 self.active_view,
                 ActiveView::Free | ActiveView::Layout { locked: false, .. }
             );
-        if !filling_slot
-            && let Some(index) = self
-                .tiles
-                .iter()
-                .position(|tile| tile.channel.as_ref().is_some_and(|(id, _)| *id == ch.id))
-        {
-            self.select_tile(index, window, cx);
-            return;
+        if !filling_slot {
+            let shows_camera =
+                |tile: &Tile| tile.channel.as_ref().is_some_and(|(id, _)| *id == ch.id);
+            if shows_camera(&self.tiles[self.selected]) {
+                self.select_tile(self.selected, window, cx);
+                return;
+            }
+            if let Some(index) = self.tiles.iter().position(shows_camera) {
+                self.select_tile(index, window, cx);
+                return;
+            }
         }
         match self.active_view.clone() {
             ActiveView::Group { id, page, locked } => {
