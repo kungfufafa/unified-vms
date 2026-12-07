@@ -27,6 +27,13 @@ pub enum Screen {
     Main,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Live,
+    Users,
+    Audit,
+}
+
 /// A sidebar row that shows its actions without hover.
 #[derive(Clone, PartialEq, Eq)]
 pub enum SidebarRow {
@@ -129,8 +136,8 @@ pub struct Root {
     pub collapsed_groups: HashSet<GroupId>,
     pub selected_row: Option<SidebarRow>,
     pub rec: RecState,
-    pub show_audit: bool,
-    pub show_users: bool,
+    pub page: Page,
+    pub show_recordings: bool,
     pub admin: crate::users::UserAdmin,
     pub audit: Vec<AuditEvent>,
     pub groups: Vec<CameraGroup>,
@@ -274,8 +281,8 @@ impl Root {
             collapsed_groups: HashSet::new(),
             selected_row: None,
             rec: RecState::new(),
-            show_audit: false,
-            show_users: false,
+            page: Page::Live,
+            show_recordings: false,
             admin: crate::users::UserAdmin {
                 users: Vec::new(),
                 edit: None,
@@ -444,6 +451,25 @@ impl Root {
         (!self.secrets_ok).then(|| notice(NoticeKind::Warn, SECRETS_TITLE, secrets_help()))
     }
 
+    pub fn render_theme_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (path, tip) = match mode() {
+            ThemeMode::Light => (crate::assets::ICON_MOON, "Switch to dark theme"),
+            ThemeMode::Dark => (crate::assets::ICON_SUN, "Switch to light theme"),
+        };
+        icon_button("theme-toggle", path, tip)
+            .size(px(32.))
+            .bg(rgb(colors().card))
+            .border_1()
+            .border_color(hairline())
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Err(e) = toggle_mode() {
+                    tracing::warn!(error = %e, "cannot save theme preference");
+                    this.set_status("Theme changed, but the preference could not be saved", true);
+                }
+                cx.refresh_windows();
+            }))
+    }
+
     fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (msg, err) = self
             .status
@@ -460,12 +486,12 @@ impl Root {
                 .py(px(2.))
                 .rounded(px(4.))
                 .cursor_pointer()
-                .bg(rgba((ACCENT << 8) | 0x24))
-                .text_color(rgb(ACCENT_INK))
-                .hover(|s| s.bg(rgba((ACCENT << 8) | 0x38)))
+                .bg(rgba((colors().accent << 8) | 0x24))
+                .text_color(rgb(colors().accent_ink))
+                .hover(|s| s.bg(rgba((colors().accent << 8) | 0x38)))
                 .tooltip(tooltip("Open software update"))
                 .on_click(cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)))
-                .child(dot(ACCENT_INK))
+                .child(dot(colors().accent_ink))
                 .child(format!("Update {} available", rel.tag))
                 .into_any_element(),
             crate::update_ui::UpdateStatus::Downloading {
@@ -481,7 +507,7 @@ impl Root {
                 div()
                     .id("status-update")
                     .cursor_pointer()
-                    .text_color(rgb(ACCENT_INK))
+                    .text_color(rgb(colors().accent_ink))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)),
                     )
@@ -492,14 +518,14 @@ impl Root {
             | crate::update_ui::UpdateStatus::Installing { .. } => div()
                 .id("status-update")
                 .cursor_pointer()
-                .text_color(rgb(ACCENT_INK))
+                .text_color(rgb(colors().accent_ink))
                 .on_click(cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)))
                 .child("Updating…")
                 .into_any_element(),
             crate::update_ui::UpdateStatus::Checking => div()
                 .id("status-update")
                 .cursor_pointer()
-                .text_color(rgb(TEXT_2))
+                .text_color(rgb(colors().text_2))
                 .on_click(cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)))
                 .child("Checking updates…")
                 .into_any_element(),
@@ -507,8 +533,8 @@ impl Root {
                 .id("status-update")
                 .font_family(MONO)
                 .cursor_pointer()
-                .text_color(rgb(MUTED))
-                .hover(|s| s.text_color(rgb(TEXT)))
+                .text_color(rgb(colors().muted))
+                .hover(|s| s.text_color(rgb(colors().text)))
                 .tooltip(tooltip("Check for updates"))
                 .on_click(cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)))
                 .child(self.update.current.display.clone())
@@ -522,7 +548,7 @@ impl Root {
             .items_center()
             .justify_between()
             .gap(px(16.))
-            .bg(rgb(BG_DEEP))
+            .bg(rgb(colors().bg_deep))
             .border_t_1()
             .border_color(hairline())
             .text_size(px(12.))
@@ -532,8 +558,12 @@ impl Root {
                     .items_center()
                     .gap(px(8.))
                     .min_w_0()
-                    .text_color(rgb(if err { DANGER } else { TEXT_2 }))
-                    .when(err, |d| d.child(dot(DANGER)))
+                    .text_color(rgb(if err {
+                        colors().danger
+                    } else {
+                        colors().text_2
+                    }))
+                    .when(err, |d| d.child(dot(colors().danger)))
                     .child(div().truncate().child(msg)),
             )
             .child(
@@ -542,15 +572,15 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(colors().muted))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(6.))
                             .when(!self.secrets_ok, |d| {
-                                d.text_color(rgb(WARN))
-                                    .child(dot(WARN))
+                                d.text_color(rgb(colors().warn))
+                                    .child(dot(colors().warn))
                                     .child("Secrets: unavailable")
                             })
                             .when(self.secrets_ok, |d| {
@@ -581,8 +611,8 @@ impl Render for Root {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
+            .bg(rgb(colors().bg))
+            .text_color(rgb(colors().text))
             .text_size(px(13.))
             .font_family(FONT)
             .child(
@@ -593,7 +623,7 @@ impl Render for Root {
                         d.child(self.render_login(cx))
                     })
                     .when(self.screen == Screen::Main, |d| {
-                        d.child(self.render_main(cx))
+                        d.child(self.render_main(window, cx))
                     }),
             )
             .child(self.render_status(cx))

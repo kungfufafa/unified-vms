@@ -16,6 +16,7 @@ md-5.workspace = true
 rand.workspace = true
 tracing.workspace = true
 ureq.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tiny_http.workspace = true

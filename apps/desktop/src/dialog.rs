@@ -211,7 +211,7 @@ impl DialogFrame {
                     .max_h(relative(0.9))
                     .flex()
                     .flex_col()
-                    .bg(rgb(CARD))
+                    .bg(rgb(colors().card))
                     .rounded(px(12.))
                     .border_1()
                     .border_color(hairline())
@@ -272,7 +272,7 @@ fn step_labels(labels: &'static [&'static str], current: usize) -> Div {
         .items_center()
         .gap(px(6.))
         .text_size(px(12.))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(colors().muted))
         .children(labels.iter().enumerate().map(|(i, step)| {
             div()
                 .flex()
@@ -280,7 +280,7 @@ fn step_labels(labels: &'static [&'static str], current: usize) -> Div {
                 .when(i > 0, |d| d.child("·"))
                 .child(
                     div()
-                        .when(i == current, |d| d.text_color(rgb(TEXT)))
+                        .when(i == current, |d| d.text_color(rgb(colors().text)))
                         .child(*step),
                 )
         }))
@@ -544,7 +544,7 @@ impl Root {
             .width(400.)
             .child(
                 div()
-                    .text_color(rgb(TEXT_2))
+                    .text_color(rgb(colors().text_2))
                     .child(format!("{} is removed from this computer", d.site.name)),
             )
             .when_some(d.error.clone(), |f, e| {

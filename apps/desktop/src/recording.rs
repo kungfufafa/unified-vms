@@ -65,10 +65,10 @@ fn seek_target(
 fn kind_color(k: RecordingKind) -> u32 {
     match k {
         RecordingKind::Continuous => 0x5b5b62,
-        RecordingKind::Motion => ACCENT_INK,
-        RecordingKind::Alarm => DANGER,
-        RecordingKind::Event => WARN,
-        _ => TEXT_2,
+        RecordingKind::Motion => colors().accent_ink,
+        RecordingKind::Alarm => colors().danger,
+        RecordingKind::Event => colors().warn,
+        _ => colors().text_2,
     }
 }
 
@@ -290,12 +290,27 @@ impl Root {
 
     fn back_to_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let idx = self.selected;
-        if let Some(ch) = self.tiles[idx]
-            .channel
-            .clone()
-            .and_then(|(id, _)| self.find_channel(&id))
+        let tile = &mut self.tiles[idx];
+        let pending = matches!(tile.pending, Some((_, Want::Play(_) | Want::Resume(_))));
+        let reopen_live = tile.playback.is_some() || (pending && tile.session.is_none());
+        if pending {
+            tile.pending = None;
+        }
+        if reopen_live
+            && let Some(ch) = self.tiles[idx]
+                .channel
+                .as_ref()
+                .and_then(|(id, _)| self.find_channel(id))
         {
             self.open_live(idx, &ch, window, cx);
+        }
+    }
+
+    pub fn close_recordings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_recordings {
+            self.show_recordings = false;
+            self.back_to_live(window, cx);
+            cx.notify();
         }
     }
 
@@ -393,106 +408,123 @@ impl Root {
         .detach();
     }
 
-    pub fn render_right(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = div()
-            .id("right")
-            .w(px(320.))
+    pub fn render_export_cancel(&self, cx: &mut Context<Self>) -> Option<Div> {
+        self.rec.export_cancel.as_ref().map(|cancel| {
+            let cancel = cancel.clone();
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(hint("Exporting clip"))
+                .child(
+                    button("cancel-export", "Cancel")
+                        .h(px(28.))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cancel.store(true, Ordering::SeqCst);
+                            cx.notify();
+                        })),
+                )
+        })
+    }
+
+    pub fn select_tile(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index != self.selected {
+            self.close_recordings(window, cx);
+        }
+        let channel = self.tiles[index].channel.as_ref().map(|(id, _)| id);
+        if self.rec.channel.as_ref() != channel {
+            self.rec.clear_results();
+        }
+        self.selected = index;
+        self.show_recordings = channel.is_some_and(|id| self.can_search_recordings(id));
+        cx.notify();
+    }
+
+    /// On narrow windows the camera list is hidden while the panel is open. The arrows
+    /// move through the cameras with searchable recordings in screen order.
+    fn render_recording_header(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+        let searchable = |tile: &crate::tile::Tile| {
+            tile.channel
+                .as_ref()
+                .is_some_and(|(id, _)| self.can_search_recordings(id))
+        };
+        let previous = self.tiles[..self.selected].iter().rposition(searchable);
+        let next = self.tiles[self.selected + 1..]
+            .iter()
+            .position(searchable)
+            .map(|i| self.selected + 1 + i);
+        let step = |id, path, tip, target: Option<usize>| {
+            icon_button(id, path, tip)
+                .when(target.is_none(), |d| d.opacity(0.4).cursor_default())
+                .when_some(target, |d, i| {
+                    d.on_click(
+                        cx.listener(move |this, _, window, cx| this.select_tile(i, window, cx)),
+                    )
+                })
+        };
+        div()
             .flex_none()
-            .h_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(4.))
+            .px(px(12.))
+            .py(px(6.))
+            .border_b_1()
+            .border_color(hairline())
+            .child(heading("Recordings"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .when(compact && (previous.is_some() || next.is_some()), |d| {
+                        d.child(
+                            segmented()
+                                .child(step(
+                                    "recording-prev-camera",
+                                    crate::assets::ICON_CHEVRON_LEFT,
+                                    "Previous camera with recordings",
+                                    previous,
+                                ))
+                                .child(step(
+                                    "recording-next-camera",
+                                    crate::assets::ICON_CHEVRON_RIGHT,
+                                    "Next camera with recordings",
+                                    next,
+                                )),
+                        )
+                    })
+                    .child(
+                        icon_button(
+                            "close-recordings",
+                            crate::assets::ICON_X,
+                            "Close recordings",
+                        )
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.close_recordings(window, cx)),
+                        ),
+                    ),
+            )
+    }
+
+    pub fn render_recordings(&self, compact: bool, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.show_recordings {
+            return None;
+        }
+        let tile = &self.tiles[self.selected];
+        let (cid, name) = tile.channel.clone()?;
+        let content = div()
+            .id("recordings-content")
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap(px(16.))
             .p(px(16.))
-            .bg(rgb(BG_DEEP))
-            .border_l_1()
-            .border_color(hairline())
-            .overflow_y_scroll()
-            // Shown on every panel view so a running export can always be cancelled.
-            .when(self.rec.export_cancel.is_some(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .p(px(12.))
-                        .rounded(px(10.))
-                        .bg(rgb(CARD))
-                        .border_1()
-                        .border_color(hairline())
-                        .child(dot(ACCENT_INK))
-                        .child(div().flex_1().child("Exporting clip"))
-                        .child(button("cancel-export", "Cancel").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                if let Some(c) = &this.rec.export_cancel {
-                                    c.store(true, Ordering::SeqCst);
-                                }
-                                cx.notify();
-                            },
-                        ))),
-                )
-            });
-        if self.show_users {
-            return panel.child(self.render_users(cx));
-        }
-        if self.show_audit {
-            return panel
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .justify_between()
-                        .child(heading("Audit log"))
-                        .child(hint("Newest first")),
-                )
-                .child(div().flex().flex_col().children(self.audit.iter().map(|e| {
-                    let ok = e.outcome == "ok" || e.outcome == "success";
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .py(px(8.))
-                        .border_b_1()
-                        .border_color(hairline())
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.))
-                                .child(meta(e.at.format("%Y-%m-%d %H:%M:%S").to_string()))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .text_size(px(12.))
-                                        .text_color(rgb(if ok { MUTED } else { DANGER }))
-                                        .when(!ok, |d| d.child(dot(DANGER)))
-                                        .child(e.outcome.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .child(
-                                    div().text_color(rgb(TEXT_2)).child(
-                                        e.username.clone().unwrap_or_else(|| "system".into()),
-                                    ),
-                                )
-                                .child(e.action.clone()),
-                        )
-                        .when(!e.target.is_empty(), |d| {
-                            d.child(hint(e.target.clone()).truncate())
-                        })
-                })));
-        }
-        let tile = &self.tiles[self.selected];
-        let Some((cid, name)) = tile.channel.clone() else {
-            return panel.child(heading("Recordings")).child(hint(
-                "Select a tile that shows a camera to search its recordings",
-            ));
-        };
+            .overflow_y_scroll();
         let searchable = self.can_search_recordings(&cid);
         // The device refused its saved password (or video found Basic sign-in): it isn't sent
         // until a connection check passes or it changes, and the panel says why.
@@ -545,7 +577,7 @@ impl Root {
                         .relative()
                         .overflow_hidden()
                         .rounded(px(6.))
-                        .bg(rgb(BG))
+                        .bg(rgb(colors().bg))
                         .border_1()
                         .border_color(hairline())
                         .children(self.rec.spans.iter().enumerate().map(|(i, s)| {
@@ -570,7 +602,7 @@ impl Root {
                                     .bottom_0()
                                     .left(relative(m))
                                     .w(px(2.))
-                                    .bg(rgb(TEXT)),
+                                    .bg(rgb(colors().text)),
                             )
                         })
                         // Click anywhere to seek; gaps jump to the next recording.
@@ -617,7 +649,7 @@ impl Root {
                                     .items_center()
                                     .gap(px(6.))
                                     .text_size(px(12.))
-                                    .text_color(rgb(TEXT_2))
+                                    .text_color(rgb(colors().text_2))
                                     .child(
                                         div().size(px(8.)).rounded(px(2.)).bg(rgb(kind_color(k))),
                                     )
@@ -625,14 +657,18 @@ impl Root {
                             }),
                         ))
                 });
-        panel
+        let content = content
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(heading("Recordings"))
-                    .child(div().truncate().text_color(rgb(TEXT_2)).child(name))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(rgb(colors().text_2))
+                            .child(name),
+                    )
                     .when(searchable, |d| d.child(hint(format!("Times in {tz}")))),
             )
             .when(!searchable, |d| {
@@ -644,6 +680,7 @@ impl Root {
                 d.child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(8.))
@@ -671,8 +708,8 @@ impl Root {
                         .items_center()
                         .gap(px(8.))
                         .text_size(px(12.))
-                        .text_color(rgb(WARN))
-                        .child(dot(WARN))
+                        .text_color(rgb(colors().warn))
+                        .child(dot(colors().warn))
                         .child(line),
                 )
             })
@@ -683,8 +720,8 @@ impl Root {
                         .items_center()
                         .gap(px(8.))
                         .text_size(px(12.))
-                        .text_color(rgb(WARN))
-                        .child(dot(WARN))
+                        .text_color(rgb(colors().warn))
+                        .child(dot(colors().warn))
                         .child(n),
                 )
             })
@@ -706,6 +743,7 @@ impl Root {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(8.))
@@ -799,7 +837,21 @@ impl Root {
                                 })
                         })),
                 )
-            })
+            });
+        Some(
+            div()
+                .w(px(320.))
+                .max_w(relative(0.5))
+                .flex_none()
+                .h_full()
+                .flex()
+                .flex_col()
+                .bg(rgb(colors().card))
+                .border_l_1()
+                .border_color(hairline())
+                .child(self.render_recording_header(compact, cx))
+                .child(content),
+        )
     }
 }
 

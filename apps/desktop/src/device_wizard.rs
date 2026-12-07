@@ -598,7 +598,7 @@ fn footnote(vendor: Vendor) -> Option<Div> {
         div()
             .flex()
             .gap(px(8.))
-            .child(dot(WARN).mt(px(4.)))
+            .child(dot(colors().warn).mt(px(4.)))
             .child(hint(text).flex_1().min_w_0())
     })
 }
@@ -1327,6 +1327,7 @@ impl Root {
             Placement::Replace { grid, slots } => self.apply_slots(grid, &slots, window, cx),
         }
         if let Some(first) = first {
+            self.close_recordings(window, cx);
             self.selected = first;
             self.rec.clear_results();
         }
@@ -1748,6 +1749,9 @@ impl Root {
                 tile.clear(window);
             }
         }
+        if self.tiles[self.selected].channel.is_none() {
+            self.show_recordings = false;
+        }
         if self
             .editor
             .as_ref()
@@ -1826,7 +1830,7 @@ impl Root {
             .body_id(("wizard-body", 1usize))
             .when_some(self.secrets_notice(), |f, n| f.child(n))
             .when_some(copy.help, |f, help| {
-                f.child(div().text_color(rgb(TEXT_2)).child(help))
+                f.child(div().text_color(rgb(colors().text_2)).child(help))
             })
             .when(vendor == Vendor::Ezviz, |f| f.child(ezviz_steps()))
             .child(self.connection_fields(w, cx))
@@ -1865,7 +1869,7 @@ impl Root {
             .gap(px(2.))
             .p(px(12.))
             .rounded(px(10.))
-            .bg(rgb(RAISED))
+            .bg(rgb(colors().raised))
             .border_1()
             .border_color(hairline())
             .child(
@@ -1877,7 +1881,7 @@ impl Root {
             .child(
                 div()
                     .text_size(px(12.))
-                    .text_color(rgb(TEXT_2))
+                    .text_color(rgb(colors().text_2))
                     .child(found_summary(probe.kind, cameras)),
             )
             .child(meta(meta_line));
@@ -1937,7 +1941,7 @@ impl Root {
                         div()
                             .truncate()
                             .text_size(px(13.))
-                            .text_color(rgb(TEXT_2))
+                            .text_color(rgb(colors().text_2))
                             .child(name.clone())
                     })),
             )
@@ -2165,7 +2169,7 @@ impl Root {
         match &w.test {
             TestState::Running { tried, .. } => items.push(
                 div()
-                    .text_color(rgb(TEXT_2))
+                    .text_color(rgb(colors().text_2))
                     .child(format!("Connecting to {}…", tried.draft.host))
                     .into_any_element(),
             ),
@@ -2239,7 +2243,7 @@ impl Root {
             .width(400.)
             .child(
                 div()
-                    .text_color(rgb(TEXT_2))
+                    .text_color(rgb(colors().text_2))
                     .child(remove_body(d.cameras, d.has_password)),
             )
             .when_some(d.error.clone(), |f, e| {

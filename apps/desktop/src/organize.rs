@@ -90,6 +90,7 @@ impl Root {
         for t in &mut self.tiles {
             t.clear(window);
         }
+        self.show_recordings = false;
         self.rec.clear_results();
         self.selected = 0;
         self.set_grid(grid, window, cx);
@@ -280,7 +281,7 @@ impl Root {
             .gap(px(2.))
             .p(px(6.))
             .rounded(px(8.))
-            .bg(rgb(BG_DEEP))
+            .bg(rgb(colors().bg_deep))
             .border_1()
             .border_color(hairline());
         let total_sel = d.selected.len();
@@ -303,7 +304,7 @@ impl Root {
                     .items_center()
                     .gap(px(6.))
                     .rounded(px(6.))
-                    .hover(|s| s.bg(rgb(RAISED)))
+                    .hover(|s| s.bg(rgb(colors().raised)))
                     .child(meta(format!("#{}", idx + 1)))
                     .child(
                         div()
@@ -319,7 +320,7 @@ impl Root {
                                 .max_w(px(160.))
                                 .truncate()
                                 .text_size(px(11.))
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(colors().muted))
                                 .child(brand_meta),
                         )
                     })
@@ -375,7 +376,7 @@ impl Root {
             .gap(px(8.))
             .p(px(8.))
             .rounded(px(8.))
-            .bg(rgb(BG_DEEP))
+            .bg(rgb(colors().bg_deep))
             .border_1()
             .border_color(hairline());
         let mut any_match = false;
@@ -409,7 +410,7 @@ impl Root {
                             .truncate()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(colors().text))
                             .child(dev.name.clone()),
                     )
                     .child(hint(dev.vendor.label()))
@@ -664,7 +665,7 @@ impl Root {
                 .items_center()
                 .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(TEXT_2))
+                .text_color(rgb(colors().text_2))
                 .child(title)
         };
         let mut out = div().flex().flex_col().gap(px(4.)).when(admin, |d| {
@@ -736,11 +737,11 @@ impl Root {
                         row(("group", i))
                             .flex_1()
                             .min_w_0()
-                            .when(active, |r| r.bg(rgb(RAISED)))
+                            .when(active, |r| r.bg(rgb(colors().raised)))
                             .child(icon(crate::assets::ICON_GROUP).text_color(rgb(if active {
-                                ACCENT_INK
+                                colors().accent_ink
                             } else {
-                                MUTED
+                                colors().muted
                             })))
                             .child(div().flex_1().min_w_0().truncate().child(g.name.clone()))
                             .child(meta(g.members.len().to_string()))
@@ -778,9 +779,9 @@ impl Root {
                             .pr(px(6.))
                             .child(
                                 icon(crate::assets::ICON_VIDEO).text_color(rgb(if shown_now {
-                                    ACCENT_INK
+                                    colors().accent_ink
                                 } else {
-                                    MUTED
+                                    colors().muted
                                 })),
                             )
                             .child(
@@ -788,11 +789,20 @@ impl Root {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_color(rgb(if shown_now { TEXT } else { TEXT_2 }))
+                                    .text_color(rgb(if shown_now {
+                                        colors().text
+                                    } else {
+                                        colors().text_2
+                                    }))
                                     .child(ch.name.clone()),
                             )
                             .when_some(brand, |r, b| {
-                                r.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(b))
+                                r.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(colors().muted))
+                                        .child(b),
+                                )
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.assign_channel(&c, window, cx)

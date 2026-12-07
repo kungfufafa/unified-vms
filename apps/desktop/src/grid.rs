@@ -27,10 +27,10 @@ pub struct Open {
 /// Color of the session-state dot.
 pub fn state_color(s: &SessionState) -> u32 {
     match s {
-        SessionState::Playing => OK,
-        SessionState::Offline { .. } => DANGER,
-        SessionState::Idle | SessionState::Ended | SessionState::Paused => MUTED,
-        _ => WARN,
+        SessionState::Playing => 0x4cc38a,
+        SessionState::Offline { .. } => 0xff777d,
+        SessionState::Idle | SessionState::Ended | SessionState::Paused => VIDEO_MUTED,
+        _ => 0xd6a23e,
     }
 }
 
@@ -96,12 +96,13 @@ impl Root {
         window: &mut Window,
     ) -> Open {
         let generation = self.next_gen();
-        self.tiles[idx].wait((ch.id.clone(), ch.name.clone()), generation, window);
+        let want = Want::Live(quality);
+        self.tiles[idx].wait((ch.id.clone(), ch.name.clone()), generation, want, window);
         Open {
             tile: idx,
             generation,
             channel: ch.id.clone(),
-            want: Want::Live(quality),
+            want,
         }
     }
 
@@ -109,7 +110,7 @@ impl Root {
     /// playing until the stream is found.
     pub fn wait_for_playback(&mut self, idx: usize, channel: ChannelId, want: Want) -> Open {
         let generation = self.next_gen();
-        self.tiles[idx].pending = generation;
+        self.tiles[idx].pending = Some((generation, want));
         Open {
             tile: idx,
             generation,
@@ -170,7 +171,7 @@ impl Root {
             && self
                 .tiles
                 .get(open.tile)
-                .is_some_and(|t| t.pending == open.generation)
+                .is_some_and(|t| t.pending == Some((open.generation, open.want)))
     }
 
     /// Starts the tile of `open` with what its lookup found, or says why it can't.
@@ -186,7 +187,7 @@ impl Root {
             return;
         }
         let idx = open.tile;
-        self.tiles[idx].pending = 0;
+        self.tiles[idx].pending = None;
         let ch = self.find_channel(&open.channel);
         let name = ch
             .as_ref()
@@ -248,7 +249,7 @@ impl Root {
             let t = &self.tiles[i];
             if t.quality != Some(StreamQuality::Sub)
                 || t.playback.is_some()
-                || t.pending != 0
+                || t.pending.is_some()
                 || t.main_retry
             {
                 continue;
@@ -608,6 +609,25 @@ impl Root {
     }
 
     pub fn assign_channel(&mut self, ch: &Channel, window: &mut Window, cx: &mut Context<Self>) {
+        // An empty editable slot is an explicit assignment target, even when this camera
+        // already appears in another slot.
+        let filling_slot = self.tiles[self.selected].channel.is_none()
+            && matches!(
+                self.active_view,
+                ActiveView::Free | ActiveView::Layout { locked: false, .. }
+            );
+        if !filling_slot {
+            let shows_camera =
+                |tile: &Tile| tile.channel.as_ref().is_some_and(|(id, _)| *id == ch.id);
+            if shows_camera(&self.tiles[self.selected]) {
+                self.select_tile(self.selected, window, cx);
+                return;
+            }
+            if let Some(index) = self.tiles.iter().position(shows_camera) {
+                self.select_tile(index, window, cx);
+                return;
+            }
+        }
         match self.active_view.clone() {
             ActiveView::Group { id, page, locked } => {
                 let Some(mut group) = self.groups.iter().find(|g| g.id == id).cloned() else {
@@ -619,8 +639,7 @@ impl Root {
                     if target_page != page {
                         self.set_group_page(target_page, window, cx);
                     }
-                    self.selected = tile_idx;
-                    cx.notify();
+                    self.select_tile(tile_idx, window, cx);
                     return;
                 }
                 if locked || !self.perms.manage_device {
@@ -645,23 +664,14 @@ impl Root {
                     locate_member(&group.members, &ch.id, self.grid)
                 {
                     self.set_group_page(target_page, window, cx);
-                    self.selected = tile_idx;
+                    self.select_tile(tile_idx, window, cx);
                 }
-                cx.notify();
             }
             ActiveView::Layout { locked: true, .. } => {
-                if let Some(idx) = self
-                    .tiles
-                    .iter()
-                    .position(|t| t.channel.as_ref().is_some_and(|(id, _)| *id == ch.id))
-                {
-                    self.selected = idx;
-                } else {
-                    self.set_status(
-                        "Layout is locked (Fix). Unlock to edit slots, or switch to Free view.",
-                        false,
-                    );
-                }
+                self.set_status(
+                    "Layout is locked (Fix). Unlock to edit slots, or switch to Free view.",
+                    false,
+                );
                 cx.notify();
             }
             ActiveView::Free | ActiveView::Layout { locked: false, .. } => {
@@ -673,9 +683,8 @@ impl Root {
                         .position(|t| t.channel.is_none())
                         .unwrap_or(self.selected)
                 };
-                self.rec.clear_results();
-                self.selected = idx;
                 self.open_live(idx, ch, window, cx);
+                self.select_tile(idx, window, cx);
                 self.persist_view();
             }
         }
@@ -715,7 +724,11 @@ impl Root {
             }
         }
         self.tiles.resize_with(g.cells(), Tile::default);
-        self.selected = self.selected.min(g.cells() - 1);
+        if self.selected >= g.cells() {
+            self.selected = g.cells() - 1;
+            self.show_recordings = false;
+            self.rec.clear_results();
+        }
         let live: Vec<(usize, Channel)> = (0..self.tiles.len())
             .filter(|&i| self.tiles[i].playback.is_none())
             .filter_map(|i| {
@@ -740,9 +753,13 @@ impl Root {
             .items_center()
             .gap(px(4.))
             .child(
-                toggle("tab-free", "Free", self.active_view == ActiveView::Free)
-                    .h(px(28.))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_free_view(window, cx))),
+                toggle(
+                    "tab-free",
+                    "Free view",
+                    self.active_view == ActiveView::Free,
+                )
+                .h(px(28.))
+                .on_click(cx.listener(|this, _, window, cx| this.open_free_view(window, cx))),
             );
         for (i, g) in self.groups.iter().enumerate() {
             let active = matches!(&self.active_view, ActiveView::Group { id, .. } if *id == g.id);
@@ -840,7 +857,8 @@ impl Root {
                     )
                     .h(px(28.))
                     .when(!*locked, |b| {
-                        b.border_color(rgb(WARN)).text_color(rgb(WARN))
+                        b.border_color(rgb(colors().warn))
+                            .text_color(rgb(colors().warn))
                     });
                     let lock_btn = if admin {
                         lock_btn.on_click(cx.listener(|this, _, _, cx| this.toggle_view_lock(cx)))
@@ -889,7 +907,8 @@ impl Root {
                 )
                 .h(px(28.))
                 .when(!*locked, |b| {
-                    b.border_color(rgb(WARN)).text_color(rgb(WARN))
+                    b.border_color(rgb(colors().warn))
+                        .text_color(rgb(colors().warn))
                 });
                 let lock_btn = if can_edit {
                     lock_btn.on_click(cx.listener(|this, _, _, cx| this.toggle_view_lock(cx)))
@@ -909,12 +928,12 @@ impl Root {
 
         div()
             .flex_none()
-            .h(px(40.))
+            .h(px(44.))
             .px(px(12.))
             .flex()
             .items_center()
             .gap(px(8.))
-            .bg(rgb(BG_DEEP))
+            .bg(rgb(colors().card))
             .border_b_1()
             .border_color(hairline())
             .child(tabs)
@@ -939,18 +958,18 @@ impl Root {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .p(px(8.))
+            .p(px(2.))
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .bg(rgb(BG))
+            .gap(px(2.))
+            .bg(rgb(colors().bg))
             .children((0..cols).map(|r| {
                 div()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
                     .flex()
-                    .gap(px(8.))
+                    .gap(px(2.))
                     .children((0..cols).map(|c| self.render_tile(r * cols + c, &shared, cx)))
             }));
         div()
@@ -1028,6 +1047,7 @@ impl Root {
                 .rounded(px(6.))
                 .bg(rgba(0x000000b3))
                 .text_size(px(12.))
+                .text_color(rgb(VIDEO_TEXT))
         };
         let locked = is_locked(&self.active_view);
         let editing_group = matches!(
@@ -1055,18 +1075,16 @@ impl Root {
             .h_full()
             .relative()
             .overflow_hidden()
-            .rounded(px(8.))
-            .bg(rgb(0x000000))
+            .rounded(px(2.))
+            .bg(rgb(VIDEO_BG))
             .border_1()
             .border_color(if selected {
-                rgb(ACCENT_INK)
+                rgb(colors().accent_ink)
             } else {
-                hairline()
+                rgb(0x343a46)
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.selected = i;
-                cx.notify();
-            }))
+            .when(t.channel.is_some(), |d| d.cursor_pointer())
+            .on_click(cx.listener(move |this, _, window, cx| this.select_tile(i, window, cx)))
             .when_some(t.image.clone(), |d, image| {
                 d.child(
                     img(ImageSource::Render(image))
@@ -1094,10 +1112,14 @@ impl Root {
                             ))
                             .when(show_brand, |s| {
                                 s.when_some(dev, |s, dev| {
-                                    s.child(div().text_color(rgb(MUTED)).child(dev.vendor.label()))
+                                    s.child(
+                                        div()
+                                            .text_color(rgb(VIDEO_MUTED))
+                                            .child(dev.vendor.label()),
+                                    )
                                 })
                             })
-                            .child(div().text_color(rgb(TEXT_2)).child(
+                            .child(div().text_color(rgb(VIDEO_MUTED)).child(
                                 match (t.playback, t.quality) {
                                     (Some(_), _) => "Playback",
                                     (None, Some(q)) => q.label(),
@@ -1111,7 +1133,7 @@ impl Root {
                                 .bottom(px(8.))
                                 .left(px(8.))
                                 .font_family(MONO)
-                                .text_color(rgb(TEXT_2))
+                                .text_color(rgb(VIDEO_MUTED))
                                 .child(s),
                         )
                     })
@@ -1128,7 +1150,7 @@ impl Root {
                                 .bg(rgba(0x000000b3))
                                 .when(editing_group && global_pos > 0, |bar| {
                                     bar.child(
-                                        icon_button(
+                                        video_button(
                                             ("tleft", i),
                                             crate::assets::ICON_ARROW_LEFT,
                                             "Move earlier",
@@ -1143,7 +1165,7 @@ impl Root {
                                 })
                                 .when(editing_group && global_pos + 1 < group_len, |bar| {
                                     bar.child(
-                                        icon_button(
+                                        video_button(
                                             ("tright", i),
                                             crate::assets::ICON_ARROW_RIGHT,
                                             "Move later",
@@ -1157,7 +1179,7 @@ impl Root {
                                     )
                                 })
                                 .child(
-                                    icon_button(
+                                    video_button(
                                         ("close", i),
                                         crate::assets::ICON_X,
                                         if editing_group {
@@ -1173,6 +1195,10 @@ impl Root {
                                                 this.remove_group_tile(i, window, cx);
                                             } else {
                                                 this.tiles[i].clear(window);
+                                                if i == this.selected {
+                                                    this.show_recordings = false;
+                                                    this.rec.clear_results();
+                                                }
                                                 this.persist_view();
                                                 cx.notify();
                                             }
@@ -1190,15 +1216,20 @@ impl Root {
                         .items_center()
                         .justify_center()
                         .gap(px(8.))
-                        .bg(rgb(BG_DEEP))
-                        .child(icon(crate::assets::ICON_VIDEO))
-                        .child(hint(if locked {
-                            "Empty slot"
-                        } else if selected {
-                            "Pick a camera from the list to show it here"
-                        } else {
-                            "Empty"
-                        })),
+                        .px(px(12.))
+                        .text_center()
+                        .bg(rgb(VIDEO_BG))
+                        .child(icon(crate::assets::ICON_VIDEO).text_color(rgb(VIDEO_MUTED)))
+                        .child(
+                            hint(if locked {
+                                "Empty slot"
+                            } else if selected {
+                                "Pick a camera from the list to show it here"
+                            } else {
+                                "Empty"
+                            })
+                            .text_color(rgb(VIDEO_MUTED)),
+                        ),
                 ),
             })
             .into_any_element()
