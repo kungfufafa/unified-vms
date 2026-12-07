@@ -62,6 +62,7 @@ impl Root {
         }
         let stat = |n: usize, color: u32, what: &'static str| {
             div()
+                .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -75,7 +76,10 @@ impl Root {
                 .child(div().text_color(rgb(colors().muted)).child(what))
         };
         div()
+            .flex_none()
+            .max_w_full()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(16.))
             .text_size(px(12.))
@@ -101,26 +105,32 @@ impl Root {
         };
         let top = div()
             .flex_none()
-            .h(px(56.))
+            .min_h(px(56.))
             .px(px(20.))
+            .py(px(10.))
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(16.))
+            .gap_x(px(16.))
+            .gap_y(px(8.))
             .bg(rgb(colors().card))
             .border_b_1()
             .border_color(hairline())
-            .child(icon(crate::assets::ICON_VIDEO).text_color(rgb(colors().accent_ink)))
             .child(
                 div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
                     .text_size(px(15.))
                     .font_weight(FontWeight::MEDIUM)
+                    .child(icon(crate::assets::ICON_VIDEO).text_color(rgb(colors().accent_ink)))
                     .child("Live view"),
             )
             .child(div().flex_1())
             .when(cameras, |d| {
                 d.child(self.render_health())
-                    .child(vrule())
-                    .child(segmented().children(GridSize::ALL.map(|g| {
+                    .child(segmented().flex_none().children(GridSize::ALL.map(|g| {
                         let (path, tip) = grid_icon(g);
                         let on = self.grid == g;
                         div()
