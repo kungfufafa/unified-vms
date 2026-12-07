@@ -324,6 +324,16 @@ fn check(r: RawResponse, target: &Target) -> VmsResult<HttpResponse> {
             DeviceProblem::HttpsRequired,
             format!("the device redirected {path} (HTTP {})", r.status),
         )),
+        400 if path == "/ISAPI/ContentMgmt/search" => {
+            let sub = xml::text(&r.body, "subStatusCode")
+                .map(|s| auth::token_for_detail(&s))
+                .filter(|s| !s.is_empty());
+            let mut detail = format!("HTTP 400 from {path}");
+            if let Some(code) = sub {
+                detail.push_str(&format!(" ({code})"));
+            }
+            Err(VmsError::device(DeviceProblem::Other, detail))
+        }
         403 => {
             // Hikvision says why in `subStatusCode`.
             let sub = xml::text(&r.body, "subStatusCode").map(|s| auth::token_for_detail(&s));
@@ -759,6 +769,26 @@ mod tests {
                 "{detail}"
             );
         }
+    }
+
+    #[test]
+    fn isapi_search_bad_request_keeps_the_error_code() {
+        let dev = FakeDevice::http(|_| {
+            Reply::status(400).body(
+                "<ResponseStatus><subStatusCode>badXmlContent</subStatusCode>\
+                 <statusString>device-specific text</statusString></ResponseStatus>",
+            )
+        });
+        let err = client()
+            .post_xml(
+                &format!("{}/ISAPI/ContentMgmt/search", dev.base()),
+                "<CMSearchDescription/>",
+                None,
+            )
+            .unwrap_err();
+        let detail = err.to_string();
+        assert!(detail.contains("HTTP 400 from /ISAPI/ContentMgmt/search (badXmlContent)"));
+        assert!(!detail.contains("device-specific text"));
     }
 
     #[test]

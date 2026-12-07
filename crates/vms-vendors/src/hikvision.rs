@@ -121,7 +121,7 @@ pub(crate) fn search_body(
         concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
             "<CMSearchDescription><searchID>{}</searchID>",
-            "<trackList><trackID>{}</trackID></trackList>",
+            "<trackIDList><trackID>{}</trackID></trackIDList>",
             "<timeSpanList><timeSpan><startTime>{}</startTime><endTime>{}</endTime></timeSpan></timeSpanList>",
             "<maxResults>{}</maxResults><searchResultPostion>{}</searchResultPostion>",
             "<metadataList><metadataDescriptor>//recordType.meta.std-cgi.com</metadataDescriptor></metadataList>",
@@ -432,7 +432,7 @@ impl VendorAdapter for HikvisionAdapter {
         range: TimeRange,
     ) -> VmsResult<Vec<RecordingSpan>> {
         let offset = ctx.device.clock_offset_ms.unwrap_or(0);
-        let search_id = format!("{:032x}", rand::random::<u128>());
+        let search_id = uuid::Uuid::new_v4().hyphenated().to_string();
         let track_id = track_or_err(channel.index, StreamQuality::Main)?;
         let mut spans = Vec::new();
         for page in 0..MAX_SEARCH_PAGES {

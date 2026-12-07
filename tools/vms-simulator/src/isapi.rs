@@ -282,7 +282,17 @@ fn route(req: &Request, cfg: &IsapiConfig) -> (u16, String) {
             200,
             "<TrackList><Track><id>101</id></Track></TrackList>".to_string(),
         ),
-        ("POST", "/ISAPI/ContentMgmt/search") => (200, search(&req.body)),
+        ("POST", "/ISAPI/ContentMgmt/search") => {
+            let track = tag(&req.body, "trackIDList").and_then(|list| tag(list, "trackID"));
+            if track.is_none() {
+                return (
+                    400,
+                    "<ResponseStatus><subStatusCode>badXmlContent</subStatusCode></ResponseStatus>"
+                        .into(),
+                );
+            }
+            (200, search(&req.body))
+        }
         _ => (404, String::new()),
     }
 }
