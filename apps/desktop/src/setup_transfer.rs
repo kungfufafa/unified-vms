@@ -1865,8 +1865,8 @@ impl Root {
             return;
         }
         self.reload();
-        if self.show_users {
-            self.reload_users();
+        if self.page == crate::root::Page::Users {
+            self.reload_users(cx);
         }
         if self.tile_slots().iter().all(Option::is_none) {
             let channels = self.channels_in_sidebar_order();

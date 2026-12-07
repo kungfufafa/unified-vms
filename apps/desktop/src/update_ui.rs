@@ -70,17 +70,6 @@ impl UpdateManager {
         }
     }
 
-    pub fn available_release(&self) -> Option<&ReleaseInfo> {
-        match &self.status {
-            UpdateStatus::Available(r)
-            | UpdateStatus::Downloading { release: r, .. }
-            | UpdateStatus::Verifying { release: r }
-            | UpdateStatus::Installing { release: r }
-            | UpdateStatus::DownloadedManual { release: r, .. } => Some(r),
-            _ => None,
-        }
-    }
-
     pub fn is_busy(&self) -> bool {
         matches!(
             self.status,

@@ -945,10 +945,10 @@ impl Root {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .p(px(8.))
+            .p(px(2.))
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(2.))
             .bg(rgb(colors().bg))
             .children((0..cols).map(|r| {
                 div()
@@ -956,7 +956,7 @@ impl Root {
                     .min_h_0()
                     .overflow_hidden()
                     .flex()
-                    .gap(px(8.))
+                    .gap(px(2.))
                     .children((0..cols).map(|c| self.render_tile(r * cols + c, &shared, cx)))
             }));
         div()
@@ -1062,7 +1062,7 @@ impl Root {
             .h_full()
             .relative()
             .overflow_hidden()
-            .rounded(px(8.))
+            .rounded(px(2.))
             .bg(rgb(VIDEO_BG))
             .border_1()
             .border_color(if selected {

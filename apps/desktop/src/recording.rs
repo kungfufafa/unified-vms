@@ -393,10 +393,31 @@ impl Root {
         .detach();
     }
 
-    pub fn render_right(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_export_cancel(&self, cx: &mut Context<Self>) -> Option<Div> {
+        self.rec.export_cancel.as_ref().map(|cancel| {
+            let cancel = cancel.clone();
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(hint("Exporting clip"))
+                .child(
+                    button("cancel-export", "Cancel")
+                        .h(px(28.))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cancel.store(true, Ordering::SeqCst);
+                            cx.notify();
+                        })),
+                )
+        })
+    }
+
+    pub fn render_recordings(&self, overlay: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = div()
             .id("right")
             .w(px(320.))
+            .max_w_full()
             .flex_none()
             .h_full()
             .flex()
@@ -407,90 +428,7 @@ impl Root {
             .border_l_1()
             .border_color(hairline())
             .overflow_y_scroll()
-            // Shown on every panel view so a running export can always be cancelled.
-            .when(self.rec.export_cancel.is_some(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .p(px(12.))
-                        .rounded(px(10.))
-                        .bg(rgb(colors().card))
-                        .border_1()
-                        .border_color(hairline())
-                        .child(dot(colors().accent_ink))
-                        .child(div().flex_1().child("Exporting clip"))
-                        .child(button("cancel-export", "Cancel").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                if let Some(c) = &this.rec.export_cancel {
-                                    c.store(true, Ordering::SeqCst);
-                                }
-                                cx.notify();
-                            },
-                        ))),
-                )
-            });
-        if self.show_users {
-            return panel.child(self.render_users(cx));
-        }
-        if self.show_audit {
-            return panel
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .justify_between()
-                        .child(heading("Audit log"))
-                        .child(hint("Newest first")),
-                )
-                .child(div().flex().flex_col().children(self.audit.iter().map(|e| {
-                    let ok = e.outcome == "ok" || e.outcome == "success";
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .py(px(8.))
-                        .border_b_1()
-                        .border_color(hairline())
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.))
-                                .child(meta(e.at.format("%Y-%m-%d %H:%M:%S").to_string()))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .text_size(px(12.))
-                                        .text_color(rgb(if ok {
-                                            colors().muted
-                                        } else {
-                                            colors().danger
-                                        }))
-                                        .when(!ok, |d| d.child(dot(colors().danger)))
-                                        .child(e.outcome.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .child(
-                                    div().text_color(rgb(colors().text_2)).child(
-                                        e.username.clone().unwrap_or_else(|| "system".into()),
-                                    ),
-                                )
-                                .child(e.action.clone()),
-                        )
-                        .when(!e.target.is_empty(), |d| {
-                            d.child(hint(e.target.clone()).truncate())
-                        })
-                })));
-        }
+            .when(overlay, |d| d.absolute().top_0().right_0().occlude());
         let tile = &self.tiles[self.selected];
         let Some((cid, name)) = tile.channel.clone() else {
             return panel.child(heading("Recordings")).child(hint(

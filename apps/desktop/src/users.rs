@@ -4,7 +4,7 @@ use gpui::*;
 use vms_application::SecretString;
 use vms_domain::{Action, Grant, Role, Scope, Site, SiteId, User};
 
-use crate::root::Root;
+use crate::root::{Page, Root};
 use crate::text_input::TextInput;
 use crate::theme::*;
 
@@ -30,15 +30,70 @@ const SITE_ACTIONS: [(Action, &str); 4] = [
 ];
 
 impl Root {
-    pub fn toggle_users(&mut self, cx: &mut Context<Self>) {
-        self.show_users = !self.show_users;
-        if self.show_users {
-            self.show_audit = false;
-            self.reset_new_grants();
-            self.reload_users();
-        } else {
-            self.forget_new_password(cx);
-        }
+    pub fn render_audit(&self) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .justify_between()
+                    .child(heading("Audit log"))
+                    .child(hint("Newest first")),
+            )
+            .child(div().flex().flex_col().children(self.audit.iter().map(|e| {
+                let ok = e.outcome == "ok" || e.outcome == "success";
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(hairline())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(meta(e.at.format("%Y-%m-%d %H:%M:%S").to_string()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(if ok {
+                                        colors().muted
+                                    } else {
+                                        colors().danger
+                                    }))
+                                    .when(!ok, |d| d.child(dot(colors().danger)))
+                                    .child(e.outcome.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_color(rgb(colors().text_2))
+                                    .child(e.username.clone().unwrap_or_else(|| "system".into())),
+                            )
+                            .child(e.action.clone()),
+                    )
+                    .when(!e.target.is_empty(), |d| {
+                        d.child(hint(e.target.clone()).truncate())
+                    })
+            })))
+    }
+
+    pub fn open_users(&mut self, cx: &mut Context<Self>) {
+        self.page = Page::Users;
+        self.reset_new_grants();
+        self.reload_users(cx);
     }
 
     /// Empties the New user password, so it doesn't stay behind a closed panel.
@@ -65,7 +120,7 @@ impl Root {
         }
     }
 
-    pub fn reload_users(&mut self) {
+    pub fn reload_users(&mut self, cx: &mut Context<Self>) {
         match self.app.users() {
             Ok(u) => {
                 // Re-read the selected user so a save never replays stale grants.
@@ -80,7 +135,10 @@ impl Root {
                 }
             }
             Err(e) => {
-                self.show_users = false;
+                if self.page == Page::Users {
+                    self.page = Page::Live;
+                }
+                self.forget_new_password(cx);
                 self.set_status(e.to_string(), true);
             }
         }
@@ -113,14 +171,14 @@ impl Root {
         }
     }
 
-    fn save_user(&mut self) {
+    fn save_user(&mut self, cx: &mut Context<Self>) {
         let Some((user, grants)) = &self.admin.edit else {
             return;
         };
         match self.app.update_user_access(user, grants) {
             Ok(()) => {
                 self.set_status(format!("Saved {}", user.username), false);
-                self.reload_users();
+                self.reload_users(cx);
                 // The signed-in account may have changed its own access.
                 self.refresh_perms();
             }
@@ -188,7 +246,7 @@ impl Root {
                         }
                         root.set_status(format!("Created {}", u.username), false);
                         root.reset_new_grants();
-                        root.reload_users();
+                        root.reload_users(cx);
                         root.select_user(u);
                     }
                     Err(e) => root.set_status(e.to_string(), true),
@@ -418,7 +476,7 @@ impl Root {
             })
             .child(
                 primary("save-user", "Save changes").on_click(cx.listener(|this, _, _, cx| {
-                    this.save_user();
+                    this.save_user(cx);
                     cx.notify();
                 })),
             )

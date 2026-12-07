@@ -27,6 +27,13 @@ pub enum Screen {
     Main,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Live,
+    Users,
+    Audit,
+}
+
 /// A sidebar row that shows its actions without hover.
 #[derive(Clone, PartialEq, Eq)]
 pub enum SidebarRow {
@@ -129,8 +136,8 @@ pub struct Root {
     pub collapsed_groups: HashSet<GroupId>,
     pub selected_row: Option<SidebarRow>,
     pub rec: RecState,
-    pub show_audit: bool,
-    pub show_users: bool,
+    pub page: Page,
+    pub show_recordings: bool,
     pub admin: crate::users::UserAdmin,
     pub audit: Vec<AuditEvent>,
     pub groups: Vec<CameraGroup>,
@@ -274,8 +281,8 @@ impl Root {
             collapsed_groups: HashSet::new(),
             selected_row: None,
             rec: RecState::new(),
-            show_audit: false,
-            show_users: false,
+            page: Page::Live,
+            show_recordings: false,
             admin: crate::users::UserAdmin {
                 users: Vec::new(),
                 edit: None,

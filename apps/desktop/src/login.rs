@@ -452,8 +452,8 @@ impl Root {
         self.layouts.clear();
         self.editor = None;
         self.pending_restore = false;
-        self.show_audit = false;
-        self.show_users = false;
+        self.page = crate::root::Page::Live;
+        self.show_recordings = false;
         self.admin.users.clear();
         self.admin.edit = None;
         self.admin.new_role = vms_domain::Role::Operator;
