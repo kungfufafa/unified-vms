@@ -96,12 +96,13 @@ impl Root {
         window: &mut Window,
     ) -> Open {
         let generation = self.next_gen();
-        self.tiles[idx].wait((ch.id.clone(), ch.name.clone()), generation, window);
+        let want = Want::Live(quality);
+        self.tiles[idx].wait((ch.id.clone(), ch.name.clone()), generation, want, window);
         Open {
             tile: idx,
             generation,
             channel: ch.id.clone(),
-            want: Want::Live(quality),
+            want,
         }
     }
 
@@ -109,7 +110,7 @@ impl Root {
     /// playing until the stream is found.
     pub fn wait_for_playback(&mut self, idx: usize, channel: ChannelId, want: Want) -> Open {
         let generation = self.next_gen();
-        self.tiles[idx].pending = generation;
+        self.tiles[idx].pending = Some((generation, want));
         Open {
             tile: idx,
             generation,
@@ -170,7 +171,7 @@ impl Root {
             && self
                 .tiles
                 .get(open.tile)
-                .is_some_and(|t| t.pending == open.generation)
+                .is_some_and(|t| t.pending == Some((open.generation, open.want)))
     }
 
     /// Starts the tile of `open` with what its lookup found, or says why it can't.
@@ -186,7 +187,7 @@ impl Root {
             return;
         }
         let idx = open.tile;
-        self.tiles[idx].pending = 0;
+        self.tiles[idx].pending = None;
         let ch = self.find_channel(&open.channel);
         let name = ch
             .as_ref()
@@ -248,7 +249,7 @@ impl Root {
             let t = &self.tiles[i];
             if t.quality != Some(StreamQuality::Sub)
                 || t.playback.is_some()
-                || t.pending != 0
+                || t.pending.is_some()
                 || t.main_retry
             {
                 continue;
@@ -608,6 +609,14 @@ impl Root {
     }
 
     pub fn assign_channel(&mut self, ch: &Channel, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .tiles
+            .iter()
+            .position(|tile| tile.channel.as_ref().is_some_and(|(id, _)| *id == ch.id))
+        {
+            self.select_tile(index, window, cx);
+            return;
+        }
         match self.active_view.clone() {
             ActiveView::Group { id, page, locked } => {
                 let Some(mut group) = self.groups.iter().find(|g| g.id == id).cloned() else {
@@ -619,8 +628,7 @@ impl Root {
                     if target_page != page {
                         self.set_group_page(target_page, window, cx);
                     }
-                    self.selected = tile_idx;
-                    cx.notify();
+                    self.select_tile(tile_idx, window, cx);
                     return;
                 }
                 if locked || !self.perms.manage_device {
@@ -645,23 +653,14 @@ impl Root {
                     locate_member(&group.members, &ch.id, self.grid)
                 {
                     self.set_group_page(target_page, window, cx);
-                    self.selected = tile_idx;
+                    self.select_tile(tile_idx, window, cx);
                 }
-                cx.notify();
             }
             ActiveView::Layout { locked: true, .. } => {
-                if let Some(idx) = self
-                    .tiles
-                    .iter()
-                    .position(|t| t.channel.as_ref().is_some_and(|(id, _)| *id == ch.id))
-                {
-                    self.selected = idx;
-                } else {
-                    self.set_status(
-                        "Layout is locked (Fix). Unlock to edit slots, or switch to Free view.",
-                        false,
-                    );
-                }
+                self.set_status(
+                    "Layout is locked (Fix). Unlock to edit slots, or switch to Free view.",
+                    false,
+                );
                 cx.notify();
             }
             ActiveView::Free | ActiveView::Layout { locked: false, .. } => {
@@ -673,9 +672,8 @@ impl Root {
                         .position(|t| t.channel.is_none())
                         .unwrap_or(self.selected)
                 };
-                self.rec.clear_results();
-                self.selected = idx;
                 self.open_live(idx, ch, window, cx);
+                self.select_tile(idx, window, cx);
                 self.persist_view();
             }
         }
@@ -715,7 +713,11 @@ impl Root {
             }
         }
         self.tiles.resize_with(g.cells(), Tile::default);
-        self.selected = self.selected.min(g.cells() - 1);
+        if self.selected >= g.cells() {
+            self.selected = g.cells() - 1;
+            self.show_recordings = false;
+            self.rec.clear_results();
+        }
         let live: Vec<(usize, Channel)> = (0..self.tiles.len())
             .filter(|&i| self.tiles[i].playback.is_none())
             .filter_map(|i| {
@@ -1070,7 +1072,8 @@ impl Root {
             } else {
                 rgb(0x343a46)
             })
-            .on_click(cx.listener(move |this, _, _, cx| this.select_tile(i, cx)))
+            .when(t.channel.is_some(), |d| d.cursor_pointer())
+            .on_click(cx.listener(move |this, _, window, cx| this.select_tile(i, window, cx)))
             .when_some(t.image.clone(), |d, image| {
                 d.child(
                     img(ImageSource::Render(image))
@@ -1181,6 +1184,10 @@ impl Root {
                                                 this.remove_group_tile(i, window, cx);
                                             } else {
                                                 this.tiles[i].clear(window);
+                                                if i == this.selected {
+                                                    this.show_recordings = false;
+                                                    this.rec.clear_results();
+                                                }
                                                 this.persist_view();
                                                 cx.notify();
                                             }

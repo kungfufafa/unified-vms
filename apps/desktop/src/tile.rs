@@ -28,9 +28,9 @@ pub struct Tile {
     pub note: Option<String>,
     /// The sub stream wasn't found and the tile already reopened on the main stream.
     pub main_retry: bool,
-    /// The stream lookup the tile waits for (a [`crate::root::Root::next_gen`] number), 0
-    /// when none. Stopping or clearing the tile drops it, so a late result is ignored.
-    pub pending: u64,
+    /// The generation and kind of the stream lookup the tile waits for. Stopping or
+    /// clearing the tile drops it, so a late result is ignored.
+    pub pending: Option<(u64, Want)>,
     /// The device row already shows that this session's password was refused.
     pub refusal_noted: bool,
     /// The username the session signs in with, to count a refused password under it.
@@ -140,11 +140,17 @@ impl Tile {
 
     /// Stops what the tile shows and waits for the lookup `generation` of `channel`'s stream;
     /// meanwhile the tile shows it connecting.
-    pub fn wait(&mut self, channel: (ChannelId, String), generation: u64, window: &mut Window) {
+    pub fn wait(
+        &mut self,
+        channel: (ChannelId, String),
+        generation: u64,
+        want: Want,
+        window: &mut Window,
+    ) {
         self.stop(window);
         self.channel = Some(channel);
         self.note = None;
-        self.pending = generation;
+        self.pending = Some((generation, want));
     }
 
     pub fn stop(&mut self, window: &mut Window) {
@@ -152,7 +158,7 @@ impl Tile {
             session.stop_in_background();
         }
         self.generation = 0;
-        self.pending = 0;
+        self.pending = None;
         self.playback = None;
         self.refusal_noted = false;
         self.user = None;
@@ -202,7 +208,7 @@ impl Tile {
     /// shows [`LIVE_CHECK_FAILED`] and nothing else opened since).
     pub fn stopped_by_live_check(&self) -> bool {
         self.session.is_none()
-            && self.pending == 0
+            && self.pending.is_none()
             && self.note.as_deref() == Some(LIVE_CHECK_FAILED)
     }
 
@@ -215,7 +221,7 @@ impl Tile {
     /// The state to show: connecting while the tile waits for its stream lookup without a
     /// session of its own.
     pub fn display_state(&self) -> SessionState {
-        if self.session.is_none() && self.pending != 0 {
+        if self.session.is_none() && self.pending.is_some() {
             SessionState::Connecting
         } else {
             self.state()
@@ -254,7 +260,7 @@ mod tests {
     fn a_waiting_tile_shows_connecting() {
         let mut t = Tile::default();
         assert_eq!(t.display_state(), SessionState::Idle);
-        t.pending = 7;
+        t.pending = Some((7, Want::Live(StreamQuality::Main)));
         assert_eq!(t.display_state(), SessionState::Connecting);
     }
 
@@ -292,7 +298,7 @@ mod tests {
         // A tile that opened something else since, or shows another note, isn't one.
         let mut waiting = Tile::default();
         waiting.note = Some(LIVE_CHECK_FAILED.into());
-        waiting.pending = 4;
+        waiting.pending = Some((4, Want::Live(StreamQuality::Main)));
         assert!(!waiting.stopped_by_live_check());
         assert!(!waiting.reopens(both));
         let mut recordings = Tile::default();

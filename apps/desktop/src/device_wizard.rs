@@ -1327,6 +1327,7 @@ impl Root {
             Placement::Replace { grid, slots } => self.apply_slots(grid, &slots, window, cx),
         }
         if let Some(first) = first {
+            self.close_recordings(window, cx);
             self.selected = first;
             self.rec.clear_results();
         }
@@ -1747,6 +1748,9 @@ impl Root {
             {
                 tile.clear(window);
             }
+        }
+        if self.tiles[self.selected].channel.is_none() {
+            self.show_recordings = false;
         }
         if self
             .editor

@@ -290,12 +290,27 @@ impl Root {
 
     fn back_to_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let idx = self.selected;
-        if let Some(ch) = self.tiles[idx]
-            .channel
-            .clone()
-            .and_then(|(id, _)| self.find_channel(&id))
+        let tile = &mut self.tiles[idx];
+        let pending = matches!(tile.pending, Some((_, Want::Play(_) | Want::Resume(_))));
+        let reopen_live = tile.playback.is_some() || (pending && tile.session.is_none());
+        if pending {
+            tile.pending = None;
+        }
+        if reopen_live
+            && let Some(ch) = self.tiles[idx]
+                .channel
+                .as_ref()
+                .and_then(|(id, _)| self.find_channel(id))
         {
             self.open_live(idx, &ch, window, cx);
+        }
+    }
+
+    pub fn close_recordings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_recordings {
+            self.show_recordings = false;
+            self.back_to_live(window, cx);
+            cx.notify();
         }
     }
 
@@ -413,82 +428,99 @@ impl Root {
         })
     }
 
-    pub fn select_tile(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub fn select_tile(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index != self.selected {
+            self.close_recordings(window, cx);
+        }
         let channel = self.tiles[index].channel.as_ref().map(|(id, _)| id);
         if self.rec.channel.as_ref() != channel {
             self.rec.clear_results();
         }
         self.selected = index;
+        self.show_recordings = channel.is_some();
         cx.notify();
     }
 
-    /// On narrow windows the recordings drawer covers some tiles. Keep their cameras
-    /// reachable here by moving through the populated tiles in screen order.
-    fn render_recording_header(&self, overlay: bool, cx: &mut Context<Self>) -> Div {
-        let title = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(heading("Recordings"));
-        if !overlay {
-            return title;
-        }
+    /// On narrow windows the camera list is hidden while the panel is open. The arrows
+    /// move through the populated tiles in screen order.
+    fn render_recording_header(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let populated = |tile: &crate::tile::Tile| tile.channel.is_some();
         let previous = self.tiles[..self.selected].iter().rposition(populated);
         let next = self.tiles[self.selected + 1..]
             .iter()
             .position(populated)
             .map(|i| self.selected + 1 + i);
-        if previous.is_none() && next.is_none() {
-            return title;
-        }
         let step = |id, path, tip, target: Option<usize>| {
             icon_button(id, path, tip)
                 .when(target.is_none(), |d| d.opacity(0.4).cursor_default())
                 .when_some(target, |d, i| {
-                    d.on_click(cx.listener(move |this, _, _, cx| this.select_tile(i, cx)))
+                    d.on_click(
+                        cx.listener(move |this, _, window, cx| this.select_tile(i, window, cx)),
+                    )
                 })
         };
-        title.child(
-            segmented()
-                .child(step(
-                    "recording-prev-camera",
-                    crate::assets::ICON_CHEVRON_LEFT,
-                    "Previous camera on the grid",
-                    previous,
-                ))
-                .child(step(
-                    "recording-next-camera",
-                    crate::assets::ICON_CHEVRON_RIGHT,
-                    "Next camera on the grid",
-                    next,
-                )),
-        )
+        div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(4.))
+            .px(px(12.))
+            .py(px(6.))
+            .border_b_1()
+            .border_color(hairline())
+            .child(heading("Recordings"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .when(compact && (previous.is_some() || next.is_some()), |d| {
+                        d.child(
+                            segmented()
+                                .child(step(
+                                    "recording-prev-camera",
+                                    crate::assets::ICON_CHEVRON_LEFT,
+                                    "Previous camera on the grid",
+                                    previous,
+                                ))
+                                .child(step(
+                                    "recording-next-camera",
+                                    crate::assets::ICON_CHEVRON_RIGHT,
+                                    "Next camera on the grid",
+                                    next,
+                                )),
+                        )
+                    })
+                    .child(
+                        icon_button(
+                            "close-recordings",
+                            crate::assets::ICON_X,
+                            "Close recordings",
+                        )
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.close_recordings(window, cx)),
+                        ),
+                    ),
+            )
     }
 
-    pub fn render_recordings(&self, overlay: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = div()
-            .id("right")
-            .w(px(320.))
-            .max_w_full()
-            .flex_none()
-            .h_full()
+    pub fn render_recordings(&self, compact: bool, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.show_recordings {
+            return None;
+        }
+        let tile = &self.tiles[self.selected];
+        let (cid, name) = tile.channel.clone()?;
+        let content = div()
+            .id("recordings-content")
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap(px(16.))
             .p(px(16.))
-            .bg(rgb(colors().card))
-            .border_l_1()
-            .border_color(hairline())
-            .overflow_y_scroll()
-            .when(overlay, |d| d.absolute().top_0().right_0().occlude());
-        let tile = &self.tiles[self.selected];
-        let header = self.render_recording_header(overlay, cx);
-        let Some((cid, name)) = tile.channel.clone() else {
-            return panel.child(header).child(hint(
-                "Select a tile that shows a camera to search its recordings",
-            ));
-        };
+            .overflow_y_scroll();
         let searchable = self.can_search_recordings(&cid);
         // The device refused its saved password (or video found Basic sign-in): it isn't sent
         // until a connection check passes or it changes, and the panel says why.
@@ -621,13 +653,12 @@ impl Root {
                             }),
                         ))
                 });
-        panel
+        let content = content
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(header)
                     .child(
                         div()
                             .truncate()
@@ -645,6 +676,7 @@ impl Root {
                 d.child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(8.))
@@ -707,6 +739,7 @@ impl Root {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(8.))
@@ -800,7 +833,21 @@ impl Root {
                                 })
                         })),
                 )
-            })
+            });
+        Some(
+            div()
+                .w(px(320.))
+                .max_w(relative(0.5))
+                .flex_none()
+                .h_full()
+                .flex()
+                .flex_col()
+                .bg(rgb(colors().card))
+                .border_l_1()
+                .border_color(hairline())
+                .child(self.render_recording_header(compact, cx))
+                .child(content),
+        )
     }
 }
 

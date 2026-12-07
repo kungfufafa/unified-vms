@@ -15,8 +15,8 @@ const TZ_MAX_W: f32 = 112.;
 
 /// Below this height the sidebar scrolls as a whole to make room for the camera list.
 const SHORT_WINDOW_HEIGHT: f32 = 440.;
-/// Keep at least roughly 500 pixels of grid width beside the docked recordings panel.
-const RECORDINGS_DOCK_WIDTH: f32 = 1080.;
+/// Below this width, give the grid the camera list's space while Recordings is open.
+const RECORDINGS_COMPACT_WIDTH: f32 = 1080.;
 
 /// Checks a device with its saved password. A wrong password also returns the username it
 /// was refused for, to count it. Talks to the device and the password store: call it off the
@@ -136,10 +136,11 @@ impl Root {
                     "Live view",
                     Page::Live,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     if this.page == Page::Users {
                         this.forget_new_password(cx);
                     }
+                    this.close_recordings(window, cx);
                     this.page = Page::Live;
                     cx.notify();
                 })),
@@ -194,6 +195,9 @@ impl Root {
 
     fn render_live(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cameras = self.has_cameras();
+        let compact = window.viewport_size().width < px(RECORDINGS_COMPACT_WIDTH);
+        let recordings = self.render_recordings(compact, cx);
+        let show_sidebar = !compact || recordings.is_none();
         let grid_icon = |g: GridSize| match g {
             GridSize::One => (crate::assets::ICON_GRID_1, "1×1 (1 camera)"),
             GridSize::Four => (crate::assets::ICON_GRID_4, "2×2 (4 cameras)"),
@@ -234,19 +238,7 @@ impl Root {
                         colors().muted
                     })))
                     .on_click(cx.listener(move |this, _, window, cx| this.set_grid(g, window, cx)))
-            })))
-            .child(
-                icon_toggle(
-                    "toggle-recordings",
-                    crate::assets::ICON_PLAY,
-                    "Recordings",
-                    self.show_recordings,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.show_recordings = !this.show_recordings;
-                    cx.notify();
-                })),
-            );
+            })));
         let center = if self.devices.is_empty() {
             self.render_empty(cx).into_any_element()
         } else {
@@ -255,7 +247,14 @@ impl Root {
         div()
             .size_full()
             .flex()
-            .child(self.render_sidebar(window.viewport_size().height < px(SHORT_WINDOW_HEIGHT), cx))
+            .when(show_sidebar, |d| {
+                d.child(
+                    self.render_sidebar(
+                        window.viewport_size().height < px(SHORT_WINDOW_HEIGHT),
+                        cx,
+                    ),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -263,7 +262,7 @@ impl Root {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .border_l_1()
+                    .when(show_sidebar, |d| d.border_l_1())
                     .border_color(hairline())
                     .bg(rgb(colors().card))
                     .overflow_hidden()
@@ -272,15 +271,9 @@ impl Root {
                         div()
                             .flex_1()
                             .min_h_0()
-                            .relative()
                             .flex()
                             .child(center)
-                            .when(cameras && self.show_recordings, |d| {
-                                d.child(self.render_recordings(
-                                    window.viewport_size().width < px(RECORDINGS_DOCK_WIDTH),
-                                    cx,
-                                ))
-                            }),
+                            .children(recordings),
                     ),
             )
     }

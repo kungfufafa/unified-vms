@@ -90,6 +90,7 @@ impl Root {
         for t in &mut self.tiles {
             t.clear(window);
         }
+        self.show_recordings = false;
         self.rec.clear_results();
         self.selected = 0;
         self.set_grid(grid, window, cx);
