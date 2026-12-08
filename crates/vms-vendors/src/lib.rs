@@ -13,6 +13,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod auth;
+mod cloud;
 mod dahua;
 mod ezviz;
 mod generic;
@@ -368,6 +369,9 @@ pub trait VendorAdapter: Send + Sync {
 
 pub fn adapter_for(vendor: Vendor) -> Arc<dyn VendorAdapter> {
     match vendor {
+        Vendor::EzvizCloud | Vendor::HikConnect | Vendor::DahuaEasy4ip | Vendor::Imou => {
+            Arc::new(cloud::CloudAdapter(vendor))
+        }
         Vendor::Dahua => Arc::new(DahuaAdapter),
         Vendor::Hikvision => Arc::new(HikvisionAdapter),
         Vendor::Ezviz => Arc::new(EzvizAdapter),

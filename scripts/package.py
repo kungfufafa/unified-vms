@@ -23,7 +23,7 @@ APP = "unified-vms"
 
 # GStreamer plugins reached by the live (uridecodebin), playback and export pipelines.
 WINDOWS_PLUGINS = [
-    "app", "autodetect", "codectimestamper", "coreelements", "d3d11", "d3d12", "isomp4",
+    "hls", "curl", "mpegtsdemux", "audioparsers", "app", "autodetect", "codectimestamper", "coreelements", "d3d11", "d3d12", "isomp4",
     "libav", "nvcodec", "openh264", "pbtypes", "playback", "rtp", "rtpmanager", "rtsp",
     "tcp", "typefindfunctions", "udp", "videoconvertscale", "videofilter", "videoparsersbad",
     "videorate",

@@ -13,13 +13,14 @@ use crate::organize::grid_for;
 use crate::root::DeviceHealth;
 
 /// Brands the wizard offers, with what each covers (welcome card and Brand step).
-pub const BRANDS: [(Vendor, &str); 3] = [
+pub const BRANDS: [(Vendor, &str); 4] = [
     (
         Vendor::Hikvision,
         "Cameras, NVRs and DVRs · also HiLook and HiWatch",
     ),
     (Vendor::Dahua, "Cameras, NVRs and XVRs"),
     (Vendor::Ezviz, "Wi-Fi cameras on this network"),
+    (Vendor::Imou, "Add a camera by serial number or label QR"),
 ];
 
 /// The username every EZVIZ camera uses for local video.
@@ -319,6 +320,9 @@ pub fn lockout_line(vendor: Vendor) -> &'static str {
         }
         Vendor::Ezviz => {
             "If you're sure the code is right, this computer may be locked out. Wait 30 minutes."
+        }
+        Vendor::HikConnect | Vendor::EzvizCloud | Vendor::DahuaEasy4ip | Vendor::Imou => {
+            "Check the access token and its device permissions."
         }
         Vendor::Hikvision | Vendor::GenericRtsp => {
             "If you're sure the password is right, this computer may be locked out. Wait 30 \
@@ -844,6 +848,27 @@ pub fn connect_copy(vendor: Vendor) -> ConnectCopy {
                             recorder's password",
             footnote: None,
         },
+        Vendor::HikConnect | Vendor::EzvizCloud | Vendor::DahuaEasy4ip | Vendor::Imou => {
+            ConnectCopy {
+                title: "Connect by serial number",
+                help: Some(match vendor {
+                    Vendor::HikConnect => {
+                        "Add the recorder or camera to your Hik-Connect Team first. Use its regional API domain and Team access token."
+                    }
+                    Vendor::DahuaEasy4ip | Vendor::Imou => {
+                        "For Easy4IP devices enrolled with Imou Open Platform. Enable HTTPS live streaming for the channels in your project. Configure the project signing credentials on this computer."
+                    }
+                    _ => {
+                        "Use an EZVIZ Open Platform token with permission to view this device and its regional API domain."
+                    }
+                }),
+                placeholder: "Serial number on the device",
+                address_hint: None,
+                password_label: "Cloud access token",
+                password_hint: "Saved in the system password store. Replace the token here when it expires.",
+                footnote: None,
+            }
+        }
         Vendor::GenericRtsp => ConnectCopy {
             title: "Connect to a device",
             help: None,

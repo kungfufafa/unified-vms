@@ -1,6 +1,6 @@
 # Unified VMS
 
-A desktop video management system for Hikvision, Dahua and EZVIZ cameras, NVRs and DVRs across
+A desktop video management system for Hikvision, Dahua, EZVIZ and Imou cameras, NVRs and DVRs across
 several sites. It shows live video, searches and plays recordings on Hikvision and Dahua recorders,
 and exports clips as MP4. Built in Rust with GPUI, GStreamer and SQLite.
 
@@ -36,7 +36,7 @@ pushing a `v*` tag, which runs `.github/workflows/release.yml`.
 2. Have the device's IP address and password ready. For EZVIZ, the password is the verification code:
    the 6 capital letters on the camera label.
 3. On "Add your first recorder or camera", pick the brand: Hikvision (also HiLook and HiWatch), Dahua
-   or EZVIZ. Later devices are added with **Add device** at the bottom of the sidebar.
+   or EZVIZ for a local connection, or Imou to connect by serial number. Later devices are added with **Add device** at the bottom of the sidebar.
 4. Enter the address and password and click **Connect**. The app tests the device before it saves
    anything: the web API (Hikvision and Dahua) and the video port. Ports other than the defaults go
    under **Advanced**.
@@ -50,6 +50,18 @@ pushing a `v*` tag, which runs `.github/workflows/release.yml`.
 | Web port | 80, or 443 with **Use HTTPS**; not 8000 (SDK port) | 80, or 443 with **Use HTTPS**; not 37777 or 37778 (SDK ports) | None |
 | Video port (RTSP) | 554 | 554 | 554 |
 | On the device | Activated; web and RTSP authentication set to digest | Initialized; CGI on under Network › Basic services; Extra stream 1 on for the sub stream | RTSP turned on through LAN Live View in the EZVIZ app; Video encryption off |
+
+### Connect by serial number
+
+Choose **Add device**, pick the brand and select **Connect by serial number**. Choosing **Imou** opens the serial number form directly. Choose **Scan QR from photo…** to fill the SN from a label photo, or enter it manually. JPEG, PNG and WebP are supported, plus HEIC on macOS. Check the serial, then enter the regional API domain and a vendor-issued cloud access token. The wizard lists the channels available to that account. Opening a tile requests a fresh HTTPS live stream. Use **Edit connection** to replace an expired token.
+
+| Brand | Cloud setup for live view |
+|---|---|
+| Hikvision | Enroll the device in [Hik-Connect Team](https://tpp.hikvision.com/products/HC-Integration). Use the regional `areaDomain` and `accessToken` returned by the Team OpenAPI. The channel must allow HLS. |
+| EZVIZ | Use the regional domain and an [EZVIZ Open Platform](https://open.ys7.com/help/en/534) access token authorized for that device and HLS live view. |
+| Dahua Easy4IP and Imou | Supported for devices enrolled with Easy4IP/Imou Open Platform. Enable an HTTPS live broadcast for each channel in the project. Supply the project's `VMS_IMOU_APP_ID` and `VMS_IMOU_APP_SECRET` in the environment of the trusted computer running Unified VMS, then enter its administrator access token in the wizard. [Imou live stream setup](https://open.imoulife.com/book/05-api/06.live/08.getLiveStreamInfo.html). DMSS-only devices need a separate DoLynk integration. |
+
+The token goes in the operating system's password store. Cloud connections support live video. Recording search, playback and export use supported local device connections. Select a camera with recording support in the live grid to open its single-camera view and recording controls. Choose **Back to live** to return to the same grid.
 
 Wrong passwords can lock you out. Hikvision devices block this computer after a few wrong passwords
 (5 on many models), usually for 30 minutes, and wrong tries in the device's web page count too.
@@ -78,9 +90,8 @@ Leave **Use HTTPS** off unless the device has a certificate from a public certif
 app doesn't use the operating system's certificate store, and self-signed device certificates fail.
 
 Each device row in the sidebar has **Check connection**, **Edit connection** and **Remove device**.
-Sites have **Edit site**, and **Remove site** once they have no devices. EZVIZ cameras are live view
-only: recordings on the memory card are only reachable through the EZVIZ cloud, which the app doesn't
-use. Details per brand, the ports, the required device settings and the error messages are in
+Sites have **Edit site**, and **Remove site** once they have no devices. EZVIZ connections support live view.
+Details per brand, the ports, the required device settings and the error messages are in
 [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
 
 ## Move a setup to another computer

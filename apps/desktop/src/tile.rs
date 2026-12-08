@@ -106,6 +106,9 @@ pub fn store_failed(lookup: &Lookup) -> bool {
 }
 
 pub fn media_source(d: StreamDescriptor) -> MediaSource {
+    if d.uri.starts_with("https://") {
+        return MediaSource::Uri(d.uri);
+    }
     MediaSource::Rtsp {
         uri: d.uri,
         username: d.username,

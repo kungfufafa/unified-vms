@@ -9,18 +9,42 @@ pub enum Vendor {
     Dahua,
     Hikvision,
     Ezviz,
+    HikConnect,
+    DahuaEasy4ip,
+    Imou,
+    EzvizCloud,
     /// Manually configured RTSP source; fallback when vendor discovery fails (PRD §4.4).
     GenericRtsp,
 }
 
 impl Vendor {
-    pub const ALL: [Vendor; 4] = [Self::Dahua, Self::Hikvision, Self::Ezviz, Self::GenericRtsp];
+    pub const ALL: [Vendor; 8] = [
+        Self::Dahua,
+        Self::Hikvision,
+        Self::Ezviz,
+        Self::GenericRtsp,
+        Self::HikConnect,
+        Self::DahuaEasy4ip,
+        Self::Imou,
+        Self::EzvizCloud,
+    ];
+
+    pub fn uses_serial(self) -> bool {
+        matches!(
+            self,
+            Self::HikConnect | Self::DahuaEasy4ip | Self::Imou | Self::EzvizCloud
+        )
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Dahua => "dahua",
             Self::Hikvision => "hikvision",
             Self::Ezviz => "ezviz",
+            Self::HikConnect => "hik_connect",
+            Self::EzvizCloud => "ezviz_cloud",
+            Self::DahuaEasy4ip => "dahua_easy4ip",
+            Self::Imou => "imou",
             Self::GenericRtsp => "generic_rtsp",
         }
     }
@@ -30,6 +54,10 @@ impl Vendor {
             Self::Dahua => "Dahua",
             Self::Hikvision => "Hikvision",
             Self::Ezviz => "EZVIZ",
+            Self::HikConnect => "Hik-Connect Team",
+            Self::EzvizCloud => "EZVIZ Cloud",
+            Self::DahuaEasy4ip => "Dahua Easy4IP",
+            Self::Imou => "Imou",
             Self::GenericRtsp => "Generic RTSP",
         }
     }
@@ -161,7 +189,7 @@ pub struct Device {
     pub name: String,
     pub vendor: Vendor,
     pub kind: DeviceKind,
-    /// Hostname or IP only — never `user:pass@host`.
+    /// Local hostname/IP, or the device serial for cloud connections. Contains no credentials.
     pub host: String,
     pub http_port: u16,
     pub rtsp_port: u16,
@@ -207,7 +235,11 @@ impl Device {
 
     pub fn validate(&self) -> VmsResult<()> {
         require_name("device name", &self.name)?;
-        validate_host(&self.host)?;
+        if self.vendor.uses_serial() {
+            validate_device_serial(&self.host)?;
+        } else {
+            validate_host(&self.host)?;
+        }
         if self.http_port == 0 || self.rtsp_port == 0 {
             return Err(VmsError::Validation(
                 "ports must be between 1 and 65535".into(),
@@ -218,6 +250,22 @@ impl Device {
         }
         Ok(())
     }
+}
+
+/// Serial numbers entered in cloud mode are identifiers on the vendor platform.
+pub fn validate_device_serial(serial: &str) -> VmsResult<()> {
+    if serial.is_empty()
+        || serial.len() > 50
+        || !serial
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(VmsError::Validation(
+            "Enter the serial number from the device label (up to 50 letters, digits or hyphens)"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Longest host accepted: the longest DNS name.

@@ -15,7 +15,7 @@ const TZ_MAX_W: f32 = 112.;
 
 /// Below this height the sidebar scrolls as a whole to make room for the camera list.
 const SHORT_WINDOW_HEIGHT: f32 = 440.;
-/// Below this width, give the grid the camera list's space while Recordings is open.
+/// Below this width, stack the recording controls beneath the focused camera.
 const RECORDINGS_COMPACT_WIDTH: f32 = 1080.;
 
 /// Checks a device with its saved password. A wrong password also returns the username it
@@ -196,8 +196,21 @@ impl Root {
     fn render_live(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cameras = self.has_cameras();
         let compact = window.viewport_size().width < px(RECORDINGS_COMPACT_WIDTH);
-        let recordings = self.render_recordings(compact, cx);
-        let show_sidebar = !compact || recordings.is_none();
+        if let Some(recordings) = self.render_recordings(compact, cx) {
+            return div()
+                .size_full()
+                .flex()
+                .when(compact, |d| d.flex_col())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex()
+                        .child(self.render_tile(self.selected, &[], false, cx)),
+                )
+                .child(recordings);
+        }
         let grid_icon = |g: GridSize| match g {
             GridSize::One => (crate::assets::ICON_GRID_1, "1×1 (1 camera)"),
             GridSize::Four => (crate::assets::ICON_GRID_4, "2×2 (4 cameras)"),
@@ -247,14 +260,7 @@ impl Root {
         div()
             .size_full()
             .flex()
-            .when(show_sidebar, |d| {
-                d.child(
-                    self.render_sidebar(
-                        window.viewport_size().height < px(SHORT_WINDOW_HEIGHT),
-                        cx,
-                    ),
-                )
-            })
+            .child(self.render_sidebar(window.viewport_size().height < px(SHORT_WINDOW_HEIGHT), cx))
             .child(
                 div()
                     .flex_1()
@@ -262,19 +268,12 @@ impl Root {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .when(show_sidebar, |d| d.border_l_1())
+                    .border_l_1()
                     .border_color(hairline())
                     .bg(rgb(colors().card))
                     .overflow_hidden()
                     .when(cameras, |d| d.child(top))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .flex()
-                            .child(center)
-                            .children(recordings),
-                    ),
+                    .child(div().flex_1().min_h_0().flex().child(center)),
             )
     }
 
@@ -313,7 +312,7 @@ impl Root {
                                 .font_weight(FontWeight::MEDIUM)
                                 .child("Add your first recorder or camera"),
                         )
-                        .child(hint("You need the device's IP address and password")),
+                        .child(hint("Choose your camera or recorder brand")),
                 )
                 .children(self.secrets_notice())
                 .child(div().flex().flex_col().gap(px(8.)).children(BRANDS.map(
@@ -1069,8 +1068,10 @@ impl Root {
             CheckOutcome::Lifted if current => {
                 // vms-application lifted every refusal at the device's video address.
                 self.refusals.lift(&device.id);
-                self.refusals
-                    .lift_address(&self.devices, &device.host, device.rtsp_port);
+                if !device.vendor.uses_serial() {
+                    self.refusals
+                        .lift_address(&self.devices, &device.host, device.rtsp_port);
+                }
             }
             CheckOutcome::Lifted | CheckOutcome::Unchanged => {}
         }

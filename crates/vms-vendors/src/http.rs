@@ -30,7 +30,7 @@ pub struct HttpResponse {
 /// Blocking client for device web APIs; see the module documentation for how sign-in and
 /// failures are handled.
 pub struct HttpClient {
-    agent: ureq::Agent,
+    pub(crate) agent: ureq::Agent,
     timeout: Duration,
 }
 

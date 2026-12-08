@@ -34,22 +34,26 @@ pub fn state_color(s: &SessionState) -> u32 {
     }
 }
 
-impl Root {
-    pub fn live_config(&self) -> LiveConfig {
-        let (w, h, fps) = match self.grid {
-            GridSize::One => (1920, 1080, 25),
-            GridSize::Four => (960, 540, 15),
-            GridSize::Nine => (640, 360, 12),
-            GridSize::Sixteen => (480, 270, 10),
-        };
-        LiveConfig {
-            max_width: w,
-            max_height: h,
-            max_fps: Some(fps),
-            ..LiveConfig::default()
-        }
+fn stream_config(grid: GridSize, want: Want) -> LiveConfig {
+    let size = match want {
+        Want::Live(_) => grid,
+        Want::Play(_) | Want::Resume(_) => GridSize::One,
+    };
+    let (w, h, fps) = match size {
+        GridSize::One => (1920, 1080, 25),
+        GridSize::Four => (960, 540, 15),
+        GridSize::Nine => (640, 360, 12),
+        GridSize::Sixteen => (480, 270, 10),
+    };
+    LiveConfig {
+        max_width: w,
+        max_height: h,
+        max_fps: Some(fps),
+        ..LiveConfig::default()
     }
+}
 
+impl Root {
     /// Single view uses the main stream; multi-tile grids prefer the sub-stream (PRD §4.6).
     fn live_quality(&self) -> StreamQuality {
         if self.grid == GridSize::One {
@@ -202,7 +206,7 @@ impl Root {
                 {
                     self.rec.mark = Some(range.start);
                 }
-                let cfg = self.live_config();
+                let cfg = stream_config(self.grid, want);
                 self.tiles[idx].start(label, d, cfg, window);
             }
             // Recordings can't play: the tile keeps what it shows.
@@ -620,11 +624,11 @@ impl Root {
             let shows_camera =
                 |tile: &Tile| tile.channel.as_ref().is_some_and(|(id, _)| *id == ch.id);
             if shows_camera(&self.tiles[self.selected]) {
-                self.select_tile(self.selected, window, cx);
+                self.open_recordings(self.selected, window, cx);
                 return;
             }
             if let Some(index) = self.tiles.iter().position(shows_camera) {
-                self.select_tile(index, window, cx);
+                self.open_recordings(index, window, cx);
                 return;
             }
         }
@@ -639,7 +643,7 @@ impl Root {
                     if target_page != page {
                         self.set_group_page(target_page, window, cx);
                     }
-                    self.select_tile(tile_idx, window, cx);
+                    self.open_recordings(tile_idx, window, cx);
                     return;
                 }
                 if locked || !self.perms.manage_device {
@@ -970,7 +974,7 @@ impl Root {
                     .overflow_hidden()
                     .flex()
                     .gap(px(2.))
-                    .children((0..cols).map(|c| self.render_tile(r * cols + c, &shared, cx)))
+                    .children((0..cols).map(|c| self.render_tile(r * cols + c, &shared, true, cx)))
             }));
         div()
             .flex_1()
@@ -1030,7 +1034,13 @@ impl Root {
         }
     }
 
-    fn render_tile(&self, i: usize, shared: &[&str], cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_tile(
+        &self,
+        i: usize,
+        shared: &[&str],
+        in_grid: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = &self.tiles[i];
         let state = t.display_state();
         let selected = i == self.selected;
@@ -1077,14 +1087,18 @@ impl Root {
             .overflow_hidden()
             .rounded(px(2.))
             .bg(rgb(VIDEO_BG))
-            .border_1()
-            .border_color(if selected {
-                rgb(colors().accent_ink)
-            } else {
-                rgb(0x343a46)
+            .when(in_grid, |d| {
+                d.border_1()
+                    .border_color(if selected {
+                        rgb(colors().accent_ink)
+                    } else {
+                        rgb(0x343a46)
+                    })
+                    .when(t.channel.is_some(), |d| d.cursor_pointer())
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.open_recordings(i, window, cx)),
+                    )
             })
-            .when(t.channel.is_some(), |d| d.cursor_pointer())
-            .on_click(cx.listener(move |this, _, window, cx| this.select_tile(i, window, cx)))
             .when_some(t.image.clone(), |d, image| {
                 d.child(
                     img(ImageSource::Render(image))
@@ -1137,7 +1151,7 @@ impl Root {
                                 .child(s),
                         )
                     })
-                    .when(!locked, |d| {
+                    .when(in_grid && !locked, |d| {
                         d.child(
                             div()
                                 .absolute()
@@ -1233,5 +1247,32 @@ impl Root {
                 ),
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GridSize, StreamQuality, Want, stream_config};
+    use chrono::{Duration, Utc};
+    use vms_domain::TimeRange;
+
+    #[test]
+    fn opening_and_resuming_recordings_use_single_camera_dimensions_in_every_grid() {
+        let start = Utc::now();
+        let range = TimeRange::new(start, start + Duration::minutes(1)).unwrap();
+        for grid in GridSize::ALL {
+            for want in [Want::Play(range), Want::Resume(range)] {
+                let config = stream_config(grid, want);
+                assert_eq!(
+                    (config.max_width, config.max_height, config.max_fps),
+                    (1920, 1080, Some(25))
+                );
+            }
+        }
+        let config = stream_config(GridSize::Sixteen, Want::Live(StreamQuality::Sub));
+        assert_eq!(
+            (config.max_width, config.max_height, config.max_fps),
+            (480, 270, Some(10))
+        );
     }
 }

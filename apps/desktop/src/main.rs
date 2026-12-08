@@ -10,6 +10,7 @@ mod device_rules;
 mod device_wizard;
 mod dialog;
 mod grid;
+mod label_qr;
 mod location_rules;
 mod login;
 mod organize;

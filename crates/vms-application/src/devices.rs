@@ -721,7 +721,9 @@ fn same_address(a: &Device, b: &Device) -> bool {
 /// camera), or answerable only with Basic (video's pre-check finds that again without
 /// sending the password).
 fn lift_rejections(device: &Device) {
-    vms_media::clear_rejections(&device.host, device.rtsp_port);
+    if !device.vendor.uses_serial() {
+        vms_media::clear_rejections(&device.host, device.rtsp_port);
+    }
 }
 
 /// A probe of `device` with `credential` passed: video learns what it proved. The stream the

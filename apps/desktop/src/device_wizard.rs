@@ -127,6 +127,7 @@ pub struct DeviceWizard {
     pub test: TestState,
     /// A save runs with this number; the dialog can't be dismissed meanwhile.
     pub saving: Option<u64>,
+    photo_scan: Option<u64>,
     pub site_choice: Option<SiteChoice>,
     pub show_on_grid: bool,
     errors: HashMap<Field, SharedString>,
@@ -212,8 +213,19 @@ enum SaveError {
     Form(SharedString, SharedString),
 }
 
+fn default_account(vendor: Vendor) -> &'static str {
+    match vendor {
+        Vendor::HikConnect => "isgp-team.hikcentralconnect.com",
+        Vendor::DahuaEasy4ip | Vendor::Imou => "openapi-sg.easy4ip.com",
+        Vendor::EzvizCloud => "isgpopen.ezvizlife.com",
+        _ => EZVIZ_USER,
+    }
+}
+
 fn keep_placeholder(vendor: Vendor) -> &'static str {
-    if vendor == Vendor::Ezviz {
+    if vendor.uses_serial() {
+        "Leave empty to keep the saved token"
+    } else if vendor == Vendor::Ezviz {
         "Leave empty to keep the saved code"
     } else {
         "Leave empty to keep the saved password"
@@ -241,12 +253,12 @@ impl DeviceWizard {
         let user_text = if has_password && vendor != Vendor::Ezviz {
             ""
         } else {
-            EZVIZ_USER
+            default_account(vendor)
         };
         let host = input(cx, connect_copy(vendor).placeholder, false, &base.host);
         let http_port = input(cx, "80", false, &base.http_port.to_string());
         let rtsp_port = input(cx, "554", false, &base.rtsp_port.to_string());
-        let user = input(cx, EZVIZ_USER, false, user_text);
+        let user = input(cx, default_account(vendor), false, user_text);
         let pass = input(
             cx,
             if has_password {
@@ -290,6 +302,7 @@ impl DeviceWizard {
             advanced_open: false,
             test: TestState::Idle,
             saving: None,
+            photo_scan: None,
             show_on_grid: true,
             errors: HashMap::new(),
             error: None,
@@ -322,7 +335,7 @@ impl DeviceWizard {
                 order.push(self.user.focus_handle(cx));
             }
             order.push(self.pass.focus_handle(cx));
-            if self.advanced_open {
+            if self.advanced_open && !self.base.vendor.uses_serial() {
                 if !self.ezviz() {
                     order.push(self.http_port.focus_handle(cx));
                 }
@@ -363,6 +376,9 @@ impl DeviceWizard {
     /// Cleans the address field as typed (scheme, credentials, path) and moves a port typed
     /// with it into its port field, opening Advanced to show it.
     fn normalize(&mut self, cx: &mut Context<Root>) {
+        if self.base.vendor.uses_serial() {
+            return;
+        }
         let typed = self.host.read(cx).text();
         let Ok(address) = normalize_address(&typed) else {
             return;
@@ -387,21 +403,32 @@ impl DeviceWizard {
     fn values(&self, cx: &App) -> Result<FormValues, Vec<(Field, SharedString)>> {
         let ezviz = self.ezviz();
         let mut errors: Vec<(Field, SharedString)> = Vec::new();
-        let host = match normalize_address(&self.host.read(cx).text()) {
-            Ok(address) if address.port.is_none() => match validate_host(&address.host) {
-                Ok(()) => Some(address.host),
+        let host = if self.base.vendor.uses_serial() {
+            let serial = self.host.read(cx).text().trim().to_string();
+            match vms_domain::validate_device_serial(&serial) {
+                Ok(()) => Some(serial),
                 Err(e) => {
                     errors.push((Field::Host, message(&e).into()));
                     None
                 }
-            },
-            Ok(_) | Err(AddressError::BadPort) => {
-                errors.push((Field::Host, PORT_RANGE.into()));
-                None
             }
-            Err(AddressError::Empty) => {
-                errors.push((Field::Host, "Enter the IP address".into()));
-                None
+        } else {
+            match normalize_address(&self.host.read(cx).text()) {
+                Ok(address) if address.port.is_none() => match validate_host(&address.host) {
+                    Ok(()) => Some(address.host),
+                    Err(e) => {
+                        errors.push((Field::Host, message(&e).into()));
+                        None
+                    }
+                },
+                Ok(_) | Err(AddressError::BadPort) => {
+                    errors.push((Field::Host, PORT_RANGE.into()));
+                    None
+                }
+                Err(AddressError::Empty) => {
+                    errors.push((Field::Host, "Enter the IP address".into()));
+                    None
+                }
             }
         };
         let mut port = |input: &Entity<TextInput>, field: Field| {
@@ -458,11 +485,21 @@ impl DeviceWizard {
         match self.mode {
             WizardMode::Add => {
                 if !ezviz && self.user.read(cx).text().trim().is_empty() {
-                    errors.push((Field::User, "Enter the username".into()));
+                    errors.push((
+                        Field::User,
+                        if self.base.vendor.uses_serial() {
+                            "Enter the regional API domain"
+                        } else {
+                            "Enter the username"
+                        }
+                        .into(),
+                    ));
                 }
                 let typed = self.pass.read(cx).text();
                 if (if ezviz { ezviz_code(&typed) } else { typed }).is_empty() {
-                    let text = if ezviz {
+                    let text = if self.base.vendor.uses_serial() {
+                        "Enter the cloud access token"
+                    } else if ezviz {
                         "Enter the verification code"
                     } else {
                         "Enter the password"
@@ -818,6 +855,7 @@ impl Root {
         w.error = None;
         w.stale = false;
         match field {
+            Field::Host => w.photo_scan = None,
             Field::User => {
                 w.user_edited = true;
                 w.blocked = false;
@@ -828,12 +866,99 @@ impl Root {
         cx.notify();
     }
 
+    fn choose_label_photo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker_open {
+            return;
+        }
+        let generation = self.next_gen();
+        let Some(Dialog::Device(w)) = &mut self.dialog else {
+            return;
+        };
+        let vendor = w.base.vendor;
+        if !vendor.uses_serial()
+            || w.step != Step::Connect
+            || w.running()
+            || w.saving.is_some()
+            || w.photo_scan.is_some()
+        {
+            return;
+        }
+        w.photo_scan = Some(generation);
+        self.picker_open = true;
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose label photo".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = picker.await;
+            let current = this.update(cx, |root, cx| {
+                root.picker_open = false;
+                cx.notify();
+                matches!(&root.dialog, Some(Dialog::Device(w)) if w.photo_scan == Some(generation))
+            });
+            if !matches!(current, Ok(true)) {
+                return;
+            }
+            let result = match answer {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                    cx.background_executor()
+                        .spawn(async move { crate::label_qr::scan(&paths[0], vendor).map(Some) })
+                        .await
+                }
+                Ok(Err(_)) => Err("Couldn't open the photo picker. Try again."),
+                _ => Ok(None),
+            };
+            let _ = this.update_in(cx, |root, _, cx| {
+                let Some(Dialog::Device(w)) = &mut root.dialog else {
+                    return;
+                };
+                if w.photo_scan != Some(generation) {
+                    return;
+                }
+                w.photo_scan = None;
+                if w.step == Step::Connect
+                    && w.base.vendor == vendor
+                    && !w.running()
+                    && w.saving.is_none()
+                {
+                    match result {
+                        Ok(Some(sn)) => {
+                            w.host.update(cx, |field, cx| field.set_text(sn, cx));
+                            w.errors.remove(&Field::Host);
+                            w.error = None;
+                            w.test = TestState::Idle;
+                            w.stale = false;
+                        }
+                        Err(msg) => {
+                            w.errors.insert(Field::Host, msg.into());
+                        }
+                        Ok(None) => {}
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn choose_brand(&mut self, vendor: Vendor, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Dialog::Device(w)) = &mut self.dialog else {
             return;
         };
         let w = w.as_mut();
+        w.photo_scan = None;
         if w.base.vendor != vendor {
+            if vendor.uses_serial() || w.base.vendor.uses_serial() {
+                w.advanced_open = false;
+                w.host.update(cx, |t, cx| t.set_text(String::new(), cx));
+                w.pass.update(cx, |t, cx| t.set_text(String::new(), cx));
+                let account = default_account(vendor);
+                w.user
+                    .update(cx, |t, cx| t.set_text(account.to_owned(), cx));
+            }
             w.base.vendor = vendor;
             w.base.name = vendor.label().to_string();
             w.host.update(cx, |t, cx| {
@@ -863,6 +988,7 @@ impl Root {
         if w.mode != WizardMode::Add || w.saving.is_some() {
             return;
         }
+        w.photo_scan = None;
         w.step = match w.step {
             Step::Review => Step::Connect,
             Step::Connect | Step::Brand => Step::Brand,
@@ -969,13 +1095,14 @@ impl Root {
             return;
         };
         let w = w.as_mut();
+        w.photo_scan = None;
         let existing = (w.mode == WizardMode::Edit).then(|| w.base.id.clone());
         let user = tried
             .credential
             .as_ref()
             .map_or_else(String::new, |c| c.username.clone());
         let (draft, credential) = (tried.draft.clone(), tried.credential.clone());
-        let at = (draft.host.clone(), draft.rtsp_port, user);
+        let at = (draft.host.clone(), draft.rtsp_port, user, draft.vendor);
         w.test = TestState::Running {
             generation,
             tried: Box::new(tried),
@@ -1003,12 +1130,12 @@ impl Root {
         &mut self,
         session: u64,
         generation: u64,
-        at: (String, u16, String),
+        at: (String, u16, String, Vendor),
         result: VmsResult<ProbeResult>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (host, rtsp_port, user) = at;
+        let (host, rtsp_port, user, vendor) = at;
         // The device counted the attempt, whatever became of the dialog.
         match &result {
             Err(e)
@@ -1023,7 +1150,7 @@ impl Root {
             Err(_) => {}
         }
         // A test that passed lets saved passwords at this address sign in again.
-        if check_outcome(&result) == CheckOutcome::Lifted {
+        if !vendor.uses_serial() && check_outcome(&result) == CheckOutcome::Lifted {
             self.refusals.lift_address(&self.devices, &host, rtsp_port);
         }
         if session != self.session_gen {
@@ -1553,10 +1680,12 @@ impl Root {
                     self.device_health.insert(stored.id.clone(), health);
                     // The values were tested and the password replaced: vms-application lets
                     // video and searches sign in at the old and the new address again.
-                    self.refusals
-                        .lift_address(&self.devices, &stored.host, stored.rtsp_port);
-                    self.refusals
-                        .lift_address(&self.devices, &saved.host, saved.rtsp_port);
+                    if !saved.vendor.uses_serial() {
+                        self.refusals
+                            .lift_address(&self.devices, &stored.host, stored.rtsp_port);
+                        self.refusals
+                            .lift_address(&self.devices, &saved.host, saved.rtsp_port);
+                    }
                     self.refusals.lift(&stored.id);
                 }
                 match after.tiles {
@@ -1829,6 +1958,23 @@ impl Root {
             .steps(&STEPS, 1)
             .body_id(("wizard-body", 1usize))
             .when_some(self.secrets_notice(), |f, n| f.child(n))
+            .when_some(
+                match vendor {
+                    Vendor::Hikvision => Some(Vendor::HikConnect),
+                    Vendor::Dahua => Some(Vendor::DahuaEasy4ip),
+                    Vendor::Ezviz => Some(Vendor::EzvizCloud),
+                    _ => None,
+                },
+                |f, cloud| {
+                    f.child(
+                        button("wizard-by-serial", "Connect by serial number").on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.choose_brand(cloud, window, cx)
+                            }),
+                        ),
+                    )
+                },
+            )
             .when_some(copy.help, |f, help| {
                 f.child(div().text_color(rgb(colors().text_2)).child(help))
             })
@@ -1858,7 +2004,11 @@ impl Root {
         let cameras = probe.channels.len();
         let forced_off = live_check_failed(probe.rtsp);
         let replaces = replaces_view(&self.tile_slots(), cameras);
-        let address = format!("{}:{}", tested.draft.host, tested.draft.http_port);
+        let address = if vendor.uses_serial() {
+            vendor.label().to_string()
+        } else {
+            format!("{}:{}", tested.draft.host, tested.draft.http_port)
+        };
         let meta_line = match found_meta(probe.serial.as_deref(), probe.firmware.as_deref()) {
             Some(rest) => format!("{address} · {rest}"),
             None => address,
@@ -2052,6 +2202,37 @@ impl Root {
         let ezviz = vendor == Vendor::Ezviz;
         let copy = connect_copy(vendor);
         let err = |field: Field| w.errors.get(&field);
+        if vendor.uses_serial() {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(
+                    form_field("Serial number (SN)", &w.host, err(Field::Host)).child(
+                        button(
+                            "wizard-label-photo",
+                            if w.photo_scan.is_some() {
+                                "Reading label…"
+                            } else {
+                                "Scan QR from photo…"
+                            },
+                        )
+                        .when(
+                            w.photo_scan.is_none() && !w.running() && w.saving.is_none(),
+                            |b| {
+                                b.on_click(cx.listener(|root, _, window, cx| {
+                                    root.choose_label_photo(window, cx)
+                                }))
+                            },
+                        ),
+                    ),
+                )
+                .child(form_field("Regional API domain", &w.user, err(Field::User)))
+                .child(
+                    form_field(copy.password_label, &w.pass, err(Field::Pass))
+                        .child(hint(copy.password_hint)),
+                );
+        }
         let web_text = w.http_port.read(cx).text();
         let ports = div()
             .flex()

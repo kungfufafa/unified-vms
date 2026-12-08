@@ -1,0 +1,328 @@
+//! Read the device identifier from a label photo. Other fields in the QR, including
+//! verification codes, never leave this module.
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use vms_domain::{Vendor, validate_device_serial};
+
+const MAX_SIDE: u32 = 2400;
+const TOO_LARGE: &str = "This photo is too large. Crop it to the device label and try again.";
+const UNREADABLE: &str = "Couldn't read the photo. Try a JPEG, PNG or WebP image.";
+const NO_SERIAL: &str = "No device serial number found. Choose a clearer photo of the device QR or enter the SN manually.";
+const MULTIPLE: &str = "More than one serial number found. Crop the photo to one device label.";
+
+pub fn scan(path: &Path, vendor: Vendor) -> Result<String, &'static str> {
+    let metadata = path.metadata().map_err(|_| UNREADABLE)?;
+    if !metadata.is_file() {
+        return Err(UNREADABLE);
+    }
+    if metadata.len() > 64 * 1024 * 1024 {
+        return Err(TOO_LARGE);
+    }
+    let file = std::fs::File::open(path).map_err(|_| UNREADABLE)?;
+    let mut reader = BufReader::new(file);
+    #[cfg(target_os = "macos")]
+    {
+        let head = reader.fill_buf().map_err(|_| UNREADABLE)?;
+        if head.get(4..8) == Some(b"ftyp")
+            && matches!(head.get(8..12), Some(b"heic" | b"heix" | b"mif1" | b"msf1"))
+        {
+            // ImageIO via the system converter supports iPhone HEIC photos. The private
+            // temporary directory is removed on success and on error.
+            let temp = tempfile::tempdir().map_err(|_| UNREADABLE)?;
+            let png = temp.path().join("label.png");
+            let output = std::process::Command::new("/usr/bin/sips")
+                .args(["-Z", &MAX_SIDE.to_string(), "-s", "format", "png"])
+                .arg(path)
+                .arg("--out")
+                .arg(&png)
+                .output()
+                .map_err(|_| UNREADABLE)?;
+            if !output.status.success() {
+                return Err(UNREADABLE);
+            }
+            let file = std::fs::File::open(png).map_err(|_| UNREADABLE)?;
+            return scan_image(BufReader::new(file), vendor);
+        }
+    }
+    scan_image(&mut reader, vendor)
+}
+
+fn scan_image(
+    reader: impl BufRead + std::io::Seek,
+    vendor: Vendor,
+) -> Result<String, &'static str> {
+    let mut reader = ImageReader::new(reader)
+        .with_guessed_format()
+        .map_err(|_| UNREADABLE)?;
+    if !matches!(
+        reader.format(),
+        Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP)
+    ) {
+        return Err(UNREADABLE);
+    }
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let decoder = reader.into_decoder().map_err(|_| UNREADABLE)?;
+    let (width, height) = decoder.dimensions();
+    if u64::from(width) * u64::from(height) > 64_000_000
+        || decoder.total_bytes() > 256 * 1024 * 1024
+    {
+        return Err(TOO_LARGE);
+    }
+    let image = DynamicImage::from_decoder(decoder).map_err(|_| UNREADABLE)?;
+    let gray = if width.max(height) > MAX_SIDE {
+        image.thumbnail(MAX_SIDE, MAX_SIDE)
+    } else {
+        image
+    }
+    .into_luma8();
+    let mut decoder = quircs::Quirc::default();
+    let mut serials = BTreeSet::new();
+    for code in decoder
+        .identify(gray.width() as usize, gray.height() as usize, &gray)
+        .flatten()
+    {
+        if let Ok(data) = code.decode()
+            && let Ok(payload) = std::str::from_utf8(&data.payload)
+        {
+            read_payload(payload, vendor, &mut serials);
+        }
+    }
+    match serials.len() {
+        0 => Err(NO_SERIAL),
+        1 => serials.pop_first().ok_or(NO_SERIAL),
+        _ => Err(MULTIPLE),
+    }
+}
+
+fn read_payload(text: &str, vendor: Vendor, serials: &mut BTreeSet<String>) {
+    let text = text.trim();
+    let mut add = |value: &str| {
+        let sn = value.trim();
+        if validate_device_serial(sn).is_ok() {
+            serials.insert(sn.to_ascii_uppercase());
+        }
+    };
+    // The bare QR on the recorder's P2P screen. A short verification code or
+    // a hyphenated camera model on the same label is not a bare serial.
+    if text.bytes().all(|b| b.is_ascii_alphanumeric())
+        && text.bytes().any(|b| b.is_ascii_digit())
+        && match vendor {
+            Vendor::HikConnect | Vendor::EzvizCloud => text.len() == 9,
+            Vendor::DahuaEasy4ip | Vendor::Imou => (8..=32).contains(&text.len()),
+            _ => false,
+        }
+    {
+        add(text);
+        return;
+    }
+
+    let hosts: &[&str] = match vendor {
+        Vendor::HikConnect => &["hik-connect.com", "hikvision.com", "ys7.com"],
+        Vendor::EzvizCloud => &["ezvizlife.com", "ezviz.com", "ys7.com"],
+        Vendor::DahuaEasy4ip | Vendor::Imou => &["easy4ip.com", "imoulife.com", "lechange.com"],
+        _ => return,
+    };
+    let mut words = text.split_ascii_whitespace();
+    let header = words.next().unwrap_or_default().trim_end_matches('/');
+    let address = header
+        .strip_prefix("https://")
+        .or_else(|| header.strip_prefix("http://"))
+        .unwrap_or(header);
+    let host = address
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let vendor_host = hosts.iter().any(|name| {
+        host == *name
+            || host
+                .strip_suffix(name)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    });
+    if vendor_host {
+        if let Some((_, query)) = address.split_once('?') {
+            for pair in query.split('#').next().unwrap_or_default().split('&') {
+                if let Some((key, value)) = pair.split_once('=')
+                    && serial_key(key)
+                {
+                    add(value);
+                }
+            }
+        } else if address.eq_ignore_ascii_case(&host)
+            && let Some(sn) = words.next()
+        {
+            // Hikvision and EZVIZ label layout: service domain, SN, then optional
+            // verification code and model on separate lines.
+            add(sn);
+        }
+        return;
+    }
+
+    // Dahua stickers can use unquoted keys and values: {SN:...,DT:...,SC:...}.
+    // Only explicitly named serial fields are considered.
+    let fields = text
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or(text);
+    for field in fields.split([',', ';', '\n', '\r']) {
+        if let Some((key, value)) = field.split_once([':', '='])
+            && serial_key(key.trim().trim_matches('"'))
+        {
+            add(value.trim().trim_matches('"'));
+        }
+    }
+}
+
+fn serial_key(key: &str) -> bool {
+    [
+        "sn",
+        "s/n",
+        "serial",
+        "serialnumber",
+        "deviceserial",
+        "devicesn",
+    ]
+    .iter()
+    .any(|k| key.eq_ignore_ascii_case(k))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{GrayImage, Luma, imageops};
+    use qrcode::{Color, QrCode};
+
+    fn qr(payload: &str) -> GrayImage {
+        let code = QrCode::new(payload).unwrap();
+        let side = (code.width() + 8) as u32 * 5;
+        GrayImage::from_fn(side, side, |x, y| {
+            let x = (x / 5) as usize;
+            let y = (y / 5) as usize;
+            let dark = (4..4 + code.width()).contains(&x)
+                && (4..4 + code.width()).contains(&y)
+                && code[(x - 4, y - 4)] == Color::Dark;
+            Luma([if dark { 0 } else { 255 }])
+        })
+    }
+
+    #[test]
+    fn reads_rotated_label_photos_for_each_brand() {
+        let temp = tempfile::tempdir().unwrap();
+        for (vendor, payload, serial, filename) in [
+            (
+                Vendor::DahuaEasy4ip,
+                "{SN:5TEST00ABC10042,DT:IPC-A22EP,SC:XX112233,NC:01}",
+                "5TEST00ABC10042",
+                "dahua.jpg",
+            ),
+            (
+                Vendor::Imou,
+                "{SN:7TEST00IMOU1042,DT:IPC-C22EP-imou,SC:AB123456,NC:005}",
+                "7TEST00IMOU1042",
+                "imou.jpg",
+            ),
+            (
+                Vendor::HikConnect,
+                "www.hik-connect.com\r\nX12345678",
+                "X12345678",
+                "hik.png",
+            ),
+            (
+                Vendor::EzvizCloud,
+                "www.ezvizlife.com\nY87654321\nABCDEF\nCS-CAMERA",
+                "Y87654321",
+                "ezviz.webp",
+            ),
+        ] {
+            let path = temp.path().join(filename);
+            let pixels = imageops::rotate90(&qr(payload));
+            DynamicImage::ImageLuma8(pixels)
+                .into_rgb8()
+                .save(&path)
+                .unwrap();
+            assert_eq!(scan(&path, vendor), Ok(serial.to_string()));
+        }
+    }
+
+    #[test]
+    fn skips_download_codes_and_rejects_ambiguous_photos() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("label.png");
+        let device = qr("X12345678");
+        for (second, expected) in [
+            (
+                "https://www.hik-connect.com/download",
+                Ok("X12345678".to_string()),
+            ),
+            ("www.hik-connect.com X12345678", Ok("X12345678".to_string())),
+            ("X12345679", Err(MULTIPLE)),
+        ] {
+            let second = qr(second);
+            let mut photo = GrayImage::from_pixel(
+                device.width() + second.width(),
+                device.height().max(second.height()),
+                Luma([255]),
+            );
+            imageops::replace(&mut photo, &device, 0, 0);
+            imageops::replace(&mut photo, &second, i64::from(device.width()), 0);
+            photo.save(&path).unwrap();
+            assert_eq!(scan(&path, Vendor::HikConnect), expected);
+        }
+        imageops::blur(&device, 30.).save(&path).unwrap();
+        assert_eq!(scan(&path, Vendor::HikConnect), Err(NO_SERIAL));
+        std::fs::write(&path, b"invalid photo").unwrap();
+        assert_eq!(scan(&path, Vendor::HikConnect), Err(UNREADABLE));
+    }
+
+    #[test]
+    fn only_reads_serial_fields_from_structured_codes() {
+        for (payload, expected) in [
+            (
+                r#"{"SN":"5TEST00ABC10042","SC":"LC123456"}"#,
+                Some("5TEST00ABC10042"),
+            ),
+            (
+                "https://www.imoulife.com/add?deviceSerial=5TEST00ABC10042&code=LC123456",
+                Some("5TEST00ABC10042"),
+            ),
+            ("https://example.org/add?sn=5TEST00ABC10042", None),
+            ("https://imoulife.com.other.test/?sn=5TEST00ABC10042", None),
+            ("www.hik-connect.com X12345678", None),
+            ("{SC:LC123456,DT:TEST12345}", None),
+            ("ABCDEF", None),
+        ] {
+            let mut serials = BTreeSet::new();
+            read_payload(payload, Vendor::DahuaEasy4ip, &mut serials);
+            assert_eq!(
+                serials.into_iter().collect::<Vec<_>>(),
+                expected.into_iter().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reads_an_iphone_format_photo() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("source.png");
+        let heic = dir.path().join("photo.heic");
+        DynamicImage::ImageLuma8(qr("X12345678"))
+            .into_rgb8()
+            .save(&png)
+            .unwrap();
+        let result = std::process::Command::new("/usr/bin/sips")
+            .args(["-s", "format", "heic"])
+            .arg(png)
+            .arg("--out")
+            .arg(&heic)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        assert_eq!(scan(&heic, Vendor::HikConnect), Ok("X12345678".into()));
+    }
+}

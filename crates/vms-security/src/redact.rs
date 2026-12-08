@@ -74,6 +74,9 @@ pub fn redact_text(text: &str) -> String {
 }
 
 pub fn redact_uri(uri: &str) -> String {
+    if uri.starts_with("https://") {
+        return "https://[redacted]".into();
+    }
     redact_text(uri)
 }
 

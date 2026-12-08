@@ -151,7 +151,7 @@ jobs:
           export GST_PLUGIN_SYSTEM_PATH_1_0="$gst/plugins"
           export GST_PLUGIN_SCANNER_1_0="$gst/libexec/gst-plugin-scanner"
           export GST_REGISTRY_1_0="$RUNNER_TEMP/gst-registry.bin"
-          for e in rtspsrc uridecodebin rtph264depay rtph265depay h264parse h265parse mp4mux filesink videoconvert videoscale videorate appsink avdec_h264 avdec_h265 vtdec; do
+          for e in hlsdemux curlhttpsrc tsdemux rtspsrc uridecodebin rtph264depay rtph265depay h264parse h265parse mp4mux filesink videoconvert videoscale videorate appsink avdec_h264 avdec_h265 vtdec; do
             "$gst/bin/gst-inspect-1.0" --exists "$e" || { echo "::error::bundled GStreamer is missing $e"; exit 1; }
           done
           unset GST_PLUGIN_SYSTEM_PATH_1_0 GST_PLUGIN_SCANNER_1_0 GST_REGISTRY_1_0
@@ -191,7 +191,7 @@ jobs:
           $env:GST_PLUGIN_SYSTEM_PATH_1_0 = "$($stage.FullName)\lib\gstreamer-1.0"
           $env:GST_PLUGIN_SCANNER_1_0 = "$($stage.FullName)\libexec\gstreamer-1.0\gst-plugin-scanner.exe"
           $env:GST_REGISTRY_1_0 = "$env:RUNNER_TEMP\gst-registry.bin"
-          foreach ($e in 'rtspsrc','uridecodebin','rtph264depay','rtph265depay','h264parse','h265parse','mp4mux','filesink','videoconvert','videoscale','videorate','appsink','avdec_h264','avdec_h265') {
+          foreach ($e in 'hlsdemux','curlhttpsrc','tsdemux','rtspsrc','uridecodebin','rtph264depay','rtph265depay','h264parse','h265parse','mp4mux','filesink','videoconvert','videoscale','videorate','appsink','avdec_h264','avdec_h265') {
             & "$($stage.FullName)\bin\gst-inspect-1.0.exe" --exists $e
             if ($LASTEXITCODE -ne 0) { throw "bundled GStreamer is missing $e" }
           }

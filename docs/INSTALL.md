@@ -22,8 +22,13 @@ screen instead.
 
 ## Add a device
 
-You need the device's IP address and password. The app tests the connection before it saves
-anything.
+For Imou, choose **Add device → Imou → Scan QR from photo…** and select a photo of the device label.
+Check the serial number and enter the regional API domain and authorized access token for your Imou
+Open Platform project. The project signing credentials must be configured on the computer. Dahua,
+Hikvision and EZVIZ also offer **Connect by serial number** for supported cloud services.
+
+For a local network connection, use the device's IP address and password. The app tests the
+connection before saving it.
 
 1. Pick the brand: Hikvision (also HiLook and HiWatch), Dahua or EZVIZ. Later devices are added with
    **Add device** at the bottom of the sidebar.
@@ -63,6 +68,11 @@ away with **Edit connection**.
 
 To change or remove a device later, use **Check connection**, **Edit connection** or **Remove device**
 on its row in the sidebar. Removing a device keeps its recordings on the device.
+
+## Playback
+
+Select a camera that supports recording search in the live grid. Its video fills the viewing area
+while you search and play recordings. Choose **Back to live** to return to your grid.
 
 ## Move to another computer
 

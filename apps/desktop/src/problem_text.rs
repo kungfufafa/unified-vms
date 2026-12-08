@@ -198,6 +198,18 @@ fn text_for(
     use DeviceProblem as P;
     let ezviz = vendor == Vendor::Ezviz;
     let (title, help): (String, String) = match problem {
+        P::Unreachable if vendor.uses_serial() => (
+            "Can't reach the cloud service".into(),
+            "Check the regional API domain and this computer's internet connection.".into(),
+        ),
+        P::AccessDenied if vendor.uses_serial() => (
+            "Cloud access denied".into(),
+            "Check the access token and the account's permission to view this device.".into(),
+        ),
+        P::StreamNotFound if vendor.uses_serial() => (
+            "Cloud video unavailable".into(),
+            "Check that the channel is online and live streaming is enabled on the vendor platform.".into(),
+        ),
         P::Unreachable => (
             format!("Can't reach {host}"),
             format!(
@@ -285,6 +297,10 @@ fn text_for(
             Vendor::Dahua => (
                 "This doesn't look like a Dahua device, or CGI is off".into(),
                 "Turn on CGI in the device's web page under Network › Basic services.".into(),
+            ),
+            Vendor::HikConnect | Vendor::EzvizCloud | Vendor::DahuaEasy4ip | Vendor::Imou => (
+                "Cloud API unavailable".into(),
+                "Check the regional API domain and the device permissions.".into(),
             ),
             Vendor::Ezviz | Vendor::GenericRtsp => (
                 "The camera didn't answer as expected".into(),

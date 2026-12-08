@@ -373,7 +373,14 @@ fn play(
                         err.error(),
                         err.debug().map(|d| d.to_string()).unwrap_or_default()
                     );
-                    return attempt_failed(attempt, classify_error(&text), text, had);
+                    let kind = classify_error(&text);
+                    let detail = if matches!(source, MediaSource::Uri(uri) if uri.starts_with("https://"))
+                    {
+                        "Cloud live stream failed. Reopen the camera to request a fresh stream address.".to_string()
+                    } else {
+                        text
+                    };
+                    return attempt_failed(attempt, kind, detail, had);
                 }
                 gst::MessageView::Eos(_) if cfg.end_on_eos && had => {
                     // A recording played to its end: nothing to report to the breaker.

@@ -9,6 +9,10 @@ publish.workspace = true
 [dependencies]
 vms-domain.workspace = true
 vms-security.workspace = true
+base64 = "0.22"
+hmac = "0.12"
+serde_json.workspace = true
+sha2.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 hex.workspace = true

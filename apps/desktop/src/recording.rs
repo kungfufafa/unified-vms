@@ -117,7 +117,15 @@ impl Root {
         match status {
             CapabilityStatus::Supported | CapabilityStatus::Partial => true,
             CapabilityStatus::Unsupported | CapabilityStatus::RequiresIntegration => false,
-            CapabilityStatus::Unknown => !matches!(dev.vendor, Vendor::Ezviz | Vendor::GenericRtsp),
+            CapabilityStatus::Unknown => !matches!(
+                dev.vendor,
+                Vendor::Ezviz
+                    | Vendor::GenericRtsp
+                    | Vendor::EzvizCloud
+                    | Vendor::HikConnect
+                    | Vendor::Imou
+                    | Vendor::DahuaEasy4ip
+            ),
         }
     }
 
@@ -437,13 +445,19 @@ impl Root {
             self.rec.clear_results();
         }
         self.selected = index;
-        self.show_recordings = channel.is_some_and(|id| self.can_search_recordings(id));
         cx.notify();
     }
 
-    /// On narrow windows the camera list is hidden while the panel is open. The arrows
-    /// move through the cameras with searchable recordings in screen order.
-    fn render_recording_header(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+    pub fn open_recordings(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_tile(index, window, cx);
+        self.show_recordings = self.tiles[index]
+            .channel
+            .as_ref()
+            .is_some_and(|(id, _)| self.can_search_recordings(id));
+    }
+
+    /// The arrows move through searchable cameras in live grid order.
+    fn render_recording_header(&self, cx: &mut Context<Self>) -> Div {
         let searchable = |tile: &crate::tile::Tile| {
             tile.channel
                 .as_ref()
@@ -459,7 +473,7 @@ impl Root {
                 .when(target.is_none(), |d| d.opacity(0.4).cursor_default())
                 .when_some(target, |d, i| {
                     d.on_click(
-                        cx.listener(move |this, _, window, cx| this.select_tile(i, window, cx)),
+                        cx.listener(move |this, _, window, cx| this.open_recordings(i, window, cx)),
                     )
                 })
         };
@@ -480,7 +494,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .when(compact && (previous.is_some() || next.is_some()), |d| {
+                    .when(previous.is_some() || next.is_some(), |d| {
                         d.child(
                             segmented()
                                 .child(step(
@@ -498,10 +512,10 @@ impl Root {
                         )
                     })
                     .child(
-                        icon_button(
+                        icon_label_button(
                             "close-recordings",
-                            crate::assets::ICON_X,
-                            "Close recordings",
+                            crate::assets::ICON_ARROW_LEFT,
+                            "Back to live",
                         )
                         .on_click(
                             cx.listener(|this, _, window, cx| this.close_recordings(window, cx)),
@@ -726,13 +740,6 @@ impl Root {
                 )
             })
             .when_some(timeline, |d, t| d.child(t))
-            .when(tile.playback.is_some(), |d| {
-                d.child(
-                    icon_label_button("live", crate::assets::ICON_VIDEO, "Back to live")
-                        .w_full()
-                        .on_click(cx.listener(|this, _, window, cx| this.back_to_live(window, cx))),
-                )
-            })
             .when(!self.rec.spans.is_empty() && can_export, |d| {
                 d.child(
                     div()
@@ -840,16 +847,15 @@ impl Root {
             });
         Some(
             div()
-                .w(px(320.))
-                .max_w(relative(0.5))
+                .when(compact, |d| d.w_full().h(relative(0.4)).border_t_1())
+                .when(!compact, |d| d.w(px(320.)).h_full().border_l_1())
                 .flex_none()
-                .h_full()
+                .min_h_0()
                 .flex()
                 .flex_col()
                 .bg(rgb(colors().card))
-                .border_l_1()
                 .border_color(hairline())
-                .child(self.render_recording_header(compact, cx))
+                .child(self.render_recording_header(cx))
                 .child(content),
         )
     }
