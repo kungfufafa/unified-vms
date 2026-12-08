@@ -277,6 +277,32 @@ fn probe_channels(
     channels
 }
 
+/// Body of `PUT /ISAPI/System/time`: the clock set by hand to `local`, with the device's
+/// own zone setting when it told one.
+fn clock_body(local: &str, zone: Option<&str>) -> String {
+    let zone = zone
+        .map(|z| format!("<timeZone>{z}</timeZone>"))
+        .unwrap_or_default();
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Time><timeMode>manual</timeMode><localTime>{local}</localTime>{zone}</Time>"
+    )
+}
+
+/// Speed of a PTZ move, out of ISAPI's 100.
+const PTZ_SPEED: i32 = 50;
+
+/// Body of `PUT /ISAPI/PTZCtrl/channels/{n}/continuous`: a speed on each axis, all zero to
+/// stop.
+fn ptz_body(mv: vms_domain::PtzMove) -> String {
+    let axis = |dir: i8| i32::from(dir) * PTZ_SPEED;
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PTZData><pan>{}</pan><tilt>{}</tilt><zoom>{}</zoom></PTZData>",
+        axis(mv.pan),
+        axis(mv.tilt),
+        axis(mv.zoom)
+    )
+}
+
 impl VendorAdapter for HikvisionAdapter {
     fn vendor(&self) -> Vendor {
         Vendor::Hikvision
@@ -450,6 +476,63 @@ impl VendorAdapter for HikvisionAdapter {
             "ISAPI search truncated at page limit"
         );
         Ok(normalize_spans(spans, range))
+    }
+
+    fn set_clock(&self, ctx: &DeviceContext, now: DateTime<Utc>) -> VmsResult<()> {
+        // The device tells its own offset and zone setting; the new time keeps both.
+        let current = ctx.get("/ISAPI/System/time")?;
+        let offset = text(&current.body, "localTime")
+            .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
+            .map(|t| *t.offset());
+        let zone = text(&current.body, "timeZone");
+        let local = match offset {
+            Some(offset) => now
+                .with_timezone(&offset)
+                .format("%Y-%m-%dT%H:%M:%S%:z")
+                .to_string(),
+            None => crate::DeviceClock::new(ctx.clock().tz, 0)
+                .to_device_local(now)
+                .format("%Y-%m-%dT%H:%M:%S")
+                .to_string(),
+        };
+        ctx.put_xml("/ISAPI/System/time", &clock_body(&local, zone.as_deref()))?;
+        Ok(())
+    }
+
+    fn talk(&self, ctx: &DeviceContext, _channel: &Channel) -> VmsResult<crate::talk::TalkLine> {
+        crate::talk::open_hikvision(ctx)
+    }
+
+    fn alarms(&self, ctx: &DeviceContext) -> VmsResult<crate::alarms::AlarmStream> {
+        let reader = ctx.open_stream(crate::alarms::HIKVISION_PATH, crate::alarms::STREAM_TIME)?;
+        Ok(crate::alarms::AlarmStream::new(
+            reader,
+            crate::alarms::Dialect::Hikvision,
+        ))
+    }
+
+    fn reboot(&self, ctx: &DeviceContext) -> VmsResult<()> {
+        ctx.put_xml("/ISAPI/System/reboot", "")?;
+        Ok(())
+    }
+
+    fn ptz(
+        &self,
+        ctx: &DeviceContext,
+        channel: &Channel,
+        mv: vms_domain::PtzMove,
+        start: bool,
+    ) -> VmsResult<()> {
+        let body = ptz_body(if start {
+            mv
+        } else {
+            vms_domain::PtzMove::new(0, 0, 0)
+        });
+        ctx.put_xml(
+            &format!("/ISAPI/PTZCtrl/channels/{}/continuous", channel.index),
+            &body,
+        )?;
+        Ok(())
     }
 
     fn playback_stream(
@@ -787,7 +870,8 @@ mod tests {
         assert_one_credentialed_try_per_path(&http);
         assert_one_credentialed_try_per_path(&rtsp);
         assert_eq!(rtsp.credentialed(), 2);
-        assert_eq!(rtsp.connections(), 1);
+        // The main and the sub stream are each asked on a connection of their own.
+        assert_eq!(rtsp.connections(), 2);
         let live = r
             .capabilities
             .record(CapabilityKind::LiveView, None)
@@ -1101,5 +1185,22 @@ mod tests {
         let http = FakeDevice::http(|_| Reply::ok("<html>router</html>"));
         let err = probe(&http, 554, PASSWORD).unwrap_err();
         assert_eq!(err.device_problem(), DeviceProblem::ApiUnavailable);
+    }
+
+    #[test]
+    fn ptz_body_carries_a_speed_per_axis_and_zeros_to_stop() {
+        let body = ptz_body(vms_domain::PtzMove::new(-1, 0, 1));
+        assert!(body.contains("<pan>-50</pan><tilt>0</tilt><zoom>50</zoom>"));
+        let stop = ptz_body(vms_domain::PtzMove::new(0, 0, 0));
+        assert!(stop.contains("<pan>0</pan><tilt>0</tilt><zoom>0</zoom>"));
+    }
+
+    #[test]
+    fn clock_body_sets_manual_time_and_keeps_the_zone() {
+        let body = clock_body("2026-12-08T14:00:00+07:00", Some("CST-7:00:00"));
+        assert!(body.contains("<timeMode>manual</timeMode>"));
+        assert!(body.contains("<localTime>2026-12-08T14:00:00+07:00</localTime>"));
+        assert!(body.contains("<timeZone>CST-7:00:00</timeZone>"));
+        assert!(!clock_body("2026-12-08T14:00:00", None).contains("timeZone"));
     }
 }

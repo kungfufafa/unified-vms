@@ -128,6 +128,10 @@ pub struct DeviceWizard {
     /// A save runs with this number; the dialog can't be dismissed meanwhile.
     pub saving: Option<u64>,
     photo_scan: Option<u64>,
+    /// Edit: where "Restart device" stands.
+    pub restart: crate::device_tools::Restart,
+    /// Edit: where "Set clock" stands.
+    pub clock: crate::device_tools::Restart,
     pub site_choice: Option<SiteChoice>,
     pub show_on_grid: bool,
     errors: HashMap<Field, SharedString>,
@@ -216,14 +220,14 @@ enum SaveError {
 fn default_account(vendor: Vendor) -> &'static str {
     match vendor {
         Vendor::HikConnect => "isgp-team.hikcentralconnect.com",
-        Vendor::DahuaEasy4ip | Vendor::Imou => "openapi-sg.easy4ip.com",
+        Vendor::DahuaEasy4ip | Vendor::Imou => "admin",
         Vendor::EzvizCloud => "isgpopen.ezvizlife.com",
         _ => EZVIZ_USER,
     }
 }
 
 fn keep_placeholder(vendor: Vendor) -> &'static str {
-    if vendor.uses_serial() {
+    if vendor.uses_serial() && !vendor.uses_p2p() {
         "Leave empty to keep the saved token"
     } else if vendor == Vendor::Ezviz {
         "Leave empty to keep the saved code"
@@ -303,6 +307,8 @@ impl DeviceWizard {
             test: TestState::Idle,
             saving: None,
             photo_scan: None,
+            restart: crate::device_tools::Restart::Idle,
+            clock: crate::device_tools::Restart::Idle,
             show_on_grid: true,
             errors: HashMap::new(),
             error: None,
@@ -487,7 +493,7 @@ impl DeviceWizard {
                 if !ezviz && self.user.read(cx).text().trim().is_empty() {
                     errors.push((
                         Field::User,
-                        if self.base.vendor.uses_serial() {
+                        if self.base.vendor.uses_serial() && !self.base.vendor.uses_p2p() {
                             "Enter the regional API domain"
                         } else {
                             "Enter the username"
@@ -497,7 +503,7 @@ impl DeviceWizard {
                 }
                 let typed = self.pass.read(cx).text();
                 if (if ezviz { ezviz_code(&typed) } else { typed }).is_empty() {
-                    let text = if self.base.vendor.uses_serial() {
+                    let text = if self.base.vendor.uses_serial() && !self.base.vendor.uses_p2p() {
                         "Enter the cloud access token"
                     } else if ezviz {
                         "Enter the verification code"
@@ -944,7 +950,12 @@ impl Root {
         cx.notify();
     }
 
-    fn choose_brand(&mut self, vendor: Vendor, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn choose_brand(
+        &mut self,
+        vendor: Vendor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(Dialog::Device(w)) = &mut self.dialog else {
             return;
         };
@@ -1892,6 +1903,8 @@ impl Root {
             // A running export finishes on its own; only the results go.
             self.rec = RecState {
                 hours: self.rec.hours,
+                day: self.rec.day,
+                month: self.rec.month,
                 clip_secs: self.rec.clip_secs,
                 export_cancel: self.rec.export_cancel.take(),
                 ..RecState::default()
@@ -1939,6 +1952,7 @@ impl Root {
             .body_id(("wizard-body", 0usize))
             .when_some(self.secrets_notice(), |f, n| f.child(n))
             .child(brands)
+            .child(self.render_found_devices(cx))
             .footer_right(cancel_button(false, cx))
     }
 
@@ -2018,7 +2032,7 @@ impl Root {
             .flex_col()
             .gap(px(2.))
             .p(px(12.))
-            .rounded(px(10.))
+            .rounded(px(RADIUS_L))
             .bg(rgb(colors().raised))
             .border_1()
             .border_color(hairline())
@@ -2186,6 +2200,8 @@ impl Root {
             .child(self.site_picker(w, false, cx))
             .when_some(self.wizard_status(w, cx), |f, s| f.child(s))
             .when_some(footnote(vendor), |f, n| f.child(n))
+            .when_some(self.render_restart_result(w), |f, n| f.child(n))
+            .footer_left(self.render_restart(w, cx))
             .footer_right(cancel_button(busy, cx))
             .when(save_anyway, |f| {
                 f.footer_right(
@@ -2227,7 +2243,15 @@ impl Root {
                         ),
                     ),
                 )
-                .child(form_field("Regional API domain", &w.user, err(Field::User)))
+                .child(form_field(
+                    if vendor.uses_p2p() {
+                        "Username"
+                    } else {
+                        "Regional API domain"
+                    },
+                    &w.user,
+                    err(Field::User),
+                ))
                 .child(
                     form_field(copy.password_label, &w.pass, err(Field::Pass))
                         .child(hint(copy.password_hint)),

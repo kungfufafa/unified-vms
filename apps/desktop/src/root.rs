@@ -32,6 +32,7 @@ pub enum Page {
     Live,
     Users,
     Audit,
+    Events,
 }
 
 /// A sidebar row that shows its actions without hover.
@@ -58,6 +59,15 @@ pub enum DeviceHealth {
 #[derive(Default)]
 pub struct RecState {
     pub hours: i64,
+    /// The whole day to search, in the camera's time zone, in place of the last `hours`.
+    pub day: Option<chrono::NaiveDate>,
+    /// The month the day picker shows (year, month), when it isn't the picked day's.
+    pub month: Option<(i32, u32)>,
+    /// The calendar is open. It closes once a day is picked, so it doesn't push the
+    /// timeline out of the dock.
+    pub picking: bool,
+    /// Another range was asked for while a search was running; it runs when that one ends.
+    pub again: bool,
     pub spans: Vec<RecordingSpan>,
     pub range: Option<TimeRange>,
     pub busy: bool,
@@ -69,7 +79,22 @@ pub struct RecState {
     pub channel: Option<vms_domain::ChannelId>,
     /// Clip start marked by the last timeline seek / play.
     pub mark: Option<chrono::DateTime<chrono::Utc>>,
+    /// Where the recording on the selected tile is now, counted on from `mark` by
+    /// [`Root::tick_playback`], and when it was last counted.
+    pub position: Option<chrono::DateTime<chrono::Utc>>,
+    pub ticked: Option<std::time::Instant>,
+    /// Pictures along the timeline: the time each stands for and, once fetched, a frame of
+    /// the recording there. Loaded one after another by the task numbered `thumbs_gen`.
+    pub thumbs: Vec<(
+        chrono::DateTime<chrono::Utc>,
+        Option<Arc<gpui::RenderImage>>,
+    )>,
+    pub thumbs_gen: u64,
+    /// Pictures no longer shown, until the frame timer frees them (that needs the window).
+    pub stale_thumbs: Vec<Arc<gpui::RenderImage>>,
     pub clip_secs: i64,
+    /// Kinds of recording left out of the timeline and the list.
+    pub hidden_kinds: Vec<vms_domain::RecordingKind>,
     /// Cancel flag of the running export, if any.
     pub export_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Devices that currently have a recording search running in the background.
@@ -92,6 +117,15 @@ impl RecState {
         self.note = None;
         self.busy = false;
         self.search = 0;
+        self.drop_thumbs();
+    }
+
+    /// Takes the timeline pictures down and stops the task loading them.
+    pub fn drop_thumbs(&mut self) {
+        self.thumbs_gen = 0;
+        let old = std::mem::take(&mut self.thumbs);
+        self.stale_thumbs
+            .extend(old.into_iter().filter_map(|(_, image)| image));
     }
 }
 
@@ -104,6 +138,8 @@ pub struct Perms {
     pub view_audit: bool,
     /// Cameras whose recordings the user may export.
     pub export: HashSet<ChannelId>,
+    /// Cameras the user may move (PTZ).
+    pub ptz: HashSet<ChannelId>,
 }
 
 pub struct Root {
@@ -178,6 +214,21 @@ pub struct Root {
     /// A native file panel is open. macOS panels don't block the window, so no second one
     /// opens until it closes (it can outlive its dialog and the session).
     pub picker_open: bool,
+    /// When the running tour shows the location's next page; `None` while no tour runs.
+    pub tour: Option<std::time::Instant>,
+    /// The events page: motion and alarm recordings found across cameras.
+    pub events: crate::events::EventsState,
+    pub alarms: crate::alarms::LiveAlarms,
+    /// Devices found by the last search of the local network (Add device).
+    pub found: crate::device_tools::FoundDevices,
+    /// Several tiles play the same time together; the grid stays on screen.
+    pub sync_playback: bool,
+    /// The tile whose sound plays; one at a time.
+    pub audio_tile: Option<usize>,
+    /// The camera being talked to, and the flag that ends the talk.
+    pub talk: Option<(vms_domain::ChannelId, Arc<std::sync::atomic::AtomicBool>)>,
+    /// The tile whose PTZ pad is open.
+    pub ptz_tile: Option<usize>,
     pub update: crate::update_ui::UpdateManager,
 }
 
@@ -224,6 +275,13 @@ impl Root {
                 let alive = this
                     .update_in(cx, |root, window, cx| {
                         root.retry_sub_streams_on_main(window, cx);
+                        root.tick_playback(cx);
+                        for image in root.rec.stale_thumbs.drain(..) {
+                            let _ = window.drop_image(image);
+                        }
+                        root.run_tour(window, cx);
+                        root.drain_alarms(cx);
+                        root.end_orphan_talk(cx);
                         root.note_refusals();
                         let dirty = root.tiles.iter().any(|t| {
                             t.has_new_frame()
@@ -313,6 +371,14 @@ impl Root {
             local_tz: None,
             setup_checks: None,
             picker_open: false,
+            tour: None,
+            ptz_tile: None,
+            audio_tile: None,
+            talk: None,
+            sync_playback: false,
+            found: crate::device_tools::FoundDevices::default(),
+            events: crate::events::EventsState::new(),
+            alarms: crate::alarms::LiveAlarms::new(),
             update: crate::update_ui::UpdateManager::new(),
             app,
         };
@@ -393,6 +459,13 @@ impl Root {
                 .values()
                 .flatten()
                 .filter(|c| app.can_on_channel(&c.id, Action::Export))
+                .map(|c| c.id.clone())
+                .collect(),
+            ptz: self
+                .channels
+                .values()
+                .flatten()
+                .filter(|c| app.can_on_channel(&c.id, Action::Ptz))
                 .map(|c| c.id.clone())
                 .collect(),
         };
@@ -484,7 +557,7 @@ impl Root {
                 .gap(px(6.))
                 .px(px(6.))
                 .py(px(2.))
-                .rounded(px(4.))
+                .rounded(px(RADIUS_S))
                 .cursor_pointer()
                 .bg(rgba((colors().accent << 8) | 0x24))
                 .text_color(rgb(colors().accent_ink))
@@ -573,21 +646,19 @@ impl Root {
                     .items_center()
                     .gap(px(8.))
                     .text_color(rgb(colors().muted))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .when(!self.secrets_ok, |d| {
-                                d.text_color(rgb(colors().warn))
-                                    .child(dot(colors().warn))
-                                    .child("Secrets: unavailable")
-                            })
-                            .when(self.secrets_ok, |d| {
-                                d.child(format!("Secrets: {}", self.app.secret_backend()))
-                            }),
-                    )
-                    .child(div().w(px(1.)).h(px(12.)).bg(hairline()))
+                    // Where passwords are kept only matters when it fails.
+                    .when(!self.secrets_ok, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_color(rgb(colors().warn))
+                                .child(dot(colors().warn))
+                                .child("Passwords can't be saved"),
+                        )
+                        .child(div().w(px(1.)).h(px(12.)).bg(hairline()))
+                    })
                     .child(version_btn),
             )
     }
@@ -627,6 +698,9 @@ impl Render for Root {
                     }),
             )
             .child(self.render_status(cx))
+            .when(self.screen == Screen::Main, |d| {
+                d.children(self.render_alarm_banner(cx))
+            })
             .children(self.render_dialog(cx))
     }
 }

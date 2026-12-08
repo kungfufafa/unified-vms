@@ -7,7 +7,8 @@
 
 use crate::auth::{self, Challenge};
 use crate::xml;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 use vms_domain::{DeviceProblem, Vendor, VmsError, VmsResult};
 use vms_security::{DeviceCredential, redact_text};
@@ -16,6 +17,9 @@ use vms_security::{DeviceCredential, redact_text};
 const MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
 /// How much of a failed answer is kept to classify the failure, in bytes.
 const ERROR_BODY_BYTES: u64 = 1024;
+
+/// How long a device gets to turn an upload down before its body is sent.
+const UPLOAD_ANSWER_WAIT: Duration = Duration::from_millis(400);
 
 /// Realm prefixes that give a device's brand away before any credential is sent.
 const BRAND_REALMS: [(&str, Vendor); 1] = [("Login to ", Vendor::Dahua)];
@@ -73,6 +77,18 @@ impl HttpClient {
         self.request(url, Some(body), cred, None)
     }
 
+    /// `PUT url` with an XML body, answering a sign-in challenge with `cred` at most once.
+    /// `expect` is the brand the device should be, as in [`HttpClient::request`].
+    pub(crate) fn put_xml(
+        &self,
+        url: &str,
+        body: &str,
+        cred: Option<&DeviceCredential>,
+        expect: Option<Vendor>,
+    ) -> VmsResult<HttpResponse> {
+        self.request_as("PUT", url, Some(body), cred, expect)
+    }
+
     /// GET (or POST `body` as XML). `expect` is the brand the device should be: a sign-in
     /// realm of another brand fails with [`DeviceProblem::WrongBrand`] before credentials
     /// are sent.
@@ -83,12 +99,200 @@ impl HttpClient {
         cred: Option<&DeviceCredential>,
         expect: Option<Vendor>,
     ) -> VmsResult<HttpResponse> {
+        let method = if body.is_some() { "POST" } else { "GET" };
+        self.request_as(method, url, body, cred, expect)
+    }
+
+    fn request_as(
+        &self,
+        method: &'static str,
+        url: &str,
+        body: Option<&str>,
+        cred: Option<&DeviceCredential>,
+        expect: Option<Vendor>,
+    ) -> VmsResult<HttpResponse> {
         let target = Target::parse(url);
-        let first = self.send(url, body, None, &target)?;
+        let first = self.send(method, url, body, None, &target)?;
         if first.status != 401 {
             return check(first, &target);
         }
-        // Decide everything before a credential leaves this computer.
+        let authorization = sign_in(&first, method, url, cred, expect, &target)?;
+        let second = self.send(method, url, body, Some(&authorization), &target)?;
+        if second.status == 401 {
+            return Err(rejection(&second.body));
+        }
+        check(second, &target)
+    }
+
+    /// `GET url` for an answer the device keeps writing to, such as its alarm stream.
+    /// Signs in like [`HttpClient::request`]: first without credentials, then with `cred`
+    /// at most once. The answer is read for at most `read_for`, then the reader fails.
+    pub(crate) fn open_stream(
+        &self,
+        url: &str,
+        cred: Option<&DeviceCredential>,
+        expect: Option<Vendor>,
+        read_for: Duration,
+    ) -> VmsResult<Box<dyn Read + Send>> {
+        let target = Target::parse(url);
+        let first = self.send("GET", url, None, None, &target)?;
+        if first.status != 401 {
+            // Every device with such a stream asks for sign-in first.
+            check(first, &target)?;
+            return Err(VmsError::device(
+                DeviceProblem::ApiUnavailable,
+                format!("{} answered without asking for sign-in", target.path),
+            ));
+        }
+        let authorization = sign_in(&first, "GET", url, cred, expect, &target)?;
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(self.timeout))
+            .timeout_recv_response(Some(self.timeout))
+            .timeout_recv_body(Some(read_for))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .build()
+            .into();
+        let mut resp = agent
+            .get(url)
+            .header("Authorization", &authorization)
+            .call()
+            .map_err(|e| transport_error(e, &target))?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let mut snippet = Vec::new();
+            let _ = resp
+                .body_mut()
+                .as_reader()
+                .take(ERROR_BODY_BYTES)
+                .read_to_end(&mut snippet);
+            let body = redact_text(&String::from_utf8_lossy(&snippet));
+            if status == 401 {
+                return Err(rejection(&body));
+            }
+            check(
+                RawResponse {
+                    status,
+                    body,
+                    www_authenticate: Vec::new(),
+                },
+                &target,
+            )?;
+        }
+        Ok(Box::new(resp.into_body().into_reader()))
+    }
+}
+
+impl HttpClient {
+    /// Starts `method url` with a body that is written bit by bit, such as talk sound:
+    /// the request line and `headers` are sent and the connection is handed over for the
+    /// body. Signs in like [`HttpClient::request`]: first without credentials, then with
+    /// `cred` at most once. A device that turns the request down right away is an error.
+    /// Plain HTTP only.
+    pub(crate) fn open_upload(
+        &self,
+        method: &'static str,
+        url: &str,
+        headers: &[(&str, &str)],
+        cred: Option<&DeviceCredential>,
+        expect: Option<Vendor>,
+    ) -> VmsResult<TcpStream> {
+        let target = Target::parse(url);
+        if target.https {
+            return Err(VmsError::device(
+                DeviceProblem::ApiUnavailable,
+                "this works over the device's plain HTTP port only",
+            ));
+        }
+        let first = self.send(method, url, Some(""), None, &target)?;
+        if first.status != 401 {
+            check(first, &target)?;
+            return Err(VmsError::device(
+                DeviceProblem::ApiUnavailable,
+                format!("{} answered without asking for sign-in", target.path),
+            ));
+        }
+        let authorization = sign_in(&first, method, url, cred, expect, &target)?;
+        let authority = authority(url);
+        let address = authority
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut found| found.next())
+            .ok_or_else(|| name_not_found("the device name couldn't be found"))?;
+        let mut stream = TcpStream::connect_timeout(&address, self.timeout)
+            .map_err(|e| io_error(&e, &target))?;
+        let mut head = format!(
+            "{method} {} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: {authorization}\r\n",
+            uri_path(url)
+        );
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("Connection: keep-alive\r\n\r\n");
+        let _ = stream.set_write_timeout(Some(self.timeout));
+        stream
+            .write_all(head.as_bytes())
+            .map_err(|e| io_error(&e, &target))?;
+        // A device that takes the body says nothing yet; one that doesn't answers at once.
+        let _ = stream.set_read_timeout(Some(UPLOAD_ANSWER_WAIT));
+        let mut answer = [0u8; 1024];
+        match stream.read(&mut answer) {
+            Ok(0) => Err(VmsError::device(
+                DeviceProblem::Other,
+                format!("the device closed the connection on port {}", target.port),
+            )),
+            Ok(n) => {
+                let text = String::from_utf8_lossy(&answer[..n]);
+                let status = text
+                    .strip_prefix("HTTP/1.")
+                    .and_then(|rest| rest.split_whitespace().nth(1))
+                    .and_then(|code| code.parse::<u16>().ok());
+                match status {
+                    Some(100..=299) => Ok(stream),
+                    Some(401) => Err(rejection(&redact_text(&text))),
+                    Some(status) => check(
+                        RawResponse {
+                            status,
+                            body: redact_text(&text),
+                            www_authenticate: Vec::new(),
+                        },
+                        &target,
+                    )
+                    .and(Err(VmsError::device(
+                        DeviceProblem::Other,
+                        format!("HTTP {status} from {}", target.path),
+                    ))),
+                    None => Err(VmsError::device(
+                        DeviceProblem::ApiUnavailable,
+                        format!("the answer on port {} isn't valid HTTP", target.port),
+                    )),
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => Ok(stream),
+            Err(e) => Err(io_error(&e, &target)),
+        }
+    }
+}
+
+/// `host:port` of `url`, without sign-in.
+fn authority(url: &str) -> &str {
+    let after = url.find("://").map(|i| i + 3).unwrap_or(0);
+    let rest = &url[after..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    rest[..end].rsplit('@').next().unwrap_or(&rest[..end])
+}
+
+/// The `Authorization` value answering the 401 `first`, after everything that must be
+/// decided before a credential leaves this computer.
+fn sign_in(
+    first: &RawResponse,
+    method: &str,
+    url: &str,
+    cred: Option<&DeviceCredential>,
+    expect: Option<Vendor>,
+    target: &Target,
+) -> VmsResult<String> {
+    {
         if let Some(locked) = lockout(&first.body) {
             return Err(locked);
         }
@@ -109,17 +313,14 @@ impl HttpClient {
             ));
         }
         let cred = cred.ok_or(VmsError::AuthenticationFailed)?;
-        let method = if body.is_some() { "POST" } else { "GET" };
-        let authorization = authorization(&challenges, method, uri_path(url), cred, target.https)?;
-        let second = self.send(url, body, Some(&authorization), &target)?;
-        if second.status == 401 {
-            return Err(rejection(&second.body));
-        }
-        check(second, &target)
+        authorization(&challenges, method, uri_path(url), cred, target.https)
     }
+}
 
+impl HttpClient {
     fn send(
         &self,
+        method: &str,
         url: &str,
         body: Option<&str>,
         authorization: Option<&str>,
@@ -127,10 +328,12 @@ impl HttpClient {
     ) -> VmsResult<RawResponse> {
         let result = match body {
             Some(b) => {
-                let mut req = self
-                    .agent
-                    .post(url)
-                    .header("Content-Type", "application/xml");
+                let req = if method == "PUT" {
+                    self.agent.put(url)
+                } else {
+                    self.agent.post(url)
+                };
+                let mut req = req.header("Content-Type", "application/xml");
                 if let Some(a) = authorization {
                     req = req.header("Authorization", a);
                 }
@@ -553,6 +756,85 @@ mod tests {
         let sent = dev.seen()[1].authorization.clone().unwrap();
         assert!(sent.contains("qop=auth, nc=00000001"), "{sent}");
         assert!(!sent.contains(PASSWORD));
+    }
+
+    #[test]
+    fn a_stream_signs_in_once_and_reads_what_the_device_wrote() {
+        let dev = digest_device(&[DIGEST], "Code=VideoMotion;action=Start;index=0\r\n");
+        let url = format!("{}{}", dev.base(), crate::alarms::DAHUA_PATH);
+        let mut reader = client()
+            .open_stream(&url, Some(&cred()), None, Duration::from_secs(5))
+            .unwrap();
+        let mut body = String::new();
+        reader.read_to_string(&mut body).unwrap();
+        assert!(body.starts_with("Code=VideoMotion"), "{body}");
+        assert_eq!(dev.requests(), 2);
+        assert_eq!(dev.credentialed(), 1);
+        // The device gets the path as written, so the digest covers what it sees.
+        assert!(dev.seen()[1].target.contains("codes=%5BVideoMotion"));
+    }
+
+    #[test]
+    fn a_stream_sends_a_refused_password_once() {
+        let dev = FakeDevice::http(|_| challenge(&[DIGEST]));
+        let result = client().open_stream(
+            &format!("{}/ISAPI/Event/notification/alertStream", dev.base()),
+            Some(&cred()),
+            None,
+            Duration::from_secs(5),
+        );
+        assert!(matches!(result, Err(VmsError::AuthenticationFailed)));
+        assert_eq!(dev.credentialed(), 1);
+    }
+
+    #[test]
+    fn an_upload_signs_in_once_and_hands_the_connection_over() {
+        let dev = digest_device(&[DIGEST], "");
+        let headers = [
+            ("Content-Type", "application/octet-stream"),
+            ("Content-Length", "0"),
+        ];
+        let url = format!(
+            "{}/ISAPI/System/TwoWayAudio/channels/1/audioData",
+            dev.base()
+        );
+        let mut line = client()
+            .open_upload("PUT", &url, &headers, Some(&cred()), None)
+            .unwrap();
+        line.write_all(&[0xD5; 160]).unwrap();
+        let seen = dev.seen();
+        assert_eq!(seen[1].method, "PUT");
+        assert_eq!(
+            seen[1].header("content-type"),
+            Some("application/octet-stream")
+        );
+        assert_eq!(dev.credentialed(), 1);
+        assert!(!seen[1].authorization.clone().unwrap().contains(PASSWORD));
+    }
+
+    #[test]
+    fn an_upload_sends_a_refused_password_once_and_never_over_https() {
+        let dev = FakeDevice::http(|_| challenge(&[DIGEST]));
+        let url = format!("{}/cgi-bin/audio.cgi?action=postAudio", dev.base());
+        let result = client().open_upload(
+            "POST",
+            &url,
+            &[("Content-Length", "0")],
+            Some(&cred()),
+            None,
+        );
+        assert!(
+            matches!(result, Err(VmsError::AuthenticationFailed)),
+            "{result:?}"
+        );
+        assert_eq!(dev.credentialed(), 1);
+        let secure =
+            client().open_upload("POST", "https://127.0.0.1:1/x", &[], Some(&cred()), None);
+        assert!(secure.is_err());
+        assert_eq!(
+            authority("http://user@[fe80::1]:8080/a?b"),
+            "[fe80::1]:8080"
+        );
     }
 
     #[test]

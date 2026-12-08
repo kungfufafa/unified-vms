@@ -1,11 +1,7 @@
 //! Authorized live view via the vendor's regional cloud. Signed playback addresses
 //! are resolved when a tile opens and are never part of a saved channel or probe.
 use crate::*;
-use base64::{Engine, engine::general_purpose::STANDARD};
-use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 pub(crate) struct CloudAdapter(pub Vendor);
 const LIVE_ONLY: &str = "This cloud connection provides live video only";
@@ -23,7 +19,6 @@ fn api_host(vendor: Vendor, input: &str) -> VmsResult<String> {
     let suffix = match vendor {
         Vendor::EzvizCloud => ".ezvizlife.com",
         Vendor::HikConnect => ".hikcentralconnect.com",
-        Vendor::DahuaEasy4ip | Vendor::Imou => ".easy4ip.com",
         _ => return Err(invalid_response()),
     };
     if host.strip_suffix(suffix).is_some_and(|label| {
@@ -41,24 +36,7 @@ fn api_host(vendor: Vendor, input: &str) -> VmsResult<String> {
     }
 }
 
-fn imou_signing_credentials() -> VmsResult<DeviceCredential> {
-    let get = |key| {
-        std::env::var(key)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .ok_or_else(|| {
-                VmsError::Validation(format!(
-                    "Configure {key} for the Easy4IP project on this computer"
-                ))
-            })
-    };
-    let app = get("VMS_IMOU_APP_ID")?;
-    let secret = get("VMS_IMOU_APP_SECRET")?;
-    Ok(DeviceCredential::new(app, secret))
-}
-
 struct Cloud<'a> {
-    signing: Option<DeviceCredential>,
     agent: &'a ureq::Agent,
     base: String,
     serial: &'a str,
@@ -72,11 +50,6 @@ impl<'a> Cloud<'a> {
             VmsError::device(DeviceProblem::PasswordMissing, "Enter a cloud access token")
         })?;
         Ok(Self {
-            signing: if matches!(ctx.device.vendor, Vendor::DahuaEasy4ip | Vendor::Imou) {
-                Some(imou_signing_credentials()?)
-            } else {
-                None
-            },
             agent: &ctx.http.agent,
             base: format!("https://{}", api_host(ctx.device.vendor, &cred.username)?),
             serial: &ctx.device.host,
@@ -102,25 +75,6 @@ impl<'a> Cloud<'a> {
             .content_type("application/json")
             .send(body.to_string().as_str());
         data(response, "errorCode", "0")
-    }
-
-    fn dahua(&self, method: &str, mut params: Value) -> VmsResult<Value> {
-        let signing = self.signing.as_ref().ok_or_else(|| {
-            VmsError::Validation("Configure the Easy4IP project credentials".into())
-        })?;
-        let time = Utc::now().timestamp();
-        let nonce = Uuid::new_v4().to_string();
-        let sign = imou_signature(signing.password.expose(), time, &nonce);
-        params["token"] = self.token.into();
-        let body = json!({"id":Uuid::new_v4().to_string(), "system":{
-            "ver":"1.0","appId":signing.username,"time":time,"nonce":nonce,"sign":sign
-        },"params":params});
-        let response = self
-            .agent
-            .post(format!("{}/openapi/{method}", self.base))
-            .content_type("application/json")
-            .send(body.to_string().as_str());
-        data(response, "result/code", "0")
     }
 
     fn hik_channels(&self) -> VmsResult<Vec<(String, ProbedChannel)>> {
@@ -179,40 +133,6 @@ impl<'a> Cloud<'a> {
                     .map(|c| channel(number(&c["channelNo"])?, &c["channelName"]))
                     .collect()
             }
-            Vendor::DahuaEasy4ip | Vendor::Imou => {
-                let data = self.dahua(
-                    "deviceOpenDetailList",
-                    json!({"deviceList":[{"deviceId":self.serial}]}),
-                )?;
-                let device = data["deviceList"]
-                    .as_array()
-                    .and_then(|list| {
-                        list.iter().find(|d| {
-                            d["deviceId"]
-                                .as_str()
-                                .is_some_and(|s| s.eq_ignore_ascii_case(self.serial))
-                        })
-                    })
-                    .ok_or_else(|| {
-                        VmsError::device(
-                            DeviceProblem::AccessDenied,
-                            "Device is missing from this Easy4IP account",
-                        )
-                    })?;
-                device["channels"]
-                    .as_array()
-                    .ok_or_else(invalid_response)?
-                    .iter()
-                    .map(|c| {
-                        channel(
-                            number(&c["channelId"])?
-                                .checked_add(1)
-                                .ok_or_else(invalid_response)?,
-                            &c["channelName"],
-                        )
-                    })
-                    .collect()
-            }
             _ => Err(invalid_response()),
         }
     }
@@ -251,26 +171,6 @@ impl<'a> Cloud<'a> {
                 data = self.hik("video/v1/live/address/get", json!({"deviceSerial":self.serial,"resourceId":id,"type":"1","protocol":2,"quality":if main {1} else {2}}))?;
                 data["url"].as_str().or_else(|| data["playUrl"].as_str())
             }
-            Vendor::DahuaEasy4ip | Vendor::Imou => {
-                let id = channel.index.checked_sub(1).ok_or_else(invalid_response)?;
-                data = self.dahua(
-                    "getLiveStreamInfo",
-                    json!({"deviceId":self.serial,"channelId":id.to_string()}),
-                )?;
-                let streams = data["streams"].as_array().ok_or_else(invalid_response)?;
-                let available = |stream: &&Value| {
-                    number(&stream["status"]) == Ok(1)
-                        && stream["hls"]
-                            .as_str()
-                            .is_some_and(|url| url.starts_with("https://"))
-                };
-                streams
-                    .iter()
-                    .filter(available)
-                    .find(|s| number(&s["streamId"]) == Ok(u32::from(!main)))
-                    .or_else(|| streams.iter().find(available))
-                    .and_then(|s| s["hls"].as_str())
-            }
             _ => return Err(invalid_response()),
         };
         let address = address.filter(|uri| {
@@ -278,14 +178,6 @@ impl<'a> Cloud<'a> {
         }).ok_or_else(|| VmsError::device(DeviceProblem::StreamNotFound,"No HTTPS live address available for this channel. Check that cloud live streaming is enabled."))?;
         Ok(address.to_string())
     }
-}
-
-fn imou_signature(secret: &str, time: i64, nonce: &str) -> String {
-    let key = hex::encode(Sha256::digest(secret.as_bytes()));
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC accepts any key size");
-    mac.update(format!("time:{time},nonce:{nonce},appSecret:{secret}").as_bytes());
-    STANDARD.encode(mac.finalize().into_bytes())
 }
 
 fn number(v: &Value) -> VmsResult<u32> {
@@ -474,26 +366,9 @@ mod tests {
     }
 
     #[test]
-    fn imou_documented_signature() {
-        assert_eq!(
-            imou_signature(
-                "test123456789test123456789",
-                1706511734,
-                "f5a1ae2d-c09c-4d39-a744-83a5c2c653c2"
-            ),
-            "xjhCQBoJ9hRDsCjyDcHjtDNzRZ3ZJezcawsfWeiaoxU="
-        );
-    }
-
-    #[test]
     fn each_service_discovers_the_recorder_channel_and_resolves_its_live_address() {
         const URL: &str = "https://media.example/opaque.m3u8?t=private";
-        for vendor in [
-            Vendor::HikConnect,
-            Vendor::EzvizCloud,
-            Vendor::DahuaEasy4ip,
-            Vendor::Imou,
-        ] {
+        for vendor in [Vendor::HikConnect, Vendor::EzvizCloud] {
             let server = Server::http("127.0.0.1:0").unwrap();
             let base = format!("http://{}", server.server_addr());
             let worker = std::thread::spawn(move || {
@@ -539,27 +414,6 @@ mod tests {
                                 json!({"errorCode":"0","data":{"url":URL}})
                             }
                         }
-                        (Vendor::DahuaEasy4ip | Vendor::Imou, path) => {
-                            let b: Value = serde_json::from_str(&body).unwrap();
-                            assert_eq!(b["params"]["token"], "token");
-                            assert_eq!(
-                                b["system"]["sign"],
-                                imou_signature(
-                                    "secret",
-                                    b["system"]["time"].as_i64().unwrap(),
-                                    b["system"]["nonce"].as_str().unwrap()
-                                )
-                            );
-                            let payload = if path.ends_with("/deviceOpenDetailList") {
-                                assert_eq!(b["params"]["deviceList"][0]["deviceId"], "CAM123");
-                                json!({"deviceList":[{"deviceId":"CAM123","channels":[{"channelId":"1","channelName":"Gate"}]}]})
-                            } else {
-                                assert_eq!(path, "/openapi/getLiveStreamInfo");
-                                assert_eq!(b["params"]["channelId"], "1");
-                                json!({"streams":[{"streamId":1,"status":"10","hls":"https://disabled.test/cam"},{"streamId":0,"status":"1","hls":URL}]})
-                            };
-                            json!({"result":{"code":"0","data":payload}})
-                        }
                         _ => unreachable!(),
                     };
                     request
@@ -573,7 +427,6 @@ mod tests {
                 base,
                 serial: "CAM123",
                 token: "token",
-                signing: Some(DeviceCredential::new("app", "secret")),
             };
             let channels = cloud.channels(vendor).unwrap();
             assert_eq!(channels.len(), 1);

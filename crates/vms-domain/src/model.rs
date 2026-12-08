@@ -36,6 +36,12 @@ impl Vendor {
         )
     }
 
+    /// Reached by serial number with the device's own username and password, over Dahua
+    /// P2P as in SmartPSS (the other serial connections take a cloud access token).
+    pub fn uses_p2p(self) -> bool {
+        matches!(self, Self::DahuaEasy4ip | Self::Imou)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Dahua => "dahua",
@@ -56,7 +62,7 @@ impl Vendor {
             Self::Ezviz => "EZVIZ",
             Self::HikConnect => "Hik-Connect Team",
             Self::EzvizCloud => "EZVIZ Cloud",
-            Self::DahuaEasy4ip => "Dahua Easy4IP",
+            Self::DahuaEasy4ip => "Dahua P2P",
             Self::Imou => "Imou",
             Self::GenericRtsp => "Generic RTSP",
         }

@@ -158,6 +158,10 @@ pub fn toggle_mode() -> io::Result<()> {
 pub const VIDEO_BG: u32 = 0x101216;
 pub const VIDEO_TEXT: u32 = 0xf4f5f7;
 pub const VIDEO_MUTED: u32 = 0xb7bec9;
+/// Hairline between camera tiles, on the video surface in both themes.
+pub const VIDEO_BORDER: u32 = 0x343a46;
+/// Selected text in an input (with alpha).
+pub const SELECTION: u32 = 0x5b9bf84d;
 const DESTRUCTIVE_BG: u32 = 0xc9363e;
 
 /// Interface family: the platform UI font (SF Pro on macOS, Segoe UI on Windows).
@@ -170,6 +174,12 @@ pub const MONO: &str = "Menlo";
 pub const MONO: &str = "Consolas";
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub const MONO: &str = "DejaVu Sans Mono";
+
+/// Corner radii: firm, near-square corners. Small marks (checkbox, tile, timeline bar),
+/// controls and rows, then cards, panels and dialogs.
+pub const RADIUS_S: f32 = 2.;
+pub const RADIUS: f32 = 4.;
+pub const RADIUS_L: f32 = 6.;
 
 /// Control height for buttons, inputs and segmented items.
 pub const CONTROL_H: f32 = 32.;
@@ -263,7 +273,7 @@ pub fn notice_lines(
         .flex()
         .gap(px(10.))
         .p(px(12.))
-        .rounded(px(10.))
+        .rounded(px(RADIUS_L))
         .border_1();
     let panel = if kind == NoticeKind::Info {
         panel.bg(rgb(colors().raised)).border_color(hairline())
@@ -326,7 +336,7 @@ fn control(id: impl Into<ElementId>) -> Stateful<Div> {
         .items_center()
         .justify_center()
         .gap(px(8.))
-        .rounded(px(8.))
+        .rounded(px(RADIUS))
         .text_size(px(13.))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
@@ -429,7 +439,7 @@ pub fn brand_card(
         .gap(px(2.))
         .px(px(16.))
         .py(px(12.))
-        .rounded(px(10.))
+        .rounded(px(RADIUS_L))
         .bg(rgb(colors().raised))
         .border_1()
         .border_color(hairline())
@@ -487,12 +497,18 @@ pub fn primary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stat
         .child(label.into())
 }
 
-fn toggle_base(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
+/// `accent` keeps the blue active state for the page navigation; every other toggle is
+/// neutral, so blue marks where you are and the primary action, nothing else.
+fn toggle_base(id: impl Into<ElementId>, on: bool, accent: bool) -> Stateful<Div> {
     let c = control(id).px(px(10.)).border_1();
-    if on {
+    if on && accent {
         c.bg(rgb(colors().selected))
             .border_color(hairline())
             .text_color(rgb(colors().accent_ink))
+    } else if on {
+        c.bg(rgb(colors().hover))
+            .border_color(hairline())
+            .text_color(rgb(colors().text))
     } else {
         c.border_color(rgba(0))
             .text_color(rgb(colors().text_2))
@@ -500,9 +516,26 @@ fn toggle_base(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
     }
 }
 
-/// Segmented / toggle item with a blue-tinted active state.
+/// Segmented / toggle item: the active one sits on a darker surface step.
 pub fn toggle(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
-    toggle_base(id, on).child(label.into())
+    toggle_base(id, on, false).child(label.into())
+}
+
+/// Page navigation item with a leading icon and a blue active state.
+pub fn nav_tab(
+    id: impl Into<ElementId>,
+    path: &'static str,
+    label: impl Into<SharedString>,
+    on: bool,
+) -> Stateful<Div> {
+    toggle_base(id, on, true)
+        .pl(px(8.))
+        .child(icon(path).text_color(rgb(if on {
+            colors().accent_ink
+        } else {
+            colors().muted
+        })))
+        .child(label.into())
 }
 
 /// Toggle with a leading icon.
@@ -512,13 +545,9 @@ pub fn icon_toggle(
     label: impl Into<SharedString>,
     on: bool,
 ) -> Stateful<Div> {
-    toggle_base(id, on)
+    toggle_base(id, on, false)
         .pl(px(8.))
-        .child(icon(path).text_color(rgb(if on {
-            colors().accent_ink
-        } else {
-            colors().muted
-        })))
+        .child(icon(path).text_color(rgb(if on { colors().text } else { colors().muted })))
         .child(label.into())
 }
 
@@ -558,7 +587,7 @@ pub fn checkbox(
             div()
                 .flex_none()
                 .size(px(16.))
-                .rounded(px(4.))
+                .rounded(px(RADIUS_S))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -589,7 +618,7 @@ pub fn icon_button(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(6.))
+        .rounded(px(RADIUS))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(colors().raised)))
         .tooltip(tooltip(tip))
@@ -605,7 +634,7 @@ pub fn video_button(
     control(id)
         .size(px(28.))
         .px_0()
-        .rounded(px(6.))
+        .rounded(px(RADIUS))
         .hover(|s| s.bg(rgba(0xffffff26)))
         .tooltip(tooltip(tip))
         .child(icon(path).text_color(rgb(VIDEO_TEXT)))
@@ -650,7 +679,7 @@ pub fn segmented() -> Div {
         .items_center()
         .gap(px(2.))
         .p(px(2.))
-        .rounded(px(10.))
+        .rounded(px(RADIUS_L))
         .bg(rgb(colors().bg_deep))
         .border_1()
         .border_color(hairline())
@@ -680,6 +709,13 @@ pub fn hint(text: impl Into<SharedString>) -> Div {
         .line_height(px(16.))
         .text_color(rgb(colors().muted))
         .child(text.into())
+}
+
+/// One line of text cut short with an ellipsis. GPUI cuts a no-wrap line at the first
+/// width it is measured at, so the ellipsis only lands right inside a parent of a set
+/// width (`w(..)`, not `flex_1`); elsewhere a long line is clipped at the edge.
+pub fn one_line(text: impl Into<SharedString>) -> Div {
+    div().min_w_0().truncate().child(text.into())
 }
 
 /// Mono meta text, like timestamps and counts.
@@ -716,7 +752,7 @@ pub fn card() -> Div {
         .flex_col()
         .gap(px(12.))
         .p(px(16.))
-        .rounded(px(12.))
+        .rounded(px(RADIUS_L))
         .bg(rgb(colors().card))
         .border_1()
         .border_color(hairline())
@@ -731,7 +767,7 @@ pub fn row(id: impl Into<ElementId>) -> Stateful<Div> {
         .flex()
         .items_center()
         .gap(px(8.))
-        .rounded(px(6.))
+        .rounded(px(RADIUS))
         .text_size(px(13.))
         .text_color(rgb(colors().text))
         .cursor_pointer()
@@ -759,7 +795,7 @@ impl Render for Tooltip {
             .font_family(FONT)
             .px(px(8.))
             .py(px(4.))
-            .rounded(px(6.))
+            .rounded(px(RADIUS))
             .bg(rgb(colors().raised))
             .border_1()
             .border_color(hairline())

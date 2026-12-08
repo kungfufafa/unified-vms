@@ -619,7 +619,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x5b9bf84d),
+                    rgba(theme::SELECTION),
                 )),
                 None,
             )
@@ -683,8 +683,8 @@ impl Render for TextInput {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(22.))
-                .rounded(px(4.))
+                .size(px(24.))
+                .rounded(px(crate::theme::RADIUS_S))
                 .cursor(CursorStyle::PointingHand)
                 .hover(|s| s.bg(rgb(theme::colors().hover)))
                 .tooltip(theme::tooltip(tip))
@@ -725,7 +725,7 @@ impl Render for TextInput {
                     .items_center()
                     .gap_1()
                     .px(px(10.))
-                    .rounded(px(8.))
+                    .rounded(px(crate::theme::RADIUS))
                     .border_1()
                     .border_color(if focused {
                         rgb(theme::colors().accent_ink)

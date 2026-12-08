@@ -17,6 +17,18 @@ Legend:
 No row is HW yet. Hardware evidence is required before pilot gate G1 (PRD §11). The checklist is in
 [`VERIFICATION.md`](VERIFICATION.md#hardware-checklist).
 
+Dahua and Imou devices can also be added by serial number, username and password over Dahua P2P,
+as in SmartPSS and DMSS (`crates/vms-vendors/src/p2p.rs`). The device's video and web ports are
+carried over the P2P session, so everything in the Dahua (CGI) column then applies to a device with
+the web API, and live view to a camera without it. Status: **Impl** against an in-process stand-in
+for the P2P service and a device; the handshake's first requests were also checked against the real
+service with a serial no device has. The protocol is unpublished and follows the reverse-engineering
+work `khoanguyen-3fc/dh-p2p`. Tried on one real recorder (Dahua DH-XVR1A08, firmware 3.218): the
+handshake, sign-in, device details and answers on the video and web ports worked, through the relay
+and, in about one attempt in four from the test network, over the direct (hole-punched) route.
+Not yet verified: live video on screen, recordings, a device that asks for sign-in at the P2P step,
+and behaviour under real packet loss (lost packets are resent, tested only against the stand-in).
+
 | Capability | Hikvision (ISAPI) | Dahua (CGI) | EZVIZ (local RTSP) | Generic RTSP |
 |---|---|---|---|---|
 | Add with a connection test (nothing saved until it passes) | Impl + Sim | Impl | Impl + Sim | No add or edit UI; existing devices only |
@@ -37,10 +49,20 @@ No row is HW yet. Hardware evidence is required before pilot gate G1 (PRD §11).
 | Timeline playback | Impl + Sim (`/Streaming/tracks/{N}01?starttime=…&endtime=…`, UTC; the simulator ignores the times) | Impl (`/cam/playback`, device-local time) | Requires integration | Unsupported |
 | MP4 clip export | Impl + Sim | Impl | Requires integration | Unsupported |
 | Device clock offset | Impl + Sim (`/ISAPI/System/time`) | Impl (`global.cgi?action=getCurrentTime`) | Not available | Not available |
-| PTZ | Detected only (`/ISAPI/PTZCtrl/channels`); no PTZ control in the app | Detected only (`ptz.cgi?action=getCurrentProtocolCaps`) | Requires integration | Unsupported |
-| Events | Not implemented | Not implemented | Requires integration | Unsupported |
+| PTZ | Impl, not tried on a device: a pad on the tile sends short moves (`PUT /ISAPI/PTZCtrl/channels/{N}/continuous`, then zeros to stop) | Impl, not tried on a device (`ptz.cgi?action=start` then `action=stop` with the same code), also over P2P | Requires integration | Unsupported |
+| Device restart | Impl, not tried on a device (`PUT /ISAPI/System/reboot`) | Impl, not tried on a device (`magicBox.cgi?action=reboot`), also over P2P | Not available | Not available |
+| Pause and resume in playback | Impl: the pipeline pauses and the device is asked to hold the stream; not tried on a device | Impl: same | Requires integration | Unsupported |
+| Sound in live view | Impl: one tile at a time, when the stream carries audio; not tried on a device | Impl: same | Impl: same | Impl: same |
+| Snapshot of a tile | Impl: the frame as the tile plays it, saved as JPEG | Impl | Impl | Impl |
+| Events | Impl: the Events page lists motion, alarm and event recordings found by recording search | Impl: same | Requires integration | Unsupported |
+| Live alarms | Impl, not tried on a device: switched on from the Events page, one open `GET /ISAPI/Event/notification/alertStream` per device; motion, line crossing, intrusion, alarm input, covered camera and video loss show as a banner and in a list | Impl, not tried on a device (`eventManager.cgi?action=attach`, sign of life every 5 s); not over P2P | Requires integration | Unsupported |
+| Set device clock | Impl, not tried on a device: `PUT /ISAPI/System/time` with `timeMode manual`, keeping the time zone, so the device stops following its NTP server | Impl, not tried on a device (`global.cgi?action=setCurrentTime`), also over P2P | Not available | Not available |
+| Playback speed and step | Impl, not tried on a device: ½×, 1×, 2×, 4× by a rate seek (a device may refuse, the app says so); Step plays a quarter second while paused, not exactly one frame | Impl: same | Requires integration | Impl: same |
+| Play one time on all cameras | Impl: every tile of the view plays the same time; each tile then runs on its own clock, with no resync | Impl: same | Requires integration | Impl: same |
+| Main stream and digital zoom per tile | Impl: HD/SD switch and 2×/4× zoom of the picture as received | Impl | Impl | Impl |
+| Talk to a device | Impl, not tried on a device: a Talk button on the tile sends this computer's microphone as G.711 for at most 2 minutes (`TwoWayAudio/channels/{id}/open`, `audioData`, `close`). It is the device's own audio output: on a recorder, the recorder's speaker. Plain HTTP only | Impl, not tried on a device (`audio.cgi?action=postAudio`, G.711A); plain HTTP only, not over P2P | Requires integration | Unsupported |
 | HTTPS | Impl: certificates from public authorities only (see below) | Impl: same | n/a | n/a |
-| LAN discovery (SADP, ConfigTool, ONVIF) | None: enter the IP address | None | None | None |
+| LAN discovery | Impl, not tried on a device: answers to the SADP search (UDP 37020) and to ONVIF WS-Discovery (UDP 3702) | Impl, not tried on a device: ONVIF WS-Discovery only, so ONVIF must be on; no ConfigTool search | ONVIF WS-Discovery when the camera answers it | Found, but the brand has to be picked by hand |
 | Setup file (export and import, with passwords) | Impl + Sim | Impl | Impl | Impl |
 
 ## What the connection test checks
@@ -237,7 +259,13 @@ network) would get the password once in clear text.
 These are follow-ups, not part of the current release:
 - SHA-256 digest sign-in.
 - HTTPS certificate pinning.
-- LAN discovery (SADP, ConfigTool, ONVIF).
+- LAN discovery by Dahua's own search (ConfigTool), for devices with ONVIF switched off.
+- Talk: only G.711 devices, no echo cancelling (sound in live view of the same camera can feed back),
+  and not over HTTPS or P2P.
+- Live alarms: no notification from the operating system (only inside the app window), the watch is
+  switched on per sign-in and isn't remembered, and devices added while it runs are watched after it
+  is switched off and on again.
+- Exact single-frame step and frame-accurate sync between cameras in playback.
 - Hikvision hybrid DVRs that number IP channels from 33: IP cameras whose numbers collide with analog
   inputs aren't shown ("Some IP cameras on this recorder can't be shown yet").
 - Dahua: empty `ChannelTitle` slots are listed as cameras named "Channel N".

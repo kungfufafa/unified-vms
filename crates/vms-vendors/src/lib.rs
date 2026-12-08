@@ -12,15 +12,20 @@
 //! exercised against synthetic fixtures only. See `docs/COMPATIBILITY.md`.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod alarms;
 mod auth;
 mod cloud;
 mod dahua;
+mod dahua_p2p;
+pub mod discovery;
 mod ezviz;
 mod generic;
 mod hikvision;
 mod http;
+mod p2p;
 mod probe;
 mod rtsp;
+pub mod talk;
 #[cfg(test)]
 mod test_support;
 mod xml;
@@ -106,6 +111,48 @@ impl<'a> DeviceContext<'a> {
         self.http.request(
             &format!("{}{path}", self.base_url()),
             Some(body),
+            self.credential,
+            Some(self.device.vendor),
+        )
+    }
+
+    /// PUT an XML body to a path of the device's web API.
+    pub(crate) fn put_xml(&self, path: &str, body: &str) -> VmsResult<HttpResponse> {
+        self.http.put_xml(
+            &format!("{}{path}", self.base_url()),
+            body,
+            self.credential,
+            Some(self.device.vendor),
+        )
+    }
+
+    /// Opens a path of the device's web API that the device keeps writing to, for at
+    /// most `read_for`. Signs in like [`DeviceContext::get`].
+    pub(crate) fn open_stream(
+        &self,
+        path: &str,
+        read_for: std::time::Duration,
+    ) -> VmsResult<Box<dyn std::io::Read + Send>> {
+        self.http.open_stream(
+            &format!("{}{path}", self.base_url()),
+            self.credential,
+            Some(self.device.vendor),
+            read_for,
+        )
+    }
+
+    /// Starts a request to a path of the device's web API whose body is written bit by
+    /// bit. Signs in like [`DeviceContext::get`]. Plain HTTP only.
+    pub(crate) fn open_upload(
+        &self,
+        method: &'static str,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> VmsResult<std::net::TcpStream> {
+        self.http.open_upload(
+            method,
+            &format!("{}{path}", self.base_url()),
+            headers,
             self.credential,
             Some(self.device.vendor),
         )
@@ -365,18 +412,91 @@ pub trait VendorAdapter: Send + Sync {
             "the device has no local web API",
         ))
     }
+
+    /// Sets the device's clock to `now`, in the device's own time zone. On Hikvision this
+    /// switches the clock to manual, so a recorder that followed an NTP server stops
+    /// following it. Brands without it here fail with [`DeviceProblem::ApiUnavailable`]
+    /// without contacting the device.
+    fn set_clock(&self, ctx: &DeviceContext, now: chrono::DateTime<chrono::Utc>) -> VmsResult<()> {
+        let _ = (ctx, now);
+        Err(VmsError::device(
+            DeviceProblem::ApiUnavailable,
+            "this brand's clock can't be set from here",
+        ))
+    }
+
+    /// Opens a line to the speaker of `channel` (see [`talk`]). Brands without it here fail
+    /// with [`DeviceProblem::ApiUnavailable`] without contacting the device.
+    fn talk(&self, ctx: &DeviceContext, channel: &Channel) -> VmsResult<talk::TalkLine> {
+        let _ = (ctx, channel);
+        Err(VmsError::device(
+            DeviceProblem::ApiUnavailable,
+            "devices of this brand can't be talked to from here",
+        ))
+    }
+
+    /// Opens the device's stream of alarms as they happen (see [`alarms`]). The stream
+    /// holds no credential and ends by itself after a while; open a new one to go on.
+    /// Brands without it here fail with [`DeviceProblem::ApiUnavailable`] without
+    /// contacting the device.
+    fn alarms(&self, ctx: &DeviceContext) -> VmsResult<alarms::AlarmStream> {
+        let _ = ctx;
+        Err(VmsError::device(
+            DeviceProblem::ApiUnavailable,
+            "alarms of this brand can't be watched from here",
+        ))
+    }
+
+    /// Restarts the device. It is away for a minute or two and records nothing meanwhile.
+    /// Brands without it here fail with [`DeviceProblem::ApiUnavailable`] without contacting
+    /// the device.
+    fn reboot(&self, ctx: &DeviceContext) -> VmsResult<()> {
+        let _ = ctx;
+        Err(VmsError::device(
+            DeviceProblem::ApiUnavailable,
+            "this brand can't be restarted from here",
+        ))
+    }
+
+    /// Starts (`start`) or stops the move `mv` of a PTZ camera. A started move goes on until
+    /// it is stopped, so every start needs its stop. Brands without PTZ here fail with an
+    /// unsupported-capability error without contacting the device.
+    fn ptz(
+        &self,
+        ctx: &DeviceContext,
+        channel: &Channel,
+        mv: vms_domain::PtzMove,
+        start: bool,
+    ) -> VmsResult<()> {
+        let _ = (ctx, channel, mv, start);
+        Err(VmsError::unsupported(
+            vms_domain::CapabilityKind::Ptz,
+            "PTZ isn't available for this brand here",
+        ))
+    }
 }
 
 pub fn adapter_for(vendor: Vendor) -> Arc<dyn VendorAdapter> {
     match vendor {
-        Vendor::EzvizCloud | Vendor::HikConnect | Vendor::DahuaEasy4ip | Vendor::Imou => {
-            Arc::new(cloud::CloudAdapter(vendor))
-        }
+        Vendor::EzvizCloud | Vendor::HikConnect => Arc::new(cloud::CloudAdapter(vendor)),
+        Vendor::DahuaEasy4ip | Vendor::Imou => Arc::new(dahua_p2p::DahuaP2pAdapter(vendor)),
         Vendor::Dahua => Arc::new(DahuaAdapter),
         Vendor::Hikvision => Arc::new(HikvisionAdapter),
         Vendor::Ezviz => Arc::new(EzvizAdapter),
         Vendor::GenericRtsp => Arc::new(GenericRtspAdapter),
     }
+}
+
+/// Where video of `device` is played from: the device's own host and video port, or the
+/// loopback port that leads to a device reached by serial number once it was contacted in
+/// this process. `vms-media` keeps what it knows about a device's sign-in under this address.
+pub fn media_endpoint(device: &Device) -> (String, u16) {
+    if matches!(device.vendor, Vendor::DahuaEasy4ip | Vendor::Imou)
+        && let Some(port) = p2p::local_rtsp_port(&device.host)
+    {
+        return ("127.0.0.1".to_string(), port);
+    }
+    (device.host.clone(), device.rtsp_port)
 }
 
 /// Time limit of one device request, and of the live video check of a probe.

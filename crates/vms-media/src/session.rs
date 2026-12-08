@@ -29,6 +29,8 @@ pub struct LiveConfig {
     pub policy: ReconnectPolicy,
     /// Finite sources (recording playback) end on EOS instead of reconnecting.
     pub end_on_eos: bool,
+    /// Play the stream's sound on this computer's speakers, when it carries any.
+    pub audio: bool,
     /// Called from the worker thread after each new frame or state change.
     pub notify: Option<Notifier>,
 }
@@ -44,6 +46,7 @@ impl Default for LiveConfig {
             stall_timeout: Duration::from_secs(6),
             policy: ReconnectPolicy::default(),
             end_on_eos: false,
+            audio: false,
             notify: None,
         }
     }
@@ -73,6 +76,12 @@ struct Shared {
     generation: AtomicU64,
     consumed: AtomicU64,
     stop: AtomicBool,
+    /// The viewer asked to hold the picture (recordings only).
+    paused: AtomicBool,
+    /// Playback speed the viewer asked for, in hundredths (100 is normal speed).
+    rate: AtomicU64,
+    /// The device didn't take the last speed asked for.
+    rate_refused: AtomicBool,
     notify: Option<Notifier>,
     /// Why the device wouldn't let the session sign in, once it went offline for that.
     refusal: Mutex<Option<AuthRefusal>>,
@@ -115,6 +124,9 @@ impl LiveSession {
             generation: AtomicU64::new(0),
             consumed: AtomicU64::new(0),
             stop: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            rate: AtomicU64::new(100),
+            rate_refused: AtomicBool::new(false),
             notify: cfg.notify.clone(),
             refusal: Mutex::new(None),
         });
@@ -130,6 +142,37 @@ impl LiveSession {
             });
         }
         Self { shared, thread }
+    }
+
+    /// Holds the picture (`true`) or lets it run again. Meant for recordings: the device is
+    /// asked to pause the stream, so playback goes on from the same moment. The worker
+    /// applies it within a few tens of milliseconds.
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.paused.store(paused, Ordering::Release);
+    }
+
+    /// Asks for recordings to play `rate` times as fast (0.5 to 8). The device is asked to
+    /// send the stream at that speed; one that can't keeps normal speed, and
+    /// [`LiveSession::rate_refused`] says so.
+    pub fn set_rate(&self, rate: f64) {
+        let hundredths = (rate.clamp(0.25, 16.) * 100.).round() as u64;
+        self.shared.rate_refused.store(false, Ordering::Release);
+        self.shared.rate.store(hundredths, Ordering::Release);
+    }
+
+    /// The playback speed in effect or asked for (1.0 is normal).
+    pub fn rate(&self) -> f64 {
+        self.shared.rate.load(Ordering::Acquire) as f64 / 100.
+    }
+
+    /// Whether the device didn't take the last speed asked for.
+    pub fn rate_refused(&self) -> bool {
+        self.shared.rate_refused.load(Ordering::Acquire)
+    }
+
+    /// Whether the viewer asked to hold the picture.
+    pub fn paused(&self) -> bool {
+        self.shared.paused.load(Ordering::Acquire)
     }
 
     pub fn state(&self) -> SessionState {
@@ -356,9 +399,56 @@ fn play(
     let started = Instant::now();
     let mut last_frame: Option<Instant> = None;
     let mut window = (Instant::now(), 0u32);
+    let mut held = false;
+    let mut rate = 100u64;
     loop {
         if shared.stopped() {
             return Outcome::Stopped;
+        }
+        // Pause and resume as the viewer asks. While held no frames come, which is no stall.
+        let want_held = shared.paused.load(Ordering::Acquire);
+        if want_held != held {
+            let target = if want_held {
+                gst::State::Paused
+            } else {
+                gst::State::Playing
+            };
+            if guard.0.set_state(target).is_err() {
+                return failed(
+                    FailureKind::Transport,
+                    "pipeline refused to pause or resume",
+                    last_frame.is_some(),
+                );
+            }
+            held = want_held;
+            if held {
+                shared.set_state(SessionState::Paused);
+            } else if last_frame.is_some() {
+                last_frame = Some(Instant::now());
+            }
+        }
+        if held && last_frame.is_some() {
+            last_frame = Some(Instant::now());
+        }
+        // A new playback speed, once pictures arrive: the source asks the device for it.
+        let want_rate = shared.rate.load(Ordering::Acquire);
+        if want_rate != rate && last_frame.is_some() && !held {
+            let asked = guard.0.seek(
+                want_rate as f64 / 100.,
+                gst::SeekFlags::FLUSH,
+                gst::SeekType::None,
+                gst::ClockTime::NONE,
+                gst::SeekType::None,
+                gst::ClockTime::NONE,
+            );
+            if asked.is_ok() {
+                rate = want_rate;
+                last_frame = Some(Instant::now());
+            } else {
+                shared.rate.store(rate, Ordering::Release);
+                shared.rate_refused.store(true, Ordering::Release);
+                shared.ping();
+            }
         }
         let had = last_frame.is_some();
         // A cancelled request ends the attempt at once, whatever rtspsrc does next.
@@ -420,7 +510,9 @@ fn play(
                 *shared.frame.lock() = Some(frame);
                 shared.generation.fetch_add(1, Ordering::AcqRel);
                 last_frame = Some(now);
-                shared.set_state(SessionState::Playing);
+                if !held {
+                    shared.set_state(SessionState::Playing);
+                }
                 shared.ping();
             }
             None => {
@@ -534,14 +626,25 @@ fn build_pipeline(
                 });
             }
             let convert_weak = convert.downgrade();
+            let pipeline_weak = pipeline.downgrade();
+            let audio = cfg.audio;
             decode.connect_pad_added(move |_, pad| {
                 let Some(convert) = convert_weak.upgrade() else {
                     return;
                 };
-                let is_video = pad
+                let kind = pad
                     .current_caps()
-                    .and_then(|c| c.structure(0).map(|s| s.name().starts_with("video/")))
-                    .unwrap_or(false);
+                    .and_then(|c| c.structure(0).map(|s| s.name().to_string()))
+                    .unwrap_or_default();
+                if audio
+                    && kind.starts_with("audio/")
+                    && let Some(pipeline) = pipeline_weak.upgrade()
+                    && let Err(e) = link_audio(&pipeline, pad)
+                {
+                    // Sound is extra: the picture plays on without it.
+                    tracing::warn!(error = %e, "failed to play the stream's sound");
+                }
+                let is_video = kind.starts_with("video/");
                 if let Some(sinkpad) = convert.static_pad("sink")
                     && is_video
                     && !sinkpad.is_linked()
@@ -554,6 +657,33 @@ fn build_pipeline(
         }
     }
     Ok((pipeline, sink))
+}
+
+/// Plays a decoded audio pad on the default output. Only the first audio pad is played.
+fn link_audio(pipeline: &gst::Pipeline, pad: &gst::Pad) -> Result<(), String> {
+    if pipeline.by_name("vms-audio-queue").is_some() {
+        return Ok(());
+    }
+    let queue = gst::ElementFactory::make("queue")
+        .name("vms-audio-queue")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let convert = make("audioconvert")?;
+    let resample = make("audioresample")?;
+    let sink = make("autoaudiosink")?;
+    let chain = [&queue, &convert, &resample, &sink];
+    pipeline.add_many(chain).map_err(|e| e.to_string())?;
+    gst::Element::link_many(chain).map_err(|e| e.to_string())?;
+    for element in chain {
+        element
+            .sync_state_with_parent()
+            .map_err(|e| e.to_string())?;
+    }
+    let sinkpad = queue
+        .static_pad("sink")
+        .ok_or("audio queue has no sink pad")?;
+    pad.link(&sinkpad).map_err(|e| format!("{e:?}"))?;
+    Ok(())
 }
 
 /// Sets up an rtspsrc: latency, TCP, the credentials (as properties, never in the URI) and

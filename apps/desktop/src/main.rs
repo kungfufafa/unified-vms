@@ -5,12 +5,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod alarms;
 mod assets;
 mod device_rules;
+mod device_tools;
 mod device_wizard;
 mod dialog;
+mod events;
 mod grid;
 mod label_qr;
+mod live_tools;
 mod location_rules;
 mod login;
 mod organize;

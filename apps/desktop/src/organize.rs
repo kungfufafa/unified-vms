@@ -93,7 +93,7 @@ impl Root {
         self.show_recordings = false;
         self.rec.clear_results();
         self.selected = 0;
-        self.set_grid(grid, window, cx);
+        self.resize_grid(grid, window, cx);
         let opens: Vec<(usize, Channel)> = slots
             .iter()
             .enumerate()
@@ -280,7 +280,7 @@ impl Root {
             .flex_col()
             .gap(px(2.))
             .p(px(6.))
-            .rounded(px(8.))
+            .rounded(px(RADIUS))
             .bg(rgb(colors().bg_deep))
             .border_1()
             .border_color(hairline());
@@ -303,7 +303,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .rounded(px(6.))
+                    .rounded(px(RADIUS))
                     .hover(|s| s.bg(rgb(colors().raised)))
                     .child(meta(format!("#{}", idx + 1)))
                     .child(
@@ -327,7 +327,7 @@ impl Root {
                     .when(idx > 0, |row| {
                         row.child(
                             icon_button(("loc-up", idx), crate::assets::ICON_ARROW_UP, "Move up")
-                                .size(px(22.))
+                                .size(px(24.))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(Dialog::Location(loc)) = &mut this.dialog {
                                         move_member(&mut loc.selected, idx, -1);
@@ -343,7 +343,7 @@ impl Root {
                                 crate::assets::ICON_ARROW_DOWN,
                                 "Move down",
                             )
-                            .size(px(22.))
+                            .size(px(24.))
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     if let Some(Dialog::Location(loc)) = &mut this.dialog {
@@ -356,7 +356,7 @@ impl Root {
                     })
                     .child(
                         icon_button(("loc-rm", idx), crate::assets::ICON_X, "Remove")
-                            .size(px(22.))
+                            .size(px(24.))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(Dialog::Location(loc)) = &mut this.dialog {
                                     loc.selected.remove(idx);
@@ -375,7 +375,7 @@ impl Root {
             .flex_col()
             .gap(px(8.))
             .p(px(8.))
-            .rounded(px(8.))
+            .rounded(px(RADIUS))
             .bg(rgb(colors().bg_deep))
             .border_1()
             .border_color(hairline());
@@ -397,7 +397,7 @@ impl Root {
             let toggle_ids = dev_ids.clone();
             let mut block = div().flex().flex_col().gap(px(2.)).child(
                 div()
-                    .h(px(26.))
+                    .h(px(28.))
                     .px(px(4.))
                     .flex()
                     .items_center()

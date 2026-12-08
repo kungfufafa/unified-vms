@@ -107,6 +107,27 @@ fn read_payload(text: &str, vendor: Vendor, serials: &mut BTreeSet<String>) {
             serials.insert(sn.to_ascii_uppercase());
         }
     };
+    // The device card DMSS shares ("Share device" › QR): gzip in base64 over a JSON list
+    // whose "ip" holds the serial of a device added by serial number.
+    if vendor.uses_p2p()
+        && let Some(card) = dmss_card(text)
+    {
+        let devices = match card {
+            serde_json::Value::Array(devices) => devices,
+            device => vec![device],
+        };
+        for device in &devices {
+            if let Some(sn) = device["ip"].as_str()
+                && (8..=32).contains(&sn.len())
+                && sn.bytes().all(|b| b.is_ascii_alphanumeric())
+                && sn.bytes().any(|b| b.is_ascii_alphabetic())
+            {
+                add(sn);
+            }
+        }
+        return;
+    }
+
     // The bare QR on the recorder's P2P screen. A short verification code or
     // a hyphenated camera model on the same label is not a bare serial.
     if text.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -176,6 +197,24 @@ fn read_payload(text: &str, vendor: Vendor, serials: &mut BTreeSet<String>) {
             add(value.trim().trim_matches('"'));
         }
     }
+}
+
+/// The JSON inside a DMSS device card, at most 64 KiB of it.
+fn dmss_card(text: &str) -> Option<serde_json::Value> {
+    use base64::Engine;
+    use std::io::Read;
+    if !text.starts_with("H4sI") {
+        return None;
+    }
+    let packed = base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .ok()?;
+    let mut json = Vec::new();
+    flate2::read::GzDecoder::new(packed.as_slice())
+        .take(64 * 1024)
+        .read_to_end(&mut json)
+        .ok()?;
+    serde_json::from_slice(&json).ok()
 }
 
 fn serial_key(key: &str) -> bool {
@@ -277,6 +316,38 @@ mod tests {
         assert_eq!(scan(&path, Vendor::HikConnect), Err(NO_SERIAL));
         std::fs::write(&path, b"invalid photo").unwrap();
         assert_eq!(scan(&path, Vendor::HikConnect), Err(UNREADABLE));
+    }
+
+    #[test]
+    fn reads_the_serial_from_a_dmss_device_card() {
+        use base64::Engine;
+        use std::io::Write;
+        let card = |json: &str| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            gz.write_all(json.as_bytes()).unwrap();
+            base64::engine::general_purpose::STANDARD.encode(gz.finish().unwrap())
+        };
+        for (json, expected) in [
+            (
+                r#"[{"deviceType":0,"ip":"5TEST00ABC10042","port":"37777","deviceName":"Toko","userName":"admin","passWord":"secret"}]"#,
+                Some("5TEST00ABC10042"),
+            ),
+            // Added by address in DMSS: no serial to read.
+            (r#"[{"ip":"192.168.1.108","port":"37777"}]"#, None),
+            (r#"[{"ip":"1234567890"}]"#, None),
+            (r#"{"sn":"5TEST00ABC10042"}"#, None),
+        ] {
+            let mut serials = BTreeSet::new();
+            read_payload(&card(json), Vendor::Imou, &mut serials);
+            assert_eq!(
+                serials.into_iter().collect::<Vec<_>>(),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{json}"
+            );
+        }
+        let mut serials = BTreeSet::new();
+        read_payload("H4sIAAAA-not-a-card", Vendor::DahuaEasy4ip, &mut serials);
+        assert!(serials.is_empty());
     }
 
     #[test]

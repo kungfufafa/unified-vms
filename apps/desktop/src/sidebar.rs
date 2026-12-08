@@ -106,7 +106,7 @@ impl Root {
             Page::Audit if !self.perms.view_audit => self.page = Page::Live,
             _ => {}
         }
-        let nav = |id, path, label, page| icon_toggle(id, path, label, self.page == page);
+        let nav = |id, path, label, page| nav_tab(id, path, label, self.page == page);
         let header = div()
             .flex_none()
             .flex()
@@ -145,6 +145,27 @@ impl Root {
                     cx.notify();
                 })),
             )
+            .child(
+                nav_tab(
+                    "nav-events",
+                    crate::assets::ICON_BELL,
+                    if self.alarms.unseen > 0 {
+                        format!("Events ({})", self.alarms.unseen)
+                    } else {
+                        "Events".to_string()
+                    },
+                    self.page == Page::Events,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.page == Page::Users {
+                        this.forget_new_password(cx);
+                    }
+                    this.close_recordings(window, cx);
+                    this.page = Page::Events;
+                    this.alarms.unseen = 0;
+                    cx.notify();
+                })),
+            )
             .when(self.perms.manage_users, |d| {
                 d.child(
                     nav("nav-users", crate::assets::ICON_USERS, "Users", Page::Users).on_click(
@@ -173,7 +194,7 @@ impl Root {
             .child(self.render_theme_toggle(cx));
         let content = match self.page {
             Page::Live => self.render_live(window, cx).into_any_element(),
-            Page::Users | Page::Audit => div()
+            Page::Users | Page::Audit | Page::Events => div()
                 .id(("admin-page", usize::from(self.page == Page::Audit)))
                 .size_full()
                 .overflow_y_scroll()
@@ -181,6 +202,7 @@ impl Root {
                 .bg(rgb(colors().card))
                 .child(div().max_w(px(900.)).mx_auto().child(match self.page {
                     Page::Users => self.render_users(cx),
+                    Page::Events => self.render_events(cx),
                     _ => self.render_audit(),
                 }))
                 .into_any_element(),
@@ -197,10 +219,11 @@ impl Root {
         let cameras = self.has_cameras();
         let compact = window.viewport_size().width < px(RECORDINGS_COMPACT_WIDTH);
         if let Some(recordings) = self.render_recordings(compact, cx) {
+            // The recording dock sits under the video, as wide as the window.
             return div()
                 .size_full()
                 .flex()
-                .when(compact, |d| d.flex_col())
+                .flex_col()
                 .child(
                     div()
                         .flex_1()
@@ -240,13 +263,13 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(6.))
+                    .rounded(px(RADIUS))
                     .cursor_pointer()
-                    .when(on, |d| d.bg(rgb(colors().selected)))
+                    .when(on, |d| d.bg(rgb(colors().hover)))
                     .when(!on, |d| d.hover(|s| s.bg(rgb(colors().hover))))
                     .tooltip(tooltip(tip))
                     .child(icon(path).text_color(rgb(if on {
-                        colors().accent_ink
+                        colors().text
                     } else {
                         colors().muted
                     })))
@@ -374,22 +397,27 @@ impl Root {
     }
 
     /// The buttons of a row's actions, on the row's own background.
-    fn row_actions(selected: bool) -> Div {
+    fn row_actions(bg: u32) -> Div {
         div()
             .h_full()
             .flex()
             .items_center()
             .gap(px(2.))
-            .rounded_r(px(6.))
-            .bg(rgb(row_bg(selected)))
+            .rounded_r(px(RADIUS))
+            .bg(rgb(bg))
     }
 
     /// `actions` over the right end of a row, `right` from its edge: always shown on the
     /// selected row, else only while the row is hovered. They take no room of their own, so
     /// the name and the second line keep the whole width while the actions are hidden; a
-    /// short fade leads into them.
-    fn action_overlay(group: SharedString, selected: bool, right: f32, actions: Div) -> Div {
-        let bg = row_bg(selected);
+    /// short fade leads into them. `bg` is the row's background while they show.
+    fn action_overlay(
+        group: SharedString,
+        selected: bool,
+        bg: u32,
+        right: f32,
+        actions: Div,
+    ) -> Div {
         div()
             .absolute()
             .top_0()
@@ -511,7 +539,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .rounded(px(6.))
+                    .rounded(px(RADIUS))
                     .when(selected, |d| d.bg(rgb(colors().selected)))
                     .child(icon(crate::assets::ICON_SITE))
                     .child(
@@ -540,8 +568,9 @@ impl Root {
                             .child(Self::action_overlay(
                                 group.clone(),
                                 selected,
+                                row_bg(selected),
                                 2.,
-                                Self::row_actions(selected)
+                                Self::row_actions(row_bg(selected))
                                     .child(
                                         icon_button(
                                             SharedString::from(format!("site-edit-{}", site.id)),
@@ -591,8 +620,11 @@ impl Root {
                     let c = ch.clone();
                     let e = ch.clone();
                     let shown_now = on_screen.contains(&ch.id);
+                    let group = SharedString::from(format!("ch-{}", ch.id));
                     list = list.child(
-                        row(SharedString::from(format!("ch-{}", ch.id)))
+                        row(group.clone())
+                            .group(group.clone())
+                            .relative()
                             .pl(px(32.))
                             .pr(px(2.))
                             .child(
@@ -602,10 +634,12 @@ impl Root {
                                     colors().muted
                                 })),
                             )
+                            // A set width (the row's 208 less its padding, icon and gap), so a
+                            // long name ends in an ellipsis.
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .flex_none()
+                                    .w(px(150.))
                                     .truncate()
                                     .text_color(rgb(if shown_now {
                                         colors().text
@@ -614,20 +648,27 @@ impl Root {
                                     }))
                                     .child(ch.name.clone()),
                             )
+                            // The pencil shows while the row is hovered, on the hover surface.
                             .when(admin, |d| {
-                                d.child(
-                                    icon_button(
-                                        SharedString::from(format!("edit-{}", ch.id)),
-                                        crate::assets::ICON_PENCIL,
-                                        "Edit camera",
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.open_editor(e.clone(), cx)
-                                        },
-                                    )),
-                                )
+                                d.child(Self::action_overlay(
+                                    group,
+                                    false,
+                                    colors().raised,
+                                    2.,
+                                    Self::row_actions(colors().raised).child(
+                                        icon_button(
+                                            SharedString::from(format!("edit-{}", ch.id)),
+                                            crate::assets::ICON_PENCIL,
+                                            "Edit camera",
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_editor(e.clone(), cx)
+                                            }),
+                                        ),
+                                    ),
+                                ))
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.assign_channel(&c, window, cx)
@@ -771,7 +812,7 @@ impl Root {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .rounded(px(10.))
+                        .rounded(px(RADIUS_L))
                         .border_1()
                         .border_color(hairline())
                         .bg(rgb(colors().card))
@@ -859,7 +900,7 @@ impl Root {
             .flex()
             .items_center()
             .gap(px(4.))
-            .rounded(px(6.))
+            .rounded(px(RADIUS))
             .when(selected, |d| d.bg(rgb(colors().selected)))
             .child(
                 icon_button(
@@ -875,7 +916,7 @@ impl Root {
                         "Collapse cameras"
                     },
                 )
-                .size(px(22.))
+                .size(px(24.))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     if !this.collapsed_devices.remove(&collapse_id) {
@@ -885,13 +926,15 @@ impl Root {
                 })),
             )
             .child(icon(crate::assets::ICON_DEVICE))
+            // A set width, so long names end in an ellipsis (see `one_line`): the row's 202
+            // less the chevron, the icon, the gaps and, where it shows, the status dot.
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .flex_none()
+                    .w(px(if admin && !generic { 134. } else { 154. }))
                     .flex()
                     .flex_col()
-                    .child(div().truncate().child(dev.name.clone()))
+                    .child(one_line(dev.name.clone()))
                     .child(second_line),
             )
             .when(admin, |d| {
@@ -902,9 +945,10 @@ impl Root {
                     .child(Self::action_overlay(
                         group,
                         selected,
+                        row_bg(selected),
                         // Left of the status dot (16 and the gap of 8), which stays visible.
                         if generic { 2. } else { 26. },
-                        Self::row_actions(selected)
+                        Self::row_actions(row_bg(selected))
                             .when(!generic, |d| {
                                 d.child(
                                     icon_button(

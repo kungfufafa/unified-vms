@@ -86,6 +86,11 @@ impl Root {
         let mut opens = Vec::with_capacity(tiles.len());
         for (idx, ch) in tiles {
             self.tiles[idx].main_retry = false;
+            let quality = if self.tiles[idx].force_main {
+                StreamQuality::Main
+            } else {
+                quality
+            };
             opens.push(self.wait_for_live(idx, &ch, quality, window));
         }
         self.run_lookups(opens, window, cx);
@@ -205,8 +210,21 @@ impl Root {
                     && self.rec.channel.as_ref() == Some(&open.channel)
                 {
                     self.rec.mark = Some(range.start);
+                    self.rec.position = Some(range.start);
                 }
-                let cfg = stream_config(self.grid, want);
+                let mut cfg = match want {
+                    // Several cameras play together: each at the size of its tile.
+                    Want::Play(_) if self.sync_playback => {
+                        stream_config(self.grid, Want::Live(StreamQuality::Main))
+                    }
+                    _ => stream_config(self.grid, want),
+                };
+                // The main stream was asked for to see detail: keep its pixels.
+                if matches!(want, Want::Live(_)) && self.tiles[idx].force_main {
+                    cfg.max_width = 1920;
+                    cfg.max_height = 1080;
+                }
+                cfg.audio = self.audio_tile == Some(idx);
                 self.tiles[idx].start(label, d, cfg, window);
             }
             // Recordings can't play: the tile keeps what it shows.
@@ -721,6 +739,13 @@ impl Root {
             cx.notify();
             return;
         }
+        self.resize_grid(g, window, cx);
+    }
+
+    /// Makes the grid `g` cells large and keeps the cameras that still fit. Unlike
+    /// [`Self::set_grid`] it doesn't lay a location's cameras out again, so
+    /// [`Self::apply_slots`] can call it while a location is open.
+    pub fn resize_grid(&mut self, g: GridSize, window: &mut Window, cx: &mut Context<Self>) {
         self.grid = g;
         while self.tiles.len() > g.cells() {
             if let Some(mut t) = self.tiles.pop() {
@@ -747,6 +772,7 @@ impl Root {
 
     fn render_view_bar(&self, cx: &mut Context<Self>) -> Div {
         let admin = self.perms.manage_device;
+        let playing_all = self.sync_playback && self.tiles.iter().any(|t| t.playback.is_some());
         let user_id = self.app.current_user().map(|u| u.id);
         let mut tabs = div()
             .id("view-tabs")
@@ -809,6 +835,20 @@ impl Root {
         }
 
         let mut right = div().flex_none().flex().items_center().gap(px(6.));
+        if playing_all {
+            right = right
+                .child(meta("Playing recordings"))
+                .child(
+                    icon_label_button(
+                        "all-back-to-live",
+                        crate::assets::ICON_ARROW_LEFT,
+                        "Back to live",
+                    )
+                    .h(px(28.))
+                    .on_click(cx.listener(|this, _, window, cx| this.all_back_to_live(window, cx))),
+                )
+                .child(vrule());
+        }
         match &self.active_view {
             ActiveView::Free => {}
             ActiveView::Group { id, page, locked } => {
@@ -847,6 +887,23 @@ impl Root {
                                         }
                                     },
                                 )),
+                            )
+                            .child(
+                                icon_button(
+                                    "tour",
+                                    if self.tour.is_some() {
+                                        crate::assets::ICON_PAUSE
+                                    } else {
+                                        crate::assets::ICON_PLAY
+                                    },
+                                    if self.tour.is_some() {
+                                        "Stop tour"
+                                    } else {
+                                        "Tour: show the next page every 10 seconds"
+                                    },
+                                )
+                                .when(self.tour.is_some(), |b| b.bg(rgb(colors().hover)))
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_tour(cx))),
                             )
                             .child(vrule());
                     }
@@ -1034,6 +1091,131 @@ impl Root {
         }
     }
 
+    /// The PTZ pad of tile `i`: four directions and zoom, on the video. Each press moves
+    /// the camera a short step.
+    fn render_ptz_pad(&self, i: usize, cx: &mut Context<Self>) -> Div {
+        use vms_domain::PtzMove;
+        let key = |id: &'static str, path, tip: &'static str, mv: PtzMove| {
+            video_button((id, i), path, tip).on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.ptz_nudge(i, mv, cx);
+            }))
+        };
+        let gap = || div().size(px(28.));
+        let row = || div().flex().gap(px(2.));
+        div()
+            .absolute()
+            .bottom(px(8.))
+            .right(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .p(px(4.))
+            .rounded(px(RADIUS))
+            .bg(rgba(0x000000b3))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(row().child(gap()).child(key(
+                        "ptz-up",
+                        crate::assets::ICON_ARROW_UP,
+                        "Tilt up",
+                        PtzMove::UP,
+                    )))
+                    .child(
+                        row()
+                            .child(key(
+                                "ptz-left",
+                                crate::assets::ICON_ARROW_LEFT,
+                                "Pan left",
+                                PtzMove::LEFT,
+                            ))
+                            .child(gap())
+                            .child(key(
+                                "ptz-right",
+                                crate::assets::ICON_ARROW_RIGHT,
+                                "Pan right",
+                                PtzMove::RIGHT,
+                            )),
+                    )
+                    .child(row().child(gap()).child(key(
+                        "ptz-down",
+                        crate::assets::ICON_ARROW_DOWN,
+                        "Tilt down",
+                        PtzMove::DOWN,
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(key(
+                        "ptz-in",
+                        crate::assets::ICON_PLUS,
+                        "Zoom in",
+                        PtzMove::ZOOM_IN,
+                    ))
+                    .child(key(
+                        "ptz-out",
+                        crate::assets::ICON_MINUS,
+                        "Zoom out",
+                        PtzMove::ZOOM_OUT,
+                    )),
+            )
+    }
+
+    /// Arrows that move the magnified view of tile `i` around the picture.
+    fn render_zoom_pad(&self, i: usize, cx: &mut Context<Self>) -> Div {
+        let key = |id: &'static str, path, tip: &'static str, dx: f32, dy: f32| {
+            video_button((id, i), path, tip).on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.pan_zoom(i, dx, dy, cx);
+            }))
+        };
+        div()
+            .absolute()
+            .bottom(px(8.))
+            .left(relative(0.5))
+            .ml(px(-64.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .p(px(4.))
+            .rounded(px(RADIUS))
+            .bg(rgba(0x000000b3))
+            .child(key(
+                "zoom-left",
+                crate::assets::ICON_ARROW_LEFT,
+                "Look left",
+                -1.,
+                0.,
+            ))
+            .child(key(
+                "zoom-up",
+                crate::assets::ICON_ARROW_UP,
+                "Look up",
+                0.,
+                -1.,
+            ))
+            .child(key(
+                "zoom-down",
+                crate::assets::ICON_ARROW_DOWN,
+                "Look down",
+                0.,
+                1.,
+            ))
+            .child(key(
+                "zoom-right",
+                crate::assets::ICON_ARROW_RIGHT,
+                "Look right",
+                1.,
+                0.,
+            ))
+    }
+
     pub(super) fn render_tile(
         &self,
         i: usize,
@@ -1054,7 +1236,7 @@ impl Root {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .rounded(px(6.))
+                .rounded(px(RADIUS))
                 .bg(rgba(0x000000b3))
                 .text_size(px(12.))
                 .text_color(rgb(VIDEO_TEXT))
@@ -1085,14 +1267,14 @@ impl Root {
             .h_full()
             .relative()
             .overflow_hidden()
-            .rounded(px(2.))
+            .rounded(px(RADIUS_S))
             .bg(rgb(VIDEO_BG))
             .when(in_grid, |d| {
                 d.border_1()
                     .border_color(if selected {
                         rgb(colors().accent_ink)
                     } else {
-                        rgb(0x343a46)
+                        rgb(crate::theme::VIDEO_BORDER)
                     })
                     .when(t.channel.is_some(), |d| d.cursor_pointer())
                     .on_click(
@@ -1100,14 +1282,17 @@ impl Root {
                     )
             })
             .when_some(t.image.clone(), |d, image| {
-                d.child(
+                d.child({
+                    let zoom = f32::from(t.zoom.max(1));
+                    let (left, top) = crate::live_tools::zoom_origin(t.zoom, t.pan);
                     img(ImageSource::Render(image))
                         .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
-                )
+                        .top(relative(top))
+                        .left(relative(left))
+                        .w(relative(zoom))
+                        .h(relative(zoom))
+                        .object_fit(ObjectFit::Contain)
+                })
             })
             .map(|d| match &t.channel {
                 Some((id, name)) => {
@@ -1151,76 +1336,244 @@ impl Root {
                                 .child(s),
                         )
                     })
-                    .when(in_grid && !locked, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(px(6.))
-                                .right(px(6.))
-                                .flex()
-                                .items_center()
-                                .gap(px(2.))
-                                .rounded(px(6.))
-                                .bg(rgba(0x000000b3))
-                                .when(editing_group && global_pos > 0, |bar| {
-                                    bar.child(
-                                        video_button(
-                                            ("tleft", i),
-                                            crate::assets::ICON_ARROW_LEFT,
-                                            "Move earlier",
-                                        )
-                                        .on_click(
-                                            cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.reorder_group_tile(i, -1, window, cx);
-                                            }),
-                                        ),
-                                    )
-                                })
-                                .when(editing_group && global_pos + 1 < group_len, |bar| {
-                                    bar.child(
-                                        video_button(
-                                            ("tright", i),
-                                            crate::assets::ICON_ARROW_RIGHT,
-                                            "Move later",
-                                        )
-                                        .on_click(
-                                            cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.reorder_group_tile(i, 1, window, cx);
-                                            }),
-                                        ),
-                                    )
-                                })
-                                .child(
-                                    video_button(
-                                        ("close", i),
-                                        crate::assets::ICON_X,
-                                        if editing_group {
-                                            "Remove from location"
-                                        } else {
-                                            "Close camera"
-                                        },
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            if editing_group {
-                                                this.remove_group_tile(i, window, cx);
-                                            } else {
-                                                this.tiles[i].clear(window);
-                                                if i == this.selected {
-                                                    this.show_recordings = false;
-                                                    this.rec.clear_results();
-                                                }
-                                                this.persist_view();
-                                                cx.notify();
-                                            }
-                                        },
-                                    )),
-                                ),
-                        )
+                    .when(self.ptz_tile == Some(i) && self.can_ptz(id), |d| {
+                        d.child(self.render_ptz_pad(i, cx))
                     })
+                    .when(t.zoom > 1 && t.image.is_some(), |d| {
+                        d.child(self.render_zoom_pad(i, cx))
+                    })
+                    .when(
+                        (in_grid && !locked)
+                            || t.image.is_some()
+                            || t.session.is_some()
+                            || self.can_ptz(id),
+                        |d| {
+                            let edits = in_grid && !locked;
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top(px(6.))
+                                    .right(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .rounded(px(RADIUS))
+                                    .bg(rgba(0x000000b3))
+                                    .when(self.can_ptz(id), |bar| {
+                                        let open = self.ptz_tile == Some(i);
+                                        bar.child(
+                                            video_button(
+                                                ("ptz", i),
+                                                crate::assets::ICON_MOVE,
+                                                if open {
+                                                    "Hide camera controls"
+                                                } else {
+                                                    "Move the camera"
+                                                },
+                                            )
+                                            .when(open, |b| b.bg(rgba(0xffffff26)))
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.ptz_tile =
+                                                        if open { None } else { Some(i) };
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when(
+                                        t.session.is_some()
+                                            && t.playback.is_none()
+                                            && self.grid != GridSize::One,
+                                        |bar| {
+                                            let hd = t.force_main;
+                                            bar.child(
+                                                div()
+                                                    .id(("hd", i))
+                                                    .flex_none()
+                                                    .h(px(28.))
+                                                    .px(px(6.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .rounded(px(RADIUS))
+                                                    .cursor_pointer()
+                                                    .font_family(MONO)
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(VIDEO_TEXT))
+                                                    .when(hd, |b| b.bg(rgba(0xffffff26)))
+                                                    .hover(|s| s.bg(rgba(0xffffff26)))
+                                                    .tooltip(tooltip(if hd {
+                                                        "Back to the lighter stream"
+                                                    } else {
+                                                        "Show this camera in full quality"
+                                                    }))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.toggle_hd(i, window, cx);
+                                                        },
+                                                    ))
+                                                    .child(if hd { "HD" } else { "SD" }),
+                                            )
+                                        },
+                                    )
+                                    .when(t.image.is_some(), |bar| {
+                                        let level = t.zoom.max(1);
+                                        bar.child(
+                                            video_button(
+                                                ("zoom", i),
+                                                crate::assets::ICON_ZOOM,
+                                                match level {
+                                                    1 => "Zoom in on the picture (2×)",
+                                                    2 => "Zoom in more (4×)",
+                                                    _ => "Show the whole picture",
+                                                },
+                                            )
+                                            .when(level > 1, |b| b.bg(rgba(0xffffff26)))
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.cycle_zoom(i, cx);
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when(t.session.is_some() && t.playback.is_none(), |bar| {
+                                        let on = self.audio_tile == Some(i);
+                                        bar.child(
+                                            video_button(
+                                                ("sound", i),
+                                                if on {
+                                                    crate::assets::ICON_VOLUME
+                                                } else {
+                                                    crate::assets::ICON_VOLUME_OFF
+                                                },
+                                                if on {
+                                                    "Turn sound off"
+                                                } else {
+                                                    "Turn sound on (if the camera has a microphone)"
+                                                },
+                                            )
+                                            .when(on, |b| b.bg(rgba(0xffffff26)))
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_sound(i, window, cx);
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when(
+                                        t.session.is_some()
+                                            && t.playback.is_none()
+                                            && t.channel
+                                                .as_ref()
+                                                .is_some_and(|(id, _)| self.can_talk(id)),
+                                        |bar| {
+                                            let on = t.channel.as_ref().is_some_and(|(id, _)| {
+                                                self.talk.as_ref().is_some_and(|(c, _)| c == id)
+                                            });
+                                            bar.child(
+                                                video_button(
+                                                    ("talk", i),
+                                                    crate::assets::ICON_MIC,
+                                                    if on {
+                                                        "Stop talking"
+                                                    } else {
+                                                        "Talk through this computer's microphone (ends after 2 minutes)"
+                                                    },
+                                                )
+                                                .when(on, |b| b.bg(rgb(colors().danger)))
+                                                .on_click(cx.listener(
+                                                    move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.toggle_talk(i, cx);
+                                                    },
+                                                )),
+                                            )
+                                        },
+                                    )
+                                    .when(t.image.is_some(), |bar| {
+                                        bar.child(
+                                            video_button(
+                                                ("snapshot", i),
+                                                crate::assets::ICON_CAMERA,
+                                                "Save a snapshot",
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.snapshot(i, cx);
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when(edits && editing_group && global_pos > 0, |bar| {
+                                        bar.child(
+                                            video_button(
+                                                ("tleft", i),
+                                                crate::assets::ICON_ARROW_LEFT,
+                                                "Move earlier",
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.reorder_group_tile(i, -1, window, cx);
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when(
+                                        edits && editing_group && global_pos + 1 < group_len,
+                                        |bar| {
+                                            bar.child(
+                                                video_button(
+                                                    ("tright", i),
+                                                    crate::assets::ICON_ARROW_RIGHT,
+                                                    "Move later",
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.reorder_group_tile(i, 1, window, cx);
+                                                    },
+                                                )),
+                                            )
+                                        },
+                                    )
+                                    .when(edits, |bar| {
+                                        bar.child(
+                                            video_button(
+                                                ("close", i),
+                                                crate::assets::ICON_X,
+                                                if editing_group {
+                                                    "Remove from location"
+                                                } else {
+                                                    "Close camera"
+                                                },
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    if editing_group {
+                                                        this.remove_group_tile(i, window, cx);
+                                                    } else {
+                                                        this.tiles[i].clear(window);
+                                                        if i == this.selected {
+                                                            this.show_recordings = false;
+                                                            this.rec.clear_results();
+                                                        }
+                                                        this.persist_view();
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            ),
+                                        )
+                                    }),
+                            )
+                        },
+                    )
                 }
                 None => d.child(
                     div()
