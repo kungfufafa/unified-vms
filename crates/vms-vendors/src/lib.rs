@@ -14,9 +14,11 @@
 
 pub mod alarms;
 mod auth;
+mod backchannel;
 mod cloud;
 mod dahua;
 mod dahua_p2p;
+mod dhip;
 pub mod discovery;
 mod ezviz;
 mod generic;

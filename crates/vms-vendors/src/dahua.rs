@@ -189,10 +189,11 @@ fn finder_id(body: &str) -> Option<&str> {
 /// Speed of a PTZ move, out of ptz.cgi's 8.
 const PTZ_SPEED: u8 = 4;
 
-/// Query of `ptz.cgi` that starts or stops `mv` on `channel`. Zoom wins over pan and tilt;
-/// a stop names the same code as its start. `None` for a move that goes nowhere.
-pub(crate) fn ptz_query(channel: u32, mv: vms_domain::PtzMove, start: bool) -> Option<String> {
-    let (code, vertical, horizontal) = match (mv.zoom, mv.pan, mv.tilt) {
+/// The code of the move `mv` with its vertical and horizontal speed, the same for
+/// `ptz.cgi` and the remote call `ptz.start`. Zoom wins over pan and tilt. `None` for a
+/// move that goes nowhere.
+pub(crate) fn ptz_code(mv: vms_domain::PtzMove) -> Option<(&'static str, u8, u8)> {
+    Some(match (mv.zoom, mv.pan, mv.tilt) {
         (1, _, _) => ("ZoomTele", 0, PTZ_SPEED),
         (-1, _, _) => ("ZoomWide", 0, PTZ_SPEED),
         (_, -1, 0) => ("Left", 0, PTZ_SPEED),
@@ -204,7 +205,13 @@ pub(crate) fn ptz_query(channel: u32, mv: vms_domain::PtzMove, start: bool) -> O
         (_, -1, -1) => ("LeftDown", PTZ_SPEED, PTZ_SPEED),
         (_, 1, -1) => ("RightDown", PTZ_SPEED, PTZ_SPEED),
         _ => return None,
-    };
+    })
+}
+
+/// Query of `ptz.cgi` that starts or stops `mv` on `channel`; a stop names the same code
+/// as its start. `None` for a move that goes nowhere.
+pub(crate) fn ptz_query(channel: u32, mv: vms_domain::PtzMove, start: bool) -> Option<String> {
+    let (code, vertical, horizontal) = ptz_code(mv)?;
     let action = if start { "start" } else { "stop" };
     Some(format!(
         "action={action}&channel={channel}&code={code}&arg1={vertical}&arg2={horizontal}&arg3=0"

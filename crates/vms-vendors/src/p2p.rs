@@ -1340,6 +1340,23 @@ impl Tunnel {
         }
     }
 
+    /// A connection to `port` of the device, carried over the running session.
+    #[cfg(test)]
+    pub(crate) fn dial(&self, port: u16) -> VmsResult<TcpStream> {
+        let (session, _) = self.session(None)?;
+        let local = |e: std::io::Error| VmsError::Network(format!("cannot open a local port: {e}"));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(local)?;
+        let ours = TcpStream::connect(listener.local_addr().map_err(local)?).map_err(local)?;
+        let (theirs, _) = listener.accept().map_err(local)?;
+        let _ = ours.set_nodelay(true);
+        let _ = theirs.set_nodelay(true);
+        std::thread::Builder::new()
+            .name("p2p-conn".into())
+            .spawn(move || session.carry(theirs, port))
+            .map_err(|e| VmsError::Internal(format!("cannot start the P2P connection: {e}")))?;
+        Ok(ours)
+    }
+
     /// Whether the device reports a web port, or reports nothing about its ports.
     pub(crate) fn has_web_port(&self) -> bool {
         let state = self.state.lock();
@@ -1908,6 +1925,60 @@ mod tests {
             ask(tunnel.rtsp_port, rtsp);
             if round + 1 < rounds {
                 std::thread::sleep(Duration::from_secs(12));
+            }
+        }
+    }
+
+    /// Asks ports of a real device what they speak: `VMS_P2P_SERIAL=.. [VMS_P2P_PASSWORD=..]
+    /// VMS_P2P_PORTS=37777,80 cargo test -p vms-vendors live_ports -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the internet and a device"]
+    fn live_ports_are_probed() {
+        let serial = std::env::var("VMS_P2P_SERIAL").unwrap();
+        let user = std::env::var("VMS_P2P_USER").unwrap_or_else(|_| "admin".into());
+        let credential =
+            DeviceCredential::new(user, std::env::var("VMS_P2P_PASSWORD").unwrap_or_default());
+        let tunnel = Tunnel::open(&serial, Service::easy4ip()).unwrap();
+        tunnel.connect(&credential).unwrap();
+        eprintln!("info {:?}", tunnel.state.lock().info);
+        let login = br#"{"method":"global.login","params":{"userName":"admin","password":"","clientType":"NetKeyboard","loginType":"Direct"},"id":1,"session":0}"#;
+        let mut dhip = vec![0x20, 0, 0, 0, b'D', b'H', b'I', b'P'];
+        dhip.extend_from_slice(&[0; 4]);
+        dhip.extend_from_slice(&1u32.to_le_bytes());
+        dhip.extend_from_slice(&(login.len() as u64).to_le_bytes());
+        dhip.extend_from_slice(&(login.len() as u64).to_le_bytes());
+        dhip.extend_from_slice(login);
+        let mut dvrip = vec![0xa0, 0x01, 0, 0x60, 0, 0, 0, 0];
+        dvrip.extend_from_slice(&[0; 16]);
+        dvrip.extend_from_slice(&[0x05, 0x02, 0x01, 0x01, 0, 0, 0xa1, 0xaa]);
+        let http = b"GET /onvif/device_service HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_vec();
+        let ports = std::env::var("VMS_P2P_PORTS").unwrap_or_else(|_| "37777,80,5000".into());
+        for port in ports
+            .split(',')
+            .filter_map(|p| p.trim().parse::<u16>().ok())
+        {
+            for (name, request) in [("dhip", &dhip), ("dvrip", &dvrip), ("http", &http)] {
+                let mut stream = match tunnel.dial(port) {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        eprintln!("{port} {name}: {e}");
+                        continue;
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(8)))
+                    .unwrap();
+                stream.write_all(request).unwrap();
+                let mut buf = [0u8; 2048];
+                match stream.read(&mut buf) {
+                    Ok(0) => eprintln!("{port} {name}: closed"),
+                    Ok(n) => eprintln!(
+                        "{port} {name}: {} | {}",
+                        hex::encode(&buf[..n.min(48)]),
+                        String::from_utf8_lossy(&buf[..n]).replace(['\r', '\n'], " ")
+                    ),
+                    Err(e) => eprintln!("{port} {name}: no answer: {e}"),
+                }
             }
         }
     }

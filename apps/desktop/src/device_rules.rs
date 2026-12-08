@@ -848,7 +848,24 @@ pub fn connect_copy(vendor: Vendor) -> ConnectCopy {
                             recorder's password",
             footnote: None,
         },
-        Vendor::DahuaEasy4ip | Vendor::Imou => ConnectCopy {
+        Vendor::Imou => ConnectCopy {
+            title: "Connect an Imou camera",
+            help: Some(
+                "An Imou camera has no username or password of its own to type: the serial \
+                 number (SN) and the safety code on its label connect it. A photo of the label \
+                 fills in both. The camera must be online.",
+            ),
+            placeholder: "Serial number on the camera",
+            address_hint: None,
+            password_label: "Safety code",
+            password_hint: "On the camera's label, next to the SN. If you set a device password \
+                            in the Imou Life app, use that instead",
+            footnote: Some(
+                "The camera locks after a few wrong codes (usually 5), for every app that uses \
+                 it.",
+            ),
+        },
+        Vendor::DahuaEasy4ip => ConnectCopy {
             title: "Connect by serial number",
             help: Some(
                 "Like in SmartPSS or DMSS: the serial number (SN) on the label and the device's \
@@ -857,12 +874,7 @@ pub fn connect_copy(vendor: Vendor) -> ConnectCopy {
             placeholder: "Serial number on the device",
             address_hint: None,
             password_label: "Password",
-            password_hint: if vendor == Vendor::Imou {
-                "The device password. On Imou cameras it is the safety code on the label \
-                 unless you changed it"
-            } else {
-                "The password set when the device was initialized"
-            },
+            password_hint: "The password set when the device was initialized",
             footnote: Some(
                 "Dahua locks the account after a few wrong passwords (usually 5), for every \
                  app and recorder that uses it.",
@@ -2038,6 +2050,13 @@ mod tests {
         assert_eq!(ezviz.placeholder, "192.168.1.20");
         assert!(ezviz.password_hint.ends_with("use the recorder's password"));
         assert!(ezviz.help.is_none() && ezviz.footnote.is_none());
+        let imou = connect_copy(Vendor::Imou);
+        assert_eq!(imou.password_label, "Safety code");
+        assert!(imou.help.is_some_and(|h| h.contains("no username")));
+        assert_eq!(
+            connect_copy(Vendor::DahuaEasy4ip).password_label,
+            "Password"
+        );
     }
 
     #[test]

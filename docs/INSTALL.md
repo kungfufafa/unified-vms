@@ -22,10 +22,11 @@ screen instead.
 
 ## Add a device
 
-For Imou, choose **Add device → Imou**, then type the serial number (SN) or use **Scan QR from
-photo…** with a photo of the device label. Enter the device's username (`admin`) and password (the
-safety code on the label unless you changed it), as in SmartPSS or DMSS. Dahua devices connect the
-same way with **Connect by serial number**. Hikvision and EZVIZ offer **Connect by serial number**
+For Imou, choose **Add device → Imou**, then use **Scan QR from photo…** with a photo of the
+camera's label: it fills in the serial number (SN) and the safety code, and no username or password
+is asked. Both can be typed too; if you set a device password in the Imou Life app, type it in place
+of the safety code. Dahua devices connect with **Connect by serial number**, the SN and the device's
+own username and password, as in SmartPSS or DMSS. Hikvision and EZVIZ offer **Connect by serial number**
 for their cloud services, with a regional API domain and access token.
 
 For a local network connection, use the device's IP address and password. The app tests the

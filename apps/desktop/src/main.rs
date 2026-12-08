@@ -23,6 +23,7 @@ mod recording;
 mod root;
 mod setup_transfer;
 mod sidebar;
+mod smartpss;
 mod telemetry;
 mod text_input;
 mod theme;

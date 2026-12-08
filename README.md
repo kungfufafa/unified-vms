@@ -56,14 +56,19 @@ pushing a `v*` tag, which runs `.github/workflows/release.yml`.
 **Dahua and Imou** connect the way SmartPSS and DMSS do: the serial number (SN) on the label and the
 device's own username and password. Choose **Add device**, pick **Imou** (it opens the serial number
 form directly) or **Dahua → Connect by serial number**. Choose **Scan QR from photo…** to fill the
-SN from a label photo, or type it. JPEG, PNG and WebP are supported, plus HEIC on macOS. On Imou
-cameras the password is the safety code on the label unless you changed it; the username is `admin`.
+SN from a label photo, or type it. JPEG, PNG and WebP are supported, plus HEIC on macOS.
+
+An Imou camera has no username or password to type. Its form asks for the SN and the safety code on
+the label, and a label photo fills in both, since the label's QR holds the two. The app signs in as
+`admin` with that code. If you set a device password in the Imou Life app, type it in place of the
+safety code.
 
 The device must be online with P2P turned on. The app finds it through Dahua's P2P service
 (Easy4IP), opens a P2P session to it, directly or through the service's relay, and carries the
 device's video and web ports over that session, so live view works as on the local network.
-Recorders with the web API (CGI) also offer recording search, playback and export; cameras without
-it (most Imou cameras) offer live view. No port forwarding, cloud project or access token is needed.
+Recorders with the web API (CGI) also offer recording search, playback and export. Cameras without
+it (most Imou cameras) offer live view, the pan and tilt pad when the camera moves, and talk through
+this computer's microphone. No port forwarding, cloud project or access token is needed.
 
 Dahua does not publish this protocol. The implementation follows the open-source reverse-engineering
 work [dh-p2p](https://github.com/khoanguyen-3fc/dh-p2p) (MIT). So far it was tried on one recorder

@@ -7720,6 +7720,7 @@ dependencies = [
  "socket2",
  "tiny_http",
  "tracing",
+ "tracing-subscriber",
  "ureq",
  "uuid",
  "vms-domain",
