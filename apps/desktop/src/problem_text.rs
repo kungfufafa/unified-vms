@@ -198,15 +198,21 @@ fn text_for(
     use DeviceProblem as P;
     let ezviz = vendor == Vendor::Ezviz;
     let (title, help): (String, String) = match problem {
+        P::Unreachable if vendor.uses_p2p() => (
+            "Can't reach the device over P2P".into(),
+            "Check the serial number, that the device is online with P2P turned on, and this \
+             computer's internet connection."
+                .into(),
+        ),
         P::Unreachable if vendor.uses_serial() => (
             "Can't reach the cloud service".into(),
             "Check the regional API domain and this computer's internet connection.".into(),
         ),
-        P::AccessDenied if vendor.uses_serial() => (
+        P::AccessDenied if vendor.uses_serial() && !vendor.uses_p2p() => (
             "Cloud access denied".into(),
             "Check the access token and the account's permission to view this device.".into(),
         ),
-        P::StreamNotFound if vendor.uses_serial() => (
+        P::StreamNotFound if vendor.uses_serial() && !vendor.uses_p2p() => (
             "Cloud video unavailable".into(),
             "Check that the channel is online and live streaming is enabled on the vendor platform.".into(),
         ),
@@ -298,7 +304,11 @@ fn text_for(
                 "This doesn't look like a Dahua device, or CGI is off".into(),
                 "Turn on CGI in the device's web page under Network › Basic services.".into(),
             ),
-            Vendor::HikConnect | Vendor::EzvizCloud | Vendor::DahuaEasy4ip | Vendor::Imou => (
+            Vendor::DahuaEasy4ip | Vendor::Imou => (
+                "The device didn't answer as expected".into(),
+                "Check the serial number and that the device is a Dahua or Imou model.".into(),
+            ),
+            Vendor::HikConnect | Vendor::EzvizCloud => (
                 "Cloud API unavailable".into(),
                 "Check the regional API domain and the device permissions.".into(),
             ),

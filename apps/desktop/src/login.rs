@@ -171,7 +171,7 @@ impl Root {
                     .flex_col()
                     .gap(px(24.))
                     .bg(rgb(colors().card))
-                    .rounded(px(16.))
+                    .rounded(px(RADIUS_L))
                     .border_1()
                     .border_color(hairline())
                     .child(
@@ -441,6 +441,14 @@ impl Root {
         // Wrong-password counts and held-back passwords stay: the device's lockout doesn't end
         // with a sign-out, and vms-media keeps holding a refused password back.
         self.last_site = None;
+        self.tour = None;
+        self.ptz_tile = None;
+        self.audio_tile = None;
+        self.stop_talk();
+        self.sync_playback = false;
+        self.found = crate::device_tools::FoundDevices::default();
+        self.events = crate::events::EventsState::new();
+        self.alarms = crate::alarms::LiveAlarms::new();
         self.selected_row = None;
         self.active_view = crate::location_rules::ActiveView::Free;
         self.free_view = None;

@@ -338,7 +338,7 @@ impl Root {
                     .justify_between()
                     .px(px(12.))
                     .py(px(10.))
-                    .rounded(px(8.))
+                    .rounded(px(RADIUS))
                     .bg(rgb(colors().bg_deep))
                     .border_1()
                     .border_color(hairline())
@@ -368,7 +368,7 @@ impl Root {
                     notice(
                         NoticeKind::Info,
                         "Check for a newer release",
-                        "Checks GitHub Releases and verifies packages with SHA-256.",
+                        "Checks GitHub Releases and verifies packages with SHA-256",
                     )
                 };
                 frame = frame
@@ -386,7 +386,7 @@ impl Root {
                     .child(notice(
                         NoticeKind::Info,
                         "Checking for updates…",
-                        "Contacting GitHub Releases.",
+                        "Contacting GitHub Releases",
                     ))
                     .footer_right(button("update-close", "Close").on_click(
                         cx.listener(|this, _, window, cx| this.cancel_dialog(window, cx)),
@@ -401,7 +401,7 @@ impl Root {
                             .items_center()
                             .gap(px(10.))
                             .p(px(12.))
-                            .rounded(px(10.))
+                            .rounded(px(RADIUS_L))
                             .bg(rgb(colors().raised))
                             .border_1()
                             .border_color(hairline())
@@ -454,7 +454,7 @@ impl Root {
                                     .justify_between()
                                     .child(
                                         div()
-                                            .text_size(px(14.))
+                                            .text_size(px(15.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .child(format!("Version {} is available", rel.tag)),
                                     )
@@ -467,7 +467,7 @@ impl Root {
                                     ),
                             )
                             .child(hint(
-                                "Your cameras, locations, layouts, and passwords stay intact.",
+                                "Your cameras, locations, layouts, and passwords stay intact",
                             )),
                     )
                     .child(
@@ -476,7 +476,7 @@ impl Root {
                             .max_h(px(200.))
                             .overflow_y_scroll()
                             .p(px(12.))
-                            .rounded(px(8.))
+                            .rounded(px(RADIUS))
                             .bg(rgb(colors().bg_deep))
                             .border_1()
                             .border_color(hairline())
@@ -489,7 +489,7 @@ impl Root {
                         f.child(notice(
                             NoticeKind::Warn,
                             "A clip export is running",
-                            "Wait for it to finish or cancel it before restarting.",
+                            "Wait for it to finish or cancel it before restarting",
                         ))
                     })
                     .when_some(
@@ -503,7 +503,7 @@ impl Root {
                         f.child(notice(
                             NoticeKind::Warn,
                             "No verified package for this system",
-                            "Download this release manually from GitHub.",
+                            "Download this release manually from GitHub",
                         ))
                     })
                     .footer_left(
@@ -558,55 +558,54 @@ impl Root {
                 } else {
                     format_bytes(*downloaded)
                 };
-                frame = frame
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(div().child(format!("Downloading {}…", release.tag)))
-                                    .child(
-                                        div()
-                                            .font_family(MONO)
-                                            .text_size(px(12.))
-                                            .text_color(rgb(colors().text_2))
-                                            .child(fig),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(6.))
-                                    .rounded_full()
-                                    .bg(rgb(colors().raised))
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(relative(ratio))
-                                            .rounded_full()
-                                            .bg(rgb(colors().accent)),
-                                    ),
-                            )
-                            .child(hint("SHA-256 checksum will be verified before installing.")),
-                    )
-                    .footer_right(
-                        button("update-cancel-dl", "Cancel").on_click(
+                frame =
+                    frame
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(div().child(format!("Downloading {}…", release.tag)))
+                                        .child(
+                                            div()
+                                                .font_family(MONO)
+                                                .text_size(px(12.))
+                                                .text_color(rgb(colors().text_2))
+                                                .child(fig),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(6.))
+                                        .rounded_full()
+                                        .bg(rgb(colors().raised))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(ratio))
+                                                .rounded_full()
+                                                .bg(rgb(colors().accent)),
+                                        ),
+                                )
+                                .child(hint("SHA-256 checksum will be verified before installing")),
+                        )
+                        .footer_right(button("update-cancel-dl", "Cancel").on_click(
                             cx.listener(|this, _, _, cx| this.cancel_update_download(cx)),
-                        ),
-                    );
+                        ));
             }
             UpdateStatus::Verifying { release } => {
                 frame = frame
                     .child(notice(
                         NoticeKind::Info,
                         format!("Verifying {}…", release.tag),
-                        "Checking SHA-256 checksum and code signature.",
+                        "Checking SHA-256 checksum and code signature",
                     ))
                     .footer_right(primary_busy("update-verifying", "Verifying…"));
             }
@@ -615,7 +614,7 @@ impl Root {
                     .child(notice(
                         NoticeKind::Info,
                         format!("Installing {}…", release.tag),
-                        "Unified VMS will close and reopen automatically.",
+                        "Unified VMS will close and reopen automatically",
                     ))
                     .footer_right(primary_busy("update-installing", "Restarting…"));
             }

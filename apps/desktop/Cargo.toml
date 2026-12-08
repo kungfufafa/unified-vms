@@ -21,6 +21,9 @@ vms-vendors.workspace = true
 gpui.workspace = true
 image = { workspace = true, features = ["jpeg", "webp"] }
 quircs = "0.10.3"
+# The device cards DMSS shares as a QR: gzip in base64.
+base64 = "0.22"
+flate2 = "1"
 chrono.workspace = true
 chrono-tz.workspace = true
 tracing.workspace = true

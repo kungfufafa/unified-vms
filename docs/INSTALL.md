@@ -22,10 +22,12 @@ screen instead.
 
 ## Add a device
 
-For Imou, choose **Add device → Imou → Scan QR from photo…** and select a photo of the device label.
-Check the serial number and enter the regional API domain and authorized access token for your Imou
-Open Platform project. The project signing credentials must be configured on the computer. Dahua,
-Hikvision and EZVIZ also offer **Connect by serial number** for supported cloud services.
+For Imou, choose **Add device → Imou**, then use **Scan QR from photo…** with a photo of the
+camera's label: it fills in the serial number (SN) and the safety code, and no username or password
+is asked. Both can be typed too; if you set a device password in the Imou Life app, type it in place
+of the safety code. Dahua devices connect with **Connect by serial number**, the SN and the device's
+own username and password, as in SmartPSS or DMSS. Hikvision and EZVIZ offer **Connect by serial number**
+for their cloud services, with a regional API domain and access token.
 
 For a local network connection, use the device's IP address and password. The app tests the
 connection before saving it.

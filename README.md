@@ -53,15 +53,40 @@ pushing a `v*` tag, which runs `.github/workflows/release.yml`.
 
 ### Connect by serial number
 
-Choose **Add device**, pick the brand and select **Connect by serial number**. Choosing **Imou** opens the serial number form directly. Choose **Scan QR from photo…** to fill the SN from a label photo, or enter it manually. JPEG, PNG and WebP are supported, plus HEIC on macOS. Check the serial, then enter the regional API domain and a vendor-issued cloud access token. The wizard lists the channels available to that account. Opening a tile requests a fresh HTTPS live stream. Use **Edit connection** to replace an expired token.
+**Dahua and Imou** connect the way SmartPSS and DMSS do: the serial number (SN) on the label and the
+device's own username and password. Choose **Add device**, pick **Imou** (it opens the serial number
+form directly) or **Dahua → Connect by serial number**. Choose **Scan QR from photo…** to fill the
+SN from a label photo, or type it. JPEG, PNG and WebP are supported, plus HEIC on macOS.
+
+An Imou camera has no username or password to type. Its form asks for the SN and the safety code on
+the label, and a label photo fills in both, since the label's QR holds the two. The app signs in as
+`admin` with that code. If you set a device password in the Imou Life app, type it in place of the
+safety code.
+
+The device must be online with P2P turned on. The app finds it through Dahua's P2P service
+(Easy4IP), opens a P2P session to it, directly or through the service's relay, and carries the
+device's video and web ports over that session, so live view works as on the local network.
+Recorders with the web API (CGI) also offer recording search, playback and export. Cameras without
+it (most Imou cameras) offer live view, the pan and tilt pad when the camera moves, and talk through
+this computer's microphone. No port forwarding, cloud project or access token is needed.
+
+Dahua does not publish this protocol. The implementation follows the open-source reverse-engineering
+work [dh-p2p](https://github.com/khoanguyen-3fc/dh-p2p) (MIT). So far it was tried on one recorder
+(a Dahua XVR): sign-in and reading the device details worked; live video and recordings over P2P
+are not yet confirmed on screen. The app tries a direct path to the device and uses Dahua's relay
+when the two networks let none through, which is slower. Lost packets are sent again.
+
+**Hikvision and EZVIZ** serial connections use the vendor's cloud API: pick the brand, select
+**Connect by serial number**, then enter the regional API domain and a vendor-issued cloud access
+token. The wizard lists the channels available to that account. Opening a tile requests a fresh
+HTTPS live stream. Use **Edit connection** to replace an expired token.
 
 | Brand | Cloud setup for live view |
 |---|---|
 | Hikvision | Enroll the device in [Hik-Connect Team](https://tpp.hikvision.com/products/HC-Integration). Use the regional `areaDomain` and `accessToken` returned by the Team OpenAPI. The channel must allow HLS. |
 | EZVIZ | Use the regional domain and an [EZVIZ Open Platform](https://open.ys7.com/help/en/534) access token authorized for that device and HLS live view. |
-| Dahua Easy4IP and Imou | Supported for devices enrolled with Easy4IP/Imou Open Platform. Enable an HTTPS live broadcast for each channel in the project. Supply the project's `VMS_IMOU_APP_ID` and `VMS_IMOU_APP_SECRET` in the environment of the trusted computer running Unified VMS, then enter its administrator access token in the wizard. [Imou live stream setup](https://open.imoulife.com/book/05-api/06.live/08.getLiveStreamInfo.html). DMSS-only devices need a separate DoLynk integration. |
 
-The token goes in the operating system's password store. Cloud connections support live video. Recording search, playback and export use supported local device connections. Select a camera with recording support in the live grid to open its single-camera view and recording controls. Choose **Back to live** to return to the same grid.
+Passwords and tokens go in the operating system's password store. Hikvision and EZVIZ cloud connections support live video only. Select a camera with recording support in the live grid to open its single-camera view and recording controls. Choose **Back to live** to return to the same grid.
 
 Wrong passwords can lock you out. Hikvision devices block this computer after a few wrong passwords
 (5 on many models), usually for 30 minutes, and wrong tries in the device's web page count too.

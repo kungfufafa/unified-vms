@@ -6,6 +6,7 @@
 //! data, never part of display labels.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod alarm;
 mod capability;
 mod error;
 mod ids;
@@ -13,8 +14,11 @@ mod layout;
 mod live;
 mod model;
 mod permission;
+mod ptz;
+mod talk;
 mod time;
 
+pub use alarm::*;
 pub use capability::*;
 pub use error::*;
 pub use ids::*;
@@ -22,4 +26,6 @@ pub use layout::*;
 pub use live::*;
 pub use model::*;
 pub use permission::*;
+pub use ptz::*;
+pub use talk::*;
 pub use time::*;

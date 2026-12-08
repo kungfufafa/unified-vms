@@ -128,6 +128,12 @@ pub struct DeviceWizard {
     /// A save runs with this number; the dialog can't be dismissed meanwhile.
     pub saving: Option<u64>,
     photo_scan: Option<u64>,
+    /// Add: this device comes from a SmartPSS file, with the ones still to add.
+    import: Option<Import>,
+    /// Edit: where "Restart device" stands.
+    pub restart: crate::device_tools::Restart,
+    /// Edit: where "Set clock" stands.
+    pub clock: crate::device_tools::Restart,
     pub site_choice: Option<SiteChoice>,
     pub show_on_grid: bool,
     errors: HashMap<Field, SharedString>,
@@ -213,19 +219,30 @@ enum SaveError {
     Form(SharedString, SharedString),
 }
 
+/// A SmartPSS file being added one device at a time.
+struct Import {
+    /// The name SmartPSS has for the device in the wizard.
+    name: String,
+    /// Its place in the file's devices, from 1.
+    index: usize,
+    total: usize,
+    /// The devices after it.
+    rest: Vec<crate::smartpss::Entry>,
+}
+
 fn default_account(vendor: Vendor) -> &'static str {
     match vendor {
         Vendor::HikConnect => "isgp-team.hikcentralconnect.com",
-        Vendor::DahuaEasy4ip | Vendor::Imou => "openapi-sg.easy4ip.com",
+        Vendor::DahuaEasy4ip | Vendor::Imou => "admin",
         Vendor::EzvizCloud => "isgpopen.ezvizlife.com",
         _ => EZVIZ_USER,
     }
 }
 
 fn keep_placeholder(vendor: Vendor) -> &'static str {
-    if vendor.uses_serial() {
+    if vendor.uses_serial() && !vendor.uses_p2p() {
         "Leave empty to keep the saved token"
-    } else if vendor == Vendor::Ezviz {
+    } else if matches!(vendor, Vendor::Ezviz | Vendor::Imou) {
         "Leave empty to keep the saved code"
     } else {
         "Leave empty to keep the saved password"
@@ -303,6 +320,9 @@ impl DeviceWizard {
             test: TestState::Idle,
             saving: None,
             photo_scan: None,
+            import: None,
+            restart: crate::device_tools::Restart::Idle,
+            clock: crate::device_tools::Restart::Idle,
             show_on_grid: true,
             errors: HashMap::new(),
             error: None,
@@ -326,12 +346,25 @@ impl DeviceWizard {
         self.base.vendor == Vendor::Ezviz
     }
 
+    /// Whether the form asks for a username. EZVIZ cameras have one fixed account, and so
+    /// do Imou cameras ("admin"): theirs shows only when another one was saved.
+    fn asks_username(&self, cx: &App) -> bool {
+        match self.base.vendor {
+            Vendor::Ezviz => false,
+            Vendor::Imou => {
+                let user = self.user.read(cx).text();
+                !matches!(user.trim(), "" | "admin")
+            }
+            _ => true,
+        }
+    }
+
     /// The fields of the current step in Tab order.
     pub fn focus_order(&self, cx: &App) -> Vec<FocusHandle> {
         let mut order = Vec::new();
         let connection = |order: &mut Vec<FocusHandle>| {
             order.push(self.host.focus_handle(cx));
-            if !self.ezviz() {
+            if self.asks_username(cx) {
                 order.push(self.user.focus_handle(cx));
             }
             order.push(self.pass.focus_handle(cx));
@@ -487,7 +520,7 @@ impl DeviceWizard {
                 if !ezviz && self.user.read(cx).text().trim().is_empty() {
                     errors.push((
                         Field::User,
-                        if self.base.vendor.uses_serial() {
+                        if self.base.vendor.uses_serial() && !self.base.vendor.uses_p2p() {
                             "Enter the regional API domain"
                         } else {
                             "Enter the username"
@@ -497,10 +530,12 @@ impl DeviceWizard {
                 }
                 let typed = self.pass.read(cx).text();
                 if (if ezviz { ezviz_code(&typed) } else { typed }).is_empty() {
-                    let text = if self.base.vendor.uses_serial() {
+                    let text = if self.base.vendor.uses_serial() && !self.base.vendor.uses_p2p() {
                         "Enter the cloud access token"
                     } else if ezviz {
                         "Enter the verification code"
+                    } else if self.base.vendor == Vendor::Imou {
+                        "Enter the safety code on the camera's label"
                     } else {
                         "Enter the password"
                     };
@@ -691,6 +726,119 @@ impl Root {
         };
         let wizard = DeviceWizard::new(WizardMode::Add, base, step, self.local_tz.as_deref(), cx);
         self.open_dialog(Dialog::Device(Box::new(wizard)), window, cx);
+    }
+
+    /// "Import from SmartPSS": asks for the exported XML file and opens the wizard for its
+    /// first device that isn't saved yet.
+    fn choose_smartpss_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker_open || !self.app.can(Action::ManageDevice) {
+            return;
+        }
+        self.picker_open = true;
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose SmartPSS file".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = picker.await;
+            let result = match answer {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                    cx.background_executor()
+                        .spawn(async move { crate::smartpss::read(&paths[0]).map(Some) })
+                        .await
+                }
+                Ok(Err(_)) => Err("Couldn't open the file picker. Try again."),
+                _ => Ok(None),
+            };
+            let _ = this.update_in(cx, |root, window, cx| {
+                root.picker_open = false;
+                match result {
+                    Ok(Some(entries)) => {
+                        let total = entries.len();
+                        let fresh: Vec<_> = entries
+                            .into_iter()
+                            .filter(|e| {
+                                !root
+                                    .devices
+                                    .iter()
+                                    .any(|d| d.host.eq_ignore_ascii_case(&e.host))
+                            })
+                            .collect();
+                        if fresh.is_empty() {
+                            root.set_status(
+                                format!(
+                                    "All {total} devices of that SmartPSS file are already added"
+                                ),
+                                false,
+                            );
+                        } else {
+                            root.open_smartpss_device(0, fresh.len(), fresh, window, cx);
+                        }
+                    }
+                    Err(why) => root.set_status(why, true),
+                    Ok(None) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Opens the wizard at Connect for the first of `entries`, the `done + 1`th of `total`.
+    fn open_smartpss_device(
+        &mut self,
+        done: usize,
+        total: usize,
+        mut entries: Vec<crate::smartpss::Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if entries.is_empty() {
+            return self.close_dialog(window, cx);
+        }
+        let entry = entries.remove(0);
+        let base = Device::new(SiteId::new(), entry.vendor.label(), entry.vendor, "");
+        let mut wizard = DeviceWizard::new(
+            WizardMode::Add,
+            base,
+            Step::Connect,
+            self.local_tz.as_deref(),
+            cx,
+        );
+        wizard.host.update(cx, |t, cx| t.set_text(entry.host, cx));
+        wizard
+            .user
+            .update(cx, |t, cx| t.set_text(entry.username, cx));
+        wizard.import = Some(Import {
+            name: entry.name,
+            index: done + 1,
+            total,
+            rest: entries,
+        });
+        let pass = wizard.pass.focus_handle(cx);
+        self.open_dialog(Dialog::Device(Box::new(wizard)), window, cx);
+        // The password is the one thing SmartPSS doesn't hand over.
+        window.focus(&pass);
+    }
+
+    /// "Skip": leaves the SmartPSS device in the wizard out and goes to the next one.
+    fn skip_smartpss_device(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::Device(w)) = &mut self.dialog else {
+            return;
+        };
+        if w.running() || w.saving.is_some() {
+            return;
+        }
+        let Some(import) = w.import.take() else {
+            return;
+        };
+        if import.rest.is_empty() {
+            self.set_status("No more devices in the SmartPSS file", false);
+        }
+        self.open_smartpss_device(import.index, import.total, import.rest, window, cx);
     }
 
     /// Opens "Edit {name}" for a saved device with the failure or warnings of its last
@@ -924,8 +1072,15 @@ impl Root {
                     && w.saving.is_none()
                 {
                     match result {
-                        Ok(Some(sn)) => {
-                            w.host.update(cx, |field, cx| field.set_text(sn, cx));
+                        Ok(Some(label)) => {
+                            w.host
+                                .update(cx, |field, cx| field.set_text(label.serial, cx));
+                            // An Imou label's QR holds the safety code too.
+                            if let Some(code) = label.code {
+                                w.pass.update(cx, |field, cx| field.set_text(code, cx));
+                                w.errors.remove(&Field::Pass);
+                                w.blocked = false;
+                            }
                             w.errors.remove(&Field::Host);
                             w.error = None;
                             w.test = TestState::Idle;
@@ -944,7 +1099,12 @@ impl Root {
         cx.notify();
     }
 
-    fn choose_brand(&mut self, vendor: Vendor, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn choose_brand(
+        &mut self,
+        vendor: Vendor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(Dialog::Device(w)) = &mut self.dialog else {
             return;
         };
@@ -1248,6 +1408,11 @@ impl Root {
             return;
         };
         let w = w.as_mut();
+        // The name the person gave the device in SmartPSS beats the device's own.
+        let (name, real) = match w.import.as_ref().filter(|i| !i.name.is_empty()) {
+            Some(import) => (import.name.clone(), true),
+            None => (name, real),
+        };
         w.name.update(cx, |t, cx| t.set_text(name, cx));
         w.site_choice = choice;
         w.show_on_grid = true;
@@ -1388,6 +1553,7 @@ impl Root {
             ),
             _ => (false, Vec::new(), w.base.clone()),
         };
+        let import = result.as_ref().ok().and_then(|_| w.import.take());
         match result {
             Ok((device, channels)) => {
                 self.close_dialog(window, cx);
@@ -1406,6 +1572,10 @@ impl Root {
                     format!("Added {}: {}", device.name, cameras_text(channels.len())),
                     false,
                 );
+                // The next device of the SmartPSS file.
+                if let Some(import) = import.filter(|i| !i.rest.is_empty()) {
+                    self.open_smartpss_device(import.index, import.total, import.rest, window, cx);
+                }
             }
             Err(e) => {
                 w.saving = None;
@@ -1892,6 +2062,8 @@ impl Root {
             // A running export finishes on its own; only the results go.
             self.rec = RecState {
                 hours: self.rec.hours,
+                day: self.rec.day,
+                month: self.rec.month,
                 clip_secs: self.rec.clip_secs,
                 export_cancel: self.rec.export_cancel.take(),
                 ..RecState::default()
@@ -1939,6 +2111,32 @@ impl Root {
             .body_id(("wizard-body", 0usize))
             .when_some(self.secrets_notice(), |f, n| f.child(n))
             .child(brands)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(hairline())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(heading("Coming from SmartPSS?"))
+                            .child(hint(
+                                "Adds the devices of the file SmartPSS exports. You type each password",
+                            )),
+                    )
+                    .child(
+                        button("import-smartpss", "Import file…").on_click(cx.listener(
+                            |this, _, window, cx| this.choose_smartpss_file(window, cx),
+                        )),
+                    ),
+            )
+            .child(self.render_found_devices(cx))
             .footer_right(cancel_button(false, cx))
     }
 
@@ -1958,6 +2156,30 @@ impl Root {
             .steps(&STEPS, 1)
             .body_id(("wizard-body", 1usize))
             .when_some(self.secrets_notice(), |f, n| f.child(n))
+            .when_some(w.import.as_ref(), |f, import| {
+                let name = if import.name.is_empty() {
+                    "this device"
+                } else {
+                    import.name.as_str()
+                };
+                f.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_1().min_w_0().child(notice(
+                            NoticeKind::Info,
+                            format!(
+                                "SmartPSS device {} of {}: {name}",
+                                import.index, import.total
+                            ),
+                            "SmartPSS keeps passwords to itself. Type this device's password.",
+                        )))
+                        .child(button("smartpss-skip", "Skip").on_click(cx.listener(
+                            |this, _, window, cx| this.skip_smartpss_device(window, cx),
+                        ))),
+                )
+            })
             .when_some(
                 match vendor {
                     Vendor::Hikvision => Some(Vendor::HikConnect),
@@ -2018,7 +2240,7 @@ impl Root {
             .flex_col()
             .gap(px(2.))
             .p(px(12.))
-            .rounded(px(10.))
+            .rounded(px(RADIUS_L))
             .bg(rgb(colors().raised))
             .border_1()
             .border_color(hairline())
@@ -2186,6 +2408,8 @@ impl Root {
             .child(self.site_picker(w, false, cx))
             .when_some(self.wizard_status(w, cx), |f, s| f.child(s))
             .when_some(footnote(vendor), |f, n| f.child(n))
+            .when_some(self.render_restart_result(w), |f, n| f.child(n))
+            .footer_left(self.render_restart(w, cx))
             .footer_right(cancel_button(busy, cx))
             .when(save_anyway, |f| {
                 f.footer_right(
@@ -2227,7 +2451,17 @@ impl Root {
                         ),
                     ),
                 )
-                .child(form_field("Regional API domain", &w.user, err(Field::User)))
+                .when(w.asks_username(cx), |d| {
+                    d.child(form_field(
+                        if vendor.uses_p2p() {
+                            "Username"
+                        } else {
+                            "Regional API domain"
+                        },
+                        &w.user,
+                        err(Field::User),
+                    ))
+                })
                 .child(
                     form_field(copy.password_label, &w.pass, err(Field::Pass))
                         .child(hint(copy.password_hint)),

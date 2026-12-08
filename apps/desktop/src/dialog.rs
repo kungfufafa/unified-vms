@@ -212,7 +212,7 @@ impl DialogFrame {
                     .flex()
                     .flex_col()
                     .bg(rgb(colors().card))
-                    .rounded(px(12.))
+                    .rounded(px(RADIUS_L))
                     .border_1()
                     .border_color(hairline())
                     .shadow_lg()

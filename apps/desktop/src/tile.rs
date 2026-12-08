@@ -35,6 +35,12 @@ pub struct Tile {
     pub refusal_noted: bool,
     /// The username the session signs in with, to count a refused password under it.
     pub user: Option<String>,
+    /// The viewer asked for the main stream on this tile, whatever the grid prefers.
+    pub force_main: bool,
+    /// Digital zoom: 0 or 1 shows the whole picture, 2 and 4 magnify it.
+    pub zoom: u8,
+    /// Center of the magnified view, as fractions of the picture.
+    pub pan: (f32, f32),
 }
 
 /// What a tile asks for when it looks up a camera's stream.
@@ -117,7 +123,7 @@ pub fn media_source(d: StreamDescriptor) -> MediaSource {
     }
 }
 
-fn to_render_image(f: &Frame) -> Option<Arc<RenderImage>> {
+pub(crate) fn to_render_image(f: &Frame) -> Option<Arc<RenderImage>> {
     // GPUI's atlas expects BGRA, which is exactly what the media pipeline produces.
     let buf = image::RgbaImage::from_raw(f.width, f.height, f.data.to_vec())?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
@@ -176,6 +182,45 @@ impl Tile {
         self.quality = None;
         self.note = None;
         self.main_retry = false;
+        self.force_main = false;
+        self.zoom = 0;
+        self.pan = (0.5, 0.5);
+    }
+
+    /// Whether the tile's playback is held by the viewer.
+    pub fn paused(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.paused())
+    }
+
+    /// Holds or resumes the recording the tile plays. Live video isn't paused.
+    pub fn set_paused(&mut self, paused: bool) {
+        if self.playback.is_some()
+            && let Some(session) = &self.session
+        {
+            session.set_paused(paused);
+        }
+    }
+
+    /// Speed of the recording the tile plays (1.0 when it plays none).
+    pub fn rate(&self) -> f64 {
+        match (&self.session, self.playback) {
+            (Some(session), Some(_)) => session.rate(),
+            _ => 1.,
+        }
+    }
+
+    /// Asks for the recording to play `rate` times as fast.
+    pub fn set_rate(&mut self, rate: f64) {
+        if self.playback.is_some()
+            && let Some(session) = &self.session
+        {
+            session.set_rate(rate);
+        }
+    }
+
+    /// Whether the device didn't take the last speed asked for.
+    pub fn rate_refused(&self) -> bool {
+        self.playback.is_some() && self.session.as_ref().is_some_and(|s| s.rate_refused())
     }
 
     pub fn has_new_frame(&self) -> bool {

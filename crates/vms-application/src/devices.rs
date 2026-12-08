@@ -325,6 +325,110 @@ impl AppService {
     /// Validation("the device changed during the check") when the device was edited
     /// meanwhile and NotFound when it was removed, saving nothing. Requires ManageDevice on
     /// the device's site. Talks to the device: call it off the UI thread.
+    /// Sets the clock of device `id` to this computer's time, in the device's time zone,
+    /// then checks the connection again so recording times use the new clock. Requires
+    /// ManageDevice on its site and is written to the audit log either way. Talks to the
+    /// device: call it off the UI thread.
+    pub fn set_device_clock(&self, id: &DeviceId) -> VmsResult<()> {
+        let found = self.db.lock().device(id);
+        let (user, device) = self.managed(found, |d| d.site_id.clone())?;
+        let adapter = adapter_for(device.vendor);
+        let result =
+            self.with_unrefused_context(&device, |ctx| adapter.set_clock(ctx, chrono::Utc::now()));
+        let (outcome, detail) = match &result {
+            Ok(()) => (AuditOutcome::Success, String::new()),
+            Err(e) => (AuditOutcome::Failed, e.to_string()),
+        };
+        self.audit(
+            Some(&user),
+            "device.set_clock",
+            id.as_str(),
+            outcome,
+            &detail,
+        );
+        if result.is_ok() {
+            // The saved clock offset is out of date now; a check reads it again.
+            let _ = self.probe_device(id);
+        }
+        result
+    }
+
+    /// Restarts device `id`. Requires ManageDevice on its site and is written to the audit
+    /// log either way. Talks to the device: call it off the UI thread. A password the device
+    /// refused before isn't sent.
+    pub fn reboot_device(&self, id: &DeviceId) -> VmsResult<()> {
+        let found = self.db.lock().device(id);
+        let (user, device) = self.managed(found, |d| d.site_id.clone())?;
+        let adapter = adapter_for(device.vendor);
+        let result = self.with_unrefused_context(&device, |ctx| adapter.reboot(ctx));
+        let (outcome, detail) = match &result {
+            Ok(()) => (AuditOutcome::Success, String::new()),
+            Err(e) => (AuditOutcome::Failed, e.to_string()),
+        };
+        self.audit(Some(&user), "device.reboot", id.as_str(), outcome, &detail);
+        result
+    }
+
+    /// Watches device `id` for alarms until `stop` is set, telling `on` when the device
+    /// is connected and about every alarm on a camera the signed-in user may view live.
+    /// Returns `Ok` once stopped and an error when the device can't be reached or signed
+    /// in to; calling it again later is safe, because a password the device refused before
+    /// isn't sent. Blocking for as long as it watches: run it on its own thread.
+    pub fn watch_alarms(
+        &self,
+        id: &DeviceId,
+        stop: &std::sync::atomic::AtomicBool,
+        mut on: impl FnMut(AlarmWatch),
+    ) -> VmsResult<()> {
+        use std::sync::atomic::Ordering;
+        use vms_vendors::alarms::AlarmTick;
+        let (device, channels) = {
+            let db = self.db.lock();
+            (db.device(id)?, db.channels(id)?)
+        };
+        let adapter = adapter_for(device.vendor);
+        while !stop.load(Ordering::Relaxed) {
+            // The password is only held while the stream opens.
+            let mut stream = self.with_unrefused_context(&device, |ctx| adapter.alarms(ctx))?;
+            on(AlarmWatch::Connected);
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                match stream.next_tick() {
+                    AlarmTick::Alarm(event) => {
+                        if let Some(channel) = channels.iter().find(|c| c.index == event.channel)
+                            && self.can_on_channel(&channel.id, Action::ViewLive)
+                        {
+                            on(AlarmWatch::Alarm(channel.id.clone(), event.kind));
+                        }
+                    }
+                    AlarmTick::Idle => {}
+                    AlarmTick::Ended => break,
+                }
+            }
+            // A stream that broke right away must not turn into a busy loop.
+            for _ in 0..50 {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        Ok(())
+    }
+
+    /// Recorders and cameras that answer a search of the local network within `wait`, with
+    /// no sign-in. Requires ManageDevice. Blocking: call it off the UI thread.
+    pub fn discover_devices(
+        &self,
+        wait: std::time::Duration,
+    ) -> VmsResult<Vec<vms_vendors::discovery::Discovered>> {
+        self.authorize(Action::ManageDevice, &AccessTarget::global())?;
+        vms_vendors::discovery::discover(wait)
+            .map_err(|e| VmsError::Validation(format!("the network couldn't be searched: {e}")))
+    }
+
     pub fn probe_device(&self, id: &DeviceId) -> VmsResult<ProbeResult> {
         let found = self.db.lock().device(id);
         let (user, device) = self.managed(found, |d| d.site_id.clone())?;
@@ -489,8 +593,10 @@ impl AppService {
         // address, or after `probe` (a check of these values) passed.
         let readdressed = !same_host(&updated, &stored) || updated.rtsp_port != stored.rtsp_port;
         if readdressed || !matches!(credential, CredentialChange::Keep) {
-            vms_media::clear_rejections(&stored.host, stored.rtsp_port);
-            vms_media::clear_rejections(&updated.host, updated.rtsp_port);
+            for device in [&stored, &updated] {
+                let (host, port) = vms_vendors::media_endpoint(device);
+                vms_media::clear_rejections(&host, port);
+            }
         } else if probe.is_some() {
             lift_rejections(&updated);
         }
@@ -721,8 +827,11 @@ fn same_address(a: &Device, b: &Device) -> bool {
 /// camera), or answerable only with Basic (video's pre-check finds that again without
 /// sending the password).
 fn lift_rejections(device: &Device) {
-    if !device.vendor.uses_serial() {
-        vms_media::clear_rejections(&device.host, device.rtsp_port);
+    // A cloud connection has no video address of its own; one reached over P2P has a
+    // loopback one.
+    let (host, port) = vms_vendors::media_endpoint(device);
+    if !device.vendor.uses_serial() || host != device.host {
+        vms_media::clear_rejections(&host, port);
     }
 }
 
@@ -737,9 +846,10 @@ fn lift_rejections(device: &Device) {
 /// (see [`vms_media::note_acceptance`]).
 fn note_passed(device: &Device, credential: &DeviceCredential, probe: &ProbeResult) {
     if let Some(uri) = &probe.verified_stream {
+        let (host, port) = vms_vendors::media_endpoint(device);
         vms_media::note_proven(
-            &device.host,
-            device.rtsp_port,
+            &host,
+            port,
             &credential.username,
             credential.password.expose(),
             uri,
@@ -838,6 +948,15 @@ fn rtsp_code(status: RtspStatus) -> &'static str {
         RtspStatus::Unreachable => "unreachable",
         RtspStatus::NotChecked => "not_checked",
     }
+}
+
+/// What [`AppService::watch_alarms`] tells while it watches a device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AlarmWatch {
+    /// The device's alarm stream is open.
+    Connected,
+    /// An alarm started on this camera.
+    Alarm(ChannelId, vms_domain::AlarmKind),
 }
 
 #[cfg(test)]

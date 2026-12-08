@@ -17,6 +17,7 @@
 mod attempt;
 mod breaker;
 mod guard;
+mod mic;
 mod preflight;
 mod reproof;
 mod session;
@@ -26,6 +27,7 @@ pub use breaker::{
     clear_rejections, has_worked, is_rejected, note_acceptance, note_proven, note_rejection,
 };
 pub use guard::{AuthRefusal, RtspGuard};
+pub use mic::MicCapture;
 pub use session::*;
 
 use std::fmt;

@@ -21,7 +21,7 @@ pub struct DahuaAdapter;
 const DEVICE_TYPE: &str = "/cgi-bin/magicBox.cgi?action=getDeviceType";
 const MAX_SEARCH_PAGES: usize = 50;
 const PAGE_SIZE: usize = 100;
-const EXTRA_STREAM_OFF: &str =
+pub(crate) const EXTRA_STREAM_OFF: &str =
     "The sub stream is off. Cameras use the main stream. Turn on Extra stream 1 on the device";
 const FINDER: &str = "/cgi-bin/mediaFileFind.cgi";
 
@@ -161,7 +161,7 @@ pub(crate) fn parse_channel_titles(body: &str) -> (Vec<ProbedChannel>, Option<u3
 }
 
 /// RTSP path of a channel's stream: the saved override, else the CGI default.
-fn stream_path(index: u32, saved: Option<&Channel>, quality: StreamQuality) -> String {
+pub(crate) fn stream_path(index: u32, saved: Option<&Channel>, quality: StreamQuality) -> String {
     match saved.and_then(|c| require_channel_override(c, quality)) {
         Some(p) => p.to_string(),
         None => format!(
@@ -184,6 +184,38 @@ fn sub_stands_in(channel: &Channel) -> bool {
 fn finder_id(body: &str) -> Option<&str> {
     kv_get(body, "result")
         .filter(|id| id.len() <= 32 && id.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+/// Speed of a PTZ move, out of ptz.cgi's 8.
+const PTZ_SPEED: u8 = 4;
+
+/// The code of the move `mv` with its vertical and horizontal speed, the same for
+/// `ptz.cgi` and the remote call `ptz.start`. Zoom wins over pan and tilt. `None` for a
+/// move that goes nowhere.
+pub(crate) fn ptz_code(mv: vms_domain::PtzMove) -> Option<(&'static str, u8, u8)> {
+    Some(match (mv.zoom, mv.pan, mv.tilt) {
+        (1, _, _) => ("ZoomTele", 0, PTZ_SPEED),
+        (-1, _, _) => ("ZoomWide", 0, PTZ_SPEED),
+        (_, -1, 0) => ("Left", 0, PTZ_SPEED),
+        (_, 1, 0) => ("Right", 0, PTZ_SPEED),
+        (_, 0, 1) => ("Up", 0, PTZ_SPEED),
+        (_, 0, -1) => ("Down", 0, PTZ_SPEED),
+        (_, -1, 1) => ("LeftUp", PTZ_SPEED, PTZ_SPEED),
+        (_, 1, 1) => ("RightUp", PTZ_SPEED, PTZ_SPEED),
+        (_, -1, -1) => ("LeftDown", PTZ_SPEED, PTZ_SPEED),
+        (_, 1, -1) => ("RightDown", PTZ_SPEED, PTZ_SPEED),
+        _ => return None,
+    })
+}
+
+/// Query of `ptz.cgi` that starts or stops `mv` on `channel`; a stop names the same code
+/// as its start. `None` for a move that goes nowhere.
+pub(crate) fn ptz_query(channel: u32, mv: vms_domain::PtzMove, start: bool) -> Option<String> {
+    let (code, vertical, horizontal) = ptz_code(mv)?;
+    let action = if start { "start" } else { "stop" };
+    Some(format!(
+        "action={action}&channel={channel}&code={code}&arg1={vertical}&arg2={horizontal}&arg3=0"
+    ))
 }
 
 impl VendorAdapter for DahuaAdapter {
@@ -358,6 +390,57 @@ impl VendorAdapter for DahuaAdapter {
             ctx.credential,
             quality,
         ))
+    }
+
+    fn set_clock(&self, ctx: &DeviceContext, now: chrono::DateTime<Utc>) -> VmsResult<()> {
+        let clock = DeviceClock::new(ctx.clock().tz, 0);
+        let resp = ctx.get(&format!(
+            "/cgi-bin/global.cgi?action=setCurrentTime&time={}",
+            fmt_cgi_time(&clock, now)
+        ))?;
+        if resp.body.trim().eq_ignore_ascii_case("OK") {
+            Ok(())
+        } else {
+            Err(VmsError::Protocol(
+                "the device didn't accept the time".into(),
+            ))
+        }
+    }
+
+    fn talk(&self, ctx: &DeviceContext, channel: &Channel) -> VmsResult<crate::talk::TalkLine> {
+        crate::talk::open_dahua(ctx, channel)
+    }
+
+    fn alarms(&self, ctx: &DeviceContext) -> VmsResult<crate::alarms::AlarmStream> {
+        let reader = ctx.open_stream(crate::alarms::DAHUA_PATH, crate::alarms::STREAM_TIME)?;
+        Ok(crate::alarms::AlarmStream::new(
+            reader,
+            crate::alarms::Dialect::Dahua,
+        ))
+    }
+
+    fn reboot(&self, ctx: &DeviceContext) -> VmsResult<()> {
+        ctx.get("/cgi-bin/magicBox.cgi?action=reboot")?;
+        Ok(())
+    }
+
+    fn ptz(
+        &self,
+        ctx: &DeviceContext,
+        channel: &Channel,
+        mv: vms_domain::PtzMove,
+        start: bool,
+    ) -> VmsResult<()> {
+        let query = ptz_query(channel.index, mv, start)
+            .ok_or_else(|| VmsError::Validation("a PTZ move needs a direction".into()))?;
+        let resp = ctx.get(&format!("/cgi-bin/ptz.cgi?{query}"))?;
+        if resp.body.trim().eq_ignore_ascii_case("OK") {
+            Ok(())
+        } else {
+            Err(VmsError::Protocol(
+                "the device didn't accept the PTZ move".into(),
+            ))
+        }
     }
 
     fn search_recordings(
@@ -681,7 +764,8 @@ mod tests {
         assert_eq!(search.status, CapabilityStatus::Supported);
         assert_one_credentialed_try_per_target(&http);
         assert_one_credentialed_try_per_target(&rtsp);
-        assert_eq!(rtsp.connections(), 1);
+        // The main and the sub stream are each asked on a connection of their own.
+        assert_eq!(rtsp.connections(), 2);
         assert!(
             http.seen()
                 .iter()
@@ -887,5 +971,29 @@ mod tests {
             !targets.iter().any(|t| t.contains("action=destroy")),
             "{targets:?}"
         );
+    }
+
+    #[test]
+    fn ptz_queries_name_the_code_for_start_and_stop() {
+        use vms_domain::PtzMove;
+        assert_eq!(
+            ptz_query(3, PtzMove::LEFT, true).unwrap(),
+            "action=start&channel=3&code=Left&arg1=0&arg2=4&arg3=0"
+        );
+        assert_eq!(
+            ptz_query(3, PtzMove::LEFT, false).unwrap(),
+            "action=stop&channel=3&code=Left&arg1=0&arg2=4&arg3=0"
+        );
+        assert!(
+            ptz_query(1, PtzMove::new(1, 1, 0), true)
+                .unwrap()
+                .contains("code=RightUp&arg1=4&arg2=4")
+        );
+        assert!(
+            ptz_query(1, PtzMove::ZOOM_IN, true)
+                .unwrap()
+                .contains("code=ZoomTele")
+        );
+        assert!(ptz_query(1, PtzMove::new(0, 0, 0), true).is_none());
     }
 }

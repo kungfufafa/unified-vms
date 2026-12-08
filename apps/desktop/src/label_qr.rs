@@ -1,6 +1,8 @@
 //! Read the device identifier from a label photo. Other fields in the QR, including
-//! verification codes, never leave this module.
-use std::collections::BTreeSet;
+//! verification codes, never leave this module. The one exception is an Imou camera's
+//! safety code: it is the password the camera is reached with, so it goes to the form's
+//! password field with the serial number.
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
@@ -13,7 +15,18 @@ const UNREADABLE: &str = "Couldn't read the photo. Try a JPEG, PNG or WebP image
 const NO_SERIAL: &str = "No device serial number found. Choose a clearer photo of the device QR or enter the SN manually.";
 const MULTIPLE: &str = "More than one serial number found. Crop the photo to one device label.";
 
-pub fn scan(path: &Path, vendor: Vendor) -> Result<String, &'static str> {
+/// What a label photo gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Label {
+    pub serial: String,
+    /// Imou only: the safety code in the same QR as the serial.
+    pub code: Option<String>,
+}
+
+/// Serial numbers found so far, each with the safety code of its QR.
+type Found = BTreeMap<String, Option<String>>;
+
+pub fn scan(path: &Path, vendor: Vendor) -> Result<Label, &'static str> {
     let metadata = path.metadata().map_err(|_| UNREADABLE)?;
     if !metadata.is_file() {
         return Err(UNREADABLE);
@@ -50,10 +63,7 @@ pub fn scan(path: &Path, vendor: Vendor) -> Result<String, &'static str> {
     scan_image(&mut reader, vendor)
 }
 
-fn scan_image(
-    reader: impl BufRead + std::io::Seek,
-    vendor: Vendor,
-) -> Result<String, &'static str> {
+fn scan_image(reader: impl BufRead + std::io::Seek, vendor: Vendor) -> Result<Label, &'static str> {
     let mut reader = ImageReader::new(reader)
         .with_guessed_format()
         .map_err(|_| UNREADABLE)?;
@@ -81,7 +91,7 @@ fn scan_image(
     }
     .into_luma8();
     let mut decoder = quircs::Quirc::default();
-    let mut serials = BTreeSet::new();
+    let mut serials = Found::new();
     for code in decoder
         .identify(gray.width() as usize, gray.height() as usize, &gray)
         .flatten()
@@ -94,19 +104,47 @@ fn scan_image(
     }
     match serials.len() {
         0 => Err(NO_SERIAL),
-        1 => serials.pop_first().ok_or(NO_SERIAL),
+        1 => serials
+            .pop_first()
+            .map(|(serial, code)| Label { serial, code })
+            .ok_or(NO_SERIAL),
         _ => Err(MULTIPLE),
     }
 }
 
-fn read_payload(text: &str, vendor: Vendor, serials: &mut BTreeSet<String>) {
+fn read_payload(text: &str, vendor: Vendor, serials: &mut Found) {
     let text = text.trim();
-    let mut add = |value: &str| {
+    let mut add_with = |value: &str, code: Option<&str>| {
         let sn = value.trim();
         if validate_device_serial(sn).is_ok() {
-            serials.insert(sn.to_ascii_uppercase());
+            let found = serials.entry(sn.to_ascii_uppercase()).or_default();
+            if let Some(code) = code {
+                *found = Some(code.to_string());
+            }
         }
     };
+    let mut add = |value: &str| add_with(value, None);
+    // The device card DMSS shares ("Share device" › QR): gzip in base64 over a JSON list
+    // whose "ip" holds the serial of a device added by serial number.
+    if vendor.uses_p2p()
+        && let Some(card) = dmss_card(text)
+    {
+        let devices = match card {
+            serde_json::Value::Array(devices) => devices,
+            device => vec![device],
+        };
+        for device in &devices {
+            if let Some(sn) = device["ip"].as_str()
+                && (8..=32).contains(&sn.len())
+                && sn.bytes().all(|b| b.is_ascii_alphanumeric())
+                && sn.bytes().any(|b| b.is_ascii_alphabetic())
+            {
+                add(sn);
+            }
+        }
+        return;
+    }
+
     // The bare QR on the recorder's P2P screen. A short verification code or
     // a hyphenated camera model on the same label is not a bare serial.
     if text.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -169,13 +207,42 @@ fn read_payload(text: &str, vendor: Vendor, serials: &mut BTreeSet<String>) {
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))
         .unwrap_or(text);
-    for field in fields.split([',', ';', '\n', '\r']) {
-        if let Some((key, value)) = field.split_once([':', '='])
-            && serial_key(key.trim().trim_matches('"'))
-        {
-            add(value.trim().trim_matches('"'));
+    let fields = || {
+        fields.split([',', ';', '\n', '\r']).filter_map(|field| {
+            let (key, value) = field.split_once([':', '='])?;
+            Some((key.trim().trim_matches('"'), value.trim().trim_matches('"')))
+        })
+    };
+    // An Imou camera's safety code ("SC") is its password.
+    let code = fields()
+        .find(|(key, _)| vendor == Vendor::Imou && key.eq_ignore_ascii_case("sc"))
+        .map(|(_, code)| code)
+        .filter(|code| {
+            (4..=32).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+    for (key, value) in fields() {
+        if serial_key(key) {
+            add_with(value, code);
         }
     }
+}
+
+/// The JSON inside a DMSS device card, at most 64 KiB of it.
+fn dmss_card(text: &str) -> Option<serde_json::Value> {
+    use base64::Engine;
+    use std::io::Read;
+    if !text.starts_with("H4sI") {
+        return None;
+    }
+    let packed = base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .ok()?;
+    let mut json = Vec::new();
+    flate2::read::GzDecoder::new(packed.as_slice())
+        .take(64 * 1024)
+        .read_to_end(&mut json)
+        .ok()?;
+    serde_json::from_slice(&json).ok()
 }
 
 fn serial_key(key: &str) -> bool {
@@ -213,29 +280,33 @@ mod tests {
     #[test]
     fn reads_rotated_label_photos_for_each_brand() {
         let temp = tempfile::tempdir().unwrap();
-        for (vendor, payload, serial, filename) in [
+        for (vendor, payload, serial, code, filename) in [
             (
                 Vendor::DahuaEasy4ip,
                 "{SN:5TEST00ABC10042,DT:IPC-A22EP,SC:XX112233,NC:01}",
                 "5TEST00ABC10042",
+                None,
                 "dahua.jpg",
             ),
             (
                 Vendor::Imou,
                 "{SN:7TEST00IMOU1042,DT:IPC-C22EP-imou,SC:AB123456,NC:005}",
                 "7TEST00IMOU1042",
+                Some("AB123456"),
                 "imou.jpg",
             ),
             (
                 Vendor::HikConnect,
                 "www.hik-connect.com\r\nX12345678",
                 "X12345678",
+                None,
                 "hik.png",
             ),
             (
                 Vendor::EzvizCloud,
                 "www.ezvizlife.com\nY87654321\nABCDEF\nCS-CAMERA",
                 "Y87654321",
+                None,
                 "ezviz.webp",
             ),
         ] {
@@ -245,7 +316,13 @@ mod tests {
                 .into_rgb8()
                 .save(&path)
                 .unwrap();
-            assert_eq!(scan(&path, vendor), Ok(serial.to_string()));
+            assert_eq!(
+                scan(&path, vendor),
+                Ok(Label {
+                    serial: serial.to_string(),
+                    code: code.map(str::to_string),
+                })
+            );
         }
     }
 
@@ -254,12 +331,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("label.png");
         let device = qr("X12345678");
+        let found = || {
+            Ok(Label {
+                serial: "X12345678".to_string(),
+                code: None,
+            })
+        };
         for (second, expected) in [
-            (
-                "https://www.hik-connect.com/download",
-                Ok("X12345678".to_string()),
-            ),
-            ("www.hik-connect.com X12345678", Ok("X12345678".to_string())),
+            ("https://www.hik-connect.com/download", found()),
+            ("www.hik-connect.com X12345678", found()),
             ("X12345679", Err(MULTIPLE)),
         ] {
             let second = qr(second);
@@ -280,6 +360,38 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_serial_from_a_dmss_device_card() {
+        use base64::Engine;
+        use std::io::Write;
+        let card = |json: &str| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            gz.write_all(json.as_bytes()).unwrap();
+            base64::engine::general_purpose::STANDARD.encode(gz.finish().unwrap())
+        };
+        for (json, expected) in [
+            (
+                r#"[{"deviceType":0,"ip":"5TEST00ABC10042","port":"37777","deviceName":"Toko","userName":"admin","passWord":"secret"}]"#,
+                Some("5TEST00ABC10042"),
+            ),
+            // Added by address in DMSS: no serial to read.
+            (r#"[{"ip":"192.168.1.108","port":"37777"}]"#, None),
+            (r#"[{"ip":"1234567890"}]"#, None),
+            (r#"{"sn":"5TEST00ABC10042"}"#, None),
+        ] {
+            let mut serials = Found::new();
+            read_payload(&card(json), Vendor::Imou, &mut serials);
+            assert_eq!(
+                serials.into_keys().collect::<Vec<_>>(),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{json}"
+            );
+        }
+        let mut serials = Found::new();
+        read_payload("H4sIAAAA-not-a-card", Vendor::DahuaEasy4ip, &mut serials);
+        assert!(serials.is_empty());
+    }
+
+    #[test]
     fn only_reads_serial_fields_from_structured_codes() {
         for (payload, expected) in [
             (
@@ -296,11 +408,46 @@ mod tests {
             ("{SC:LC123456,DT:TEST12345}", None),
             ("ABCDEF", None),
         ] {
-            let mut serials = BTreeSet::new();
+            let mut serials = Found::new();
             read_payload(payload, Vendor::DahuaEasy4ip, &mut serials);
             assert_eq!(
                 serials.into_iter().collect::<Vec<_>>(),
-                expected.into_iter().collect::<Vec<_>>()
+                expected
+                    .into_iter()
+                    .map(|sn| (sn.to_string(), None))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn reads_the_safety_code_of_an_imou_label_only() {
+        for (payload, vendor, expected) in [
+            (
+                r#"{"SN":"5TEST00ABC10042","SC":"LC123456"}"#,
+                Vendor::Imou,
+                Some("LC123456"),
+            ),
+            (
+                "{SC:lc123456,SN:5TEST00ABC10042}",
+                Vendor::Imou,
+                Some("lc123456"),
+            ),
+            ("{SN:5TEST00ABC10042,DT:IPC-C22EP}", Vendor::Imou, None),
+            ("{SN:5TEST00ABC10042,SC:a b}", Vendor::Imou, None),
+            ("{SN:5TEST00ABC10042,SC:}", Vendor::Imou, None),
+            (
+                "{SN:5TEST00ABC10042,SC:LC123456}",
+                Vendor::DahuaEasy4ip,
+                None,
+            ),
+        ] {
+            let mut serials = Found::new();
+            read_payload(payload, vendor, &mut serials);
+            assert_eq!(
+                serials.into_iter().collect::<Vec<_>>(),
+                vec![("5TEST00ABC10042".to_string(), expected.map(str::to_string))],
+                "{payload}"
             );
         }
     }
@@ -323,6 +470,9 @@ mod tests {
             .output()
             .unwrap();
         assert!(result.status.success());
-        assert_eq!(scan(&heic, Vendor::HikConnect), Ok("X12345678".into()));
+        assert_eq!(
+            scan(&heic, Vendor::HikConnect).map(|label| label.serial),
+            Ok("X12345678".into())
+        );
     }
 }

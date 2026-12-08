@@ -9,20 +9,26 @@ publish.workspace = true
 [dependencies]
 vms-domain.workspace = true
 vms-security.workspace = true
+aes = "0.8"
 base64 = "0.22"
 hmac = "0.12"
 serde_json.workspace = true
+sha1 = "0.10"
+socket2 = "0.6"
 sha2.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 hex.workspace = true
 md-5.workspace = true
+parking_lot.workspace = true
+pbkdf2 = "0.12"
 rand.workspace = true
 tracing.workspace = true
 ureq.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 tiny_http.workspace = true
 
 [lints]

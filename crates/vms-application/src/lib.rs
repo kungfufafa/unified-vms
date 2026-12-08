@@ -27,7 +27,10 @@ use vms_security::{
 use vms_storage::{AuditEvent, AuditOutcome, Database, NewAuditEvent};
 use vms_vendors::{DeviceContext, HttpClient, StreamDescriptor, adapter_for};
 
-pub use devices::CredentialChange;
+pub use devices::{AlarmWatch, CredentialChange};
+
+/// How long one talk to a device lasts at most.
+pub const TALK_LIMIT: Duration = Duration::from_secs(120);
 pub use setup::{
     AccountOutcome, AccountRow, AddressChange, DeviceRow, ExportOptions, ExportResult,
     ImportOptions, ImportReport, MAX_SETUP_FILE_BYTES, OpenedSetup, RenamedSite, RowKind,
@@ -39,6 +42,8 @@ pub use vms_security::{
     looks_like_setup_file, validate_setup_passphrase,
 };
 pub use vms_storage::{Counts, DeviceAddress, DroppedRefs, ImportStats, PasswordPlan, SkipReason};
+pub use vms_vendors::alarms::alarms_supported;
+pub use vms_vendors::talk::talk_supported;
 pub use vms_vendors::{ProbeResult, ProbedChannel, RtspStatus};
 
 #[derive(Debug, Clone)]
@@ -544,12 +549,15 @@ impl AppService {
         let credential = self.saved_credential(device)?;
         if skip_refused
             && let Some(credential) = &credential
-            && vms_media::is_rejected(
-                &device.host,
-                device.rtsp_port,
-                &credential.username,
-                credential.password.expose(),
-            )
+            && {
+                let (host, port) = vms_vendors::media_endpoint(device);
+                vms_media::is_rejected(
+                    &host,
+                    port,
+                    &credential.username,
+                    credential.password.expose(),
+                )
+            }
         {
             let refusal = vms_media::AuthRefusal::Rejected;
             return Err(VmsError::device(refusal.problem(), refusal.detail()));
@@ -729,6 +737,88 @@ impl AppService {
             &detail,
         );
         Ok(d)
+    }
+
+    /// The playback stream of `range` for one still picture on the recordings timeline. Like
+    /// [`Self::playback_stream`], with the same permission, but not written to the audit
+    /// log: the pictures come with a search, a handful at a time, and aren't a viewing.
+    pub fn preview_stream(&self, id: &ChannelId, range: TimeRange) -> VmsResult<StreamDescriptor> {
+        let (_, channel, device) = self.channel_access(id, Action::ViewRecording)?;
+        let adapter = adapter_for(device.vendor);
+        self.with_context(&device, |ctx| adapter.playback_stream(ctx, &channel, range))
+    }
+
+    /// Starts (`start`) or stops the move `mv` of PTZ camera `id`. Requires Ptz on the
+    /// camera; a started move is written to the audit log. Talks to the device: call it off
+    /// the UI thread. A password the device refused before isn't sent.
+    pub fn ptz(&self, id: &ChannelId, mv: vms_domain::PtzMove, start: bool) -> VmsResult<()> {
+        let (user, channel, device) = self.channel_access(id, Action::Ptz)?;
+        let adapter = adapter_for(device.vendor);
+        self.with_unrefused_context(&device, |ctx| adapter.ptz(ctx, &channel, mv, start))?;
+        if start {
+            self.audit(
+                Some(&user),
+                "live.ptz",
+                id.as_str(),
+                AuditOutcome::Success,
+                mv.label(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Sends the sound of this computer's microphone to the speaker of camera `id` until
+    /// `stop` is set, the device stops taking it, or [`TALK_LIMIT`] has passed. Requires
+    /// ViewLive on the camera and is written to the audit log. Blocking for as long as the
+    /// talk lasts: run it off the UI thread. A password the device refused before isn't
+    /// sent, and the password is only held while the line opens and closes.
+    pub fn talk(&self, id: &ChannelId, stop: &std::sync::atomic::AtomicBool) -> VmsResult<()> {
+        use std::sync::atomic::Ordering;
+        let (user, channel, device) = self.channel_access(id, Action::ViewLive)?;
+        let adapter = adapter_for(device.vendor);
+        let mut line = self.with_unrefused_context(&device, |ctx| adapter.talk(ctx, &channel))?;
+        self.audit(
+            Some(&user),
+            "live.talk",
+            id.as_str(),
+            AuditOutcome::Success,
+            "",
+        );
+        let talked = (|| {
+            let mic = vms_media::MicCapture::start(line.codec).map_err(VmsError::Media)?;
+            let until = Instant::now() + TALK_LIMIT;
+            while !stop.load(Ordering::Relaxed) && Instant::now() < until {
+                if let Some(sound) = mic
+                    .pull(Duration::from_millis(200))
+                    .map_err(VmsError::Media)?
+                {
+                    line.send(&sound).map_err(|_| {
+                        VmsError::device(
+                            DeviceProblem::Other,
+                            "the device stopped taking the sound",
+                        )
+                    })?;
+                }
+            }
+            Ok(())
+        })();
+        // Told either way, so the device's talk channel is free for the next talk.
+        let closed = self.with_unrefused_context(&device, |ctx| line.close(ctx));
+        talked.and(closed)
+    }
+
+    /// Records that the signed-in user saved a snapshot of camera `id` as `file`. Requires
+    /// Snapshot on the camera; ask [`AppService::can_on_channel`] before writing the file.
+    pub fn snapshot_taken(&self, id: &ChannelId, file: &str) -> VmsResult<()> {
+        let (user, _, _) = self.channel_access(id, Action::Snapshot)?;
+        self.audit(
+            Some(&user),
+            "live.snapshot",
+            id.as_str(),
+            AuditOutcome::Success,
+            file,
+        );
+        Ok(())
     }
 
     /// Export a recording range to MP4 (PRD §4.8). Blocking; run it off the UI thread.
@@ -1079,12 +1169,8 @@ fn plain_refusal(e: &VmsError) -> bool {
 /// Whether `credential` worked on `device` in this process (see [`vms_media::has_worked`]).
 fn worked(device: &Device, credential: Option<&DeviceCredential>) -> bool {
     credential.is_some_and(|c| {
-        vms_media::has_worked(
-            &device.host,
-            device.rtsp_port,
-            &c.username,
-            c.password.expose(),
-        )
+        let (host, port) = vms_vendors::media_endpoint(device);
+        vms_media::has_worked(&host, port, &c.username, c.password.expose())
     })
 }
 
@@ -1100,9 +1186,10 @@ fn search_denied() -> VmsError {
 /// The device refused `credential`: live view, playback, export and recording searches stop
 /// sending it to the device until a connection check passes or the password changes.
 pub(crate) fn note_refused(device: &Device, credential: &DeviceCredential) {
+    let (host, port) = vms_vendors::media_endpoint(device);
     vms_media::note_rejection(
-        &device.host,
-        device.rtsp_port,
+        &host,
+        port,
         &credential.username,
         credential.password.expose(),
     );
@@ -1112,9 +1199,10 @@ pub(crate) fn note_refused(device: &Device, credential: &DeviceCredential) {
 /// it fails alone first, instead of holding the password back from the device (see
 /// [`vms_media::note_acceptance`]).
 pub(crate) fn note_accepted(device: &Device, credential: &DeviceCredential) {
+    let (host, port) = vms_vendors::media_endpoint(device);
     vms_media::note_acceptance(
-        &device.host,
-        device.rtsp_port,
+        &host,
+        port,
         &credential.username,
         credential.password.expose(),
     );

@@ -27,10 +27,14 @@ WINDOWS_PLUGINS = [
     "libav", "nvcodec", "openh264", "pbtypes", "playback", "rtp", "rtpmanager", "rtsp",
     "tcp", "typefindfunctions", "udp", "videoconvertscale", "videofilter", "videoparsersbad",
     "videorate",
+    # Sound in live view and talking to a device (G.711 both ways).
+    "audioconvert", "audioresample", "alaw", "mulaw", "wasapi2",
 ]
 WINDOWS_TOOLS = ["gst-inspect-1.0.exe", "gst-launch-1.0.exe"]
 # The official GStreamer.framework ships VideoToolbox (`applemedia`) in place of D3D/NVCODEC.
-MACOS_PLUGINS = [p for p in WINDOWS_PLUGINS if p not in ("d3d11", "d3d12", "nvcodec")] + ["applemedia"]
+MACOS_PLUGINS = [p for p in WINDOWS_PLUGINS if p not in ("d3d11", "d3d12", "nvcodec", "wasapi2")] + [
+    "applemedia", "osxaudio",
+]
 MACOS_TOOLS = ["gst-inspect-1.0", "gst-launch-1.0"]
 GST_FRAMEWORK = Path("/Library/Frameworks/GStreamer.framework/Versions/1.0")
 # Visual C++ runtime DLLs may be redistributed app-locally.
@@ -181,10 +185,13 @@ def bundle_gstreamer_macos(contents):
     return [f for f in rpath if f != exe]
 
 
-def codesign(path, identity):
+def codesign(path, identity, entitlements=None):
     args = ["codesign", "--force", "--sign", identity]
     if identity != "-":
         args += ["--options", "runtime", "--timestamp"]
+        if entitlements:
+            # The hardened runtime keeps the microphone shut without it.
+            args += ["--entitlements", entitlements]
     run(*args, path)
 
 
@@ -206,7 +213,7 @@ def package_macos(version, target, out):
     run("xattr", "-cr", app.parent)
     for f in nested:
         codesign(f, identity)
-    codesign(app.parent, identity)
+    codesign(app.parent, identity, ROOT / "packaging" / "entitlements.plist")
     run("codesign", "--verify", "--deep", "--strict", app.parent)
     shutil.copy2(ROOT / "packaging" / "README-macos.txt", stage / "README.txt")
     (stage / "Applications").symlink_to("/Applications")

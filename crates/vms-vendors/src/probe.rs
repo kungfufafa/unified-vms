@@ -220,7 +220,22 @@ impl LiveCheck {
     }
 }
 
-/// DESCRIBE the main and the sub stream of one channel over one RTSP connection.
+/// DESCRIBE the sub stream once the main stream answered, on a connection of its own: some
+/// recorders describe one stream per connection and answer 400 for a second one (seen on a
+/// Dahua XVR), which would look like a sub stream that is off.
+pub(crate) fn describe_sub(ctx: &DeviceContext, sub: &str) -> VmsResult<()> {
+    match ctx.rtsp_session().describe(sub) {
+        Ok(_) => Ok(()),
+        // The main stream just took these credentials: a refusal here is about the path.
+        Err(VmsError::AuthenticationFailed) => Err(VmsError::device(
+            DeviceProblem::StreamNotFound,
+            "the device refused the sub stream to the account its main stream accepted",
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// DESCRIBE the main and the sub stream of one channel, each on its own RTSP connection.
 /// `sub_off_warning` explains a missing sub stream in the brand's terms.
 pub(crate) fn check_live(
     ctx: &DeviceContext,
@@ -237,7 +252,7 @@ pub(crate) fn check_live(
             if sub == main {
                 live.sub_verified = true;
             } else {
-                let result = session.describe(sub).map(|_| ());
+                let result = describe_sub(ctx, sub);
                 live.sub_answered(result, sub_off_warning);
             }
         }

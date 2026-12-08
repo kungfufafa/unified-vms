@@ -315,13 +315,13 @@ pub fn wrong_password_line(vendor: Vendor, n: u32) -> String {
 /// The lockout line, shown from the second wrong password on.
 pub fn lockout_line(vendor: Vendor) -> &'static str {
     match vendor {
-        Vendor::Dahua => {
+        Vendor::Dahua | Vendor::DahuaEasy4ip | Vendor::Imou => {
             "If you're sure the password is right, the account may be locked. Wait 30 minutes."
         }
         Vendor::Ezviz => {
             "If you're sure the code is right, this computer may be locked out. Wait 30 minutes."
         }
-        Vendor::HikConnect | Vendor::EzvizCloud | Vendor::DahuaEasy4ip | Vendor::Imou => {
+        Vendor::HikConnect | Vendor::EzvizCloud => {
             "Check the access token and its device permissions."
         }
         Vendor::Hikvision | Vendor::GenericRtsp => {
@@ -848,27 +848,54 @@ pub fn connect_copy(vendor: Vendor) -> ConnectCopy {
                             recorder's password",
             footnote: None,
         },
-        Vendor::HikConnect | Vendor::EzvizCloud | Vendor::DahuaEasy4ip | Vendor::Imou => {
-            ConnectCopy {
-                title: "Connect by serial number",
-                help: Some(match vendor {
-                    Vendor::HikConnect => {
-                        "Add the recorder or camera to your Hik-Connect Team first. Use its regional API domain and Team access token."
-                    }
-                    Vendor::DahuaEasy4ip | Vendor::Imou => {
-                        "For Easy4IP devices enrolled with Imou Open Platform. Enable HTTPS live streaming for the channels in your project. Configure the project signing credentials on this computer."
-                    }
-                    _ => {
-                        "Use an EZVIZ Open Platform token with permission to view this device and its regional API domain."
-                    }
-                }),
-                placeholder: "Serial number on the device",
-                address_hint: None,
-                password_label: "Cloud access token",
-                password_hint: "Saved in the system password store. Replace the token here when it expires.",
-                footnote: None,
-            }
-        }
+        Vendor::Imou => ConnectCopy {
+            title: "Connect an Imou camera",
+            help: Some(
+                "An Imou camera has no username or password of its own to type: the serial \
+                 number (SN) and the safety code on its label connect it. A photo of the label \
+                 fills in both. The camera must be online.",
+            ),
+            placeholder: "Serial number on the camera",
+            address_hint: None,
+            password_label: "Safety code",
+            password_hint: "On the camera's label, next to the SN. If you set a device password \
+                            in the Imou Life app, use that instead",
+            footnote: Some(
+                "The camera locks after a few wrong codes (usually 5), for every app that uses \
+                 it.",
+            ),
+        },
+        Vendor::DahuaEasy4ip => ConnectCopy {
+            title: "Connect by serial number",
+            help: Some(
+                "Like in SmartPSS or DMSS: the serial number (SN) on the label and the device's \
+                 own username and password. The device must be online with P2P turned on.",
+            ),
+            placeholder: "Serial number on the device",
+            address_hint: None,
+            password_label: "Password",
+            password_hint: "The password set when the device was initialized",
+            footnote: Some(
+                "Dahua locks the account after a few wrong passwords (usually 5), for every \
+                 app and recorder that uses it.",
+            ),
+        },
+        Vendor::HikConnect | Vendor::EzvizCloud => ConnectCopy {
+            title: "Connect by serial number",
+            help: Some(match vendor {
+                Vendor::HikConnect => {
+                    "Add the recorder or camera to your Hik-Connect Team first. Use its regional API domain and Team access token."
+                }
+                _ => {
+                    "Use an EZVIZ Open Platform token with permission to view this device and its regional API domain."
+                }
+            }),
+            placeholder: "Serial number on the device",
+            address_hint: None,
+            password_label: "Cloud access token",
+            password_hint: "Saved in the system password store. Replace the token here when it expires.",
+            footnote: None,
+        },
         Vendor::GenericRtsp => ConnectCopy {
             title: "Connect to a device",
             help: None,
@@ -2023,6 +2050,13 @@ mod tests {
         assert_eq!(ezviz.placeholder, "192.168.1.20");
         assert!(ezviz.password_hint.ends_with("use the recorder's password"));
         assert!(ezviz.help.is_none() && ezviz.footnote.is_none());
+        let imou = connect_copy(Vendor::Imou);
+        assert_eq!(imou.password_label, "Safety code");
+        assert!(imou.help.is_some_and(|h| h.contains("no username")));
+        assert_eq!(
+            connect_copy(Vendor::DahuaEasy4ip).password_label,
+            "Password"
+        );
     }
 
     #[test]

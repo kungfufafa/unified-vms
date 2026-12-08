@@ -7369,9 +7369,11 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 name = "unified-vms"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "chrono-tz",
  "embed-resource",
+ "flate2",
  "gpui",
  "hex",
  "iana-time-zone",
@@ -7702,17 +7704,23 @@ dependencies = [
 name = "vms-vendors"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "base64 0.22.1",
  "chrono",
  "chrono-tz",
  "hex",
  "hmac",
  "md-5",
+ "parking_lot",
+ "pbkdf2",
  "rand 0.8.8",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
+ "socket2",
  "tiny_http",
  "tracing",
+ "tracing-subscriber",
  "ureq",
  "uuid",
  "vms-domain",
