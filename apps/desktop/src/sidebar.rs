@@ -5,18 +5,16 @@ use vms_domain::{Channel, Device, DeviceId, DeviceProblem, GridSize, Vendor, Vms
 use vms_media::AuthRefusal;
 
 use crate::device_rules::{BRANDS, CheckOutcome, check_outcome, reopen_after_check};
-use crate::location_rules::SidebarTab;
+use crate::location_rules::DrawerTab;
 use crate::problem_text::{error_line, problem_text};
 use crate::root::{DeviceHealth, Page, Root, SidebarRow};
 use crate::theme::*;
 
-/// Widest the time zone next to a site's name gets before it is cut short.
-const TZ_MAX_W: f32 = 112.;
+/// Width of the collapsible workspace drawer. The rows inside are 16 px narrower (list padding).
+const SIDEBAR_W: f32 = 272.;
 
-/// Below this height the sidebar scrolls as a whole to make room for the camera list.
+/// Below this height the drawer scrolls as a whole to make room for the camera list.
 const SHORT_WINDOW_HEIGHT: f32 = 440.;
-/// Below this width, stack the recording controls beneath the focused camera.
-const RECORDINGS_COMPACT_WIDTH: f32 = 1080.;
 
 /// Checks a device with its saved password. A wrong password also returns the username it
 /// was refused for, to count it. Talks to the device and the password store: call it off the
@@ -48,55 +46,6 @@ fn row_bg(selected: bool) -> u32 {
 }
 
 impl Root {
-    /// Health counters for the cameras on screen (PRD dashboard). A dot only takes its color
-    /// when the count is above zero, so a calm grid reads calm.
-    fn render_health(&self) -> Div {
-        use vms_domain::SessionState as S;
-        let (mut live, mut playback, mut waiting, mut offline) = (0, 0, 0, 0);
-        for t in self.tiles.iter().filter(|t| t.channel.is_some()) {
-            match t.display_state() {
-                S::Playing | S::Paused if t.playback.is_some() => playback += 1,
-                S::Playing | S::Paused => live += 1,
-                S::Offline { .. } => offline += 1,
-                S::Idle => {}
-                _ => waiting += 1,
-            }
-        }
-        let stat = |n: usize, color: u32, what: &'static str| {
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(dot(if n > 0 { color } else { colors().raised }))
-                .child(
-                    div()
-                        .font_family(MONO)
-                        .text_color(rgb(if n > 0 { colors().text } else { colors().muted }))
-                        .child(n.to_string()),
-                )
-                .child(div().text_color(rgb(colors().muted)).child(what))
-        };
-        div()
-            .flex_none()
-            .max_w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(16.))
-            .text_size(px(12.))
-            .child(stat(live, colors().ok, "live"))
-            .when(playback > 0, |d| {
-                d.child(stat(playback, colors().accent_ink, "playback"))
-            })
-            .when(waiting > 0, |d| {
-                d.child(stat(waiting, colors().warn, "connecting"))
-            })
-            .when(offline > 0, |d| {
-                d.child(stat(offline, colors().danger, "offline"))
-            })
-    }
-
     pub fn render_main(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         match self.page {
             Page::Users if !self.perms.manage_users => {
@@ -106,184 +55,615 @@ impl Root {
             Page::Audit if !self.perms.view_audit => self.page = Page::Live,
             _ => {}
         }
-        let nav = |id, path, label, page| nav_tab(id, path, label, self.page == page);
-        let header = div()
-            .flex_none()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(12.))
-            .gap_y(px(4.))
-            .px(px(12.))
-            .py(px(6.))
-            .bg(rgb(colors().card))
-            .border_b_1()
-            .border_color(hairline())
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(img(crate::assets::LOGO).size(px(24.)).flex_none())
-                    .child("Unified VMS"),
-            )
-            .child(
-                nav(
-                    "nav-live",
-                    crate::assets::ICON_VIDEO,
-                    "Live view",
-                    Page::Live,
+
+        let (cams, ok_devs, total_devs, issues) = self.fleet_counts();
+        let pulse_text = crate::fleet::format_pulse_summary(cams, ok_devs, total_devs, issues);
+        let pulse_dot = if issues > 0 {
+            colors().danger
+        } else if total_devs > 0 && ok_devs == total_devs {
+            colors().ok
+        } else if ok_devs > 0 {
+            colors().warn
+        } else {
+            colors().muted
+        };
+
+        let rail_btn = |id: &'static str,
+                        path: &'static str,
+                        tip: &'static str,
+                        active: bool,
+                        badge: Option<(u32, Option<String>)>| {
+            div()
+                .id(id)
+                .relative()
+                .size(px(38.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .when(active, |d| {
+                    d.bg(rgb(colors().selected))
+                        .border_1()
+                        .border_color(hairline())
+                })
+                .when(!active, |d| d.hover(|s| s.bg(rgb(colors().raised))))
+                .tooltip(tooltip(tip))
+                .when(active, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(6.))
+                            .bottom(px(6.))
+                            .w(px(2.))
+                            .bg(rgb(colors().accent_ink)),
+                    )
+                })
+                .child(icon(path).size(px(17.)).text_color(rgb(if active {
+                    colors().accent_ink
+                } else {
+                    colors().text_2
+                })))
+                .when_some(badge, |d, (col, count_txt)| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(4.))
+                            .right(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .map(|b| match count_txt {
+                                Some(t) => b
+                                    .h(px(14.))
+                                    .px(px(3.))
+                                    .bg(rgb(col))
+                                    .font_family(MONO)
+                                    .text_size(px(9.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(ON_ACCENT))
+                                    .child(t),
+                                None => b.size(px(7.)).bg(rgb(col)),
+                            }),
+                    )
+                })
+        };
+
+        let left_rail =
+            div()
+                .id("left-rail")
+                .debug_selector(|| "left-rail".into())
+                .w(px(52.))
+                .flex_none()
+                .h_full()
+                .bg(rgb(colors().bg_deep))
+                .border_r_1()
+                .border_color(hairline())
+                .flex()
+                .flex_col()
+                .items_center()
+                .pb(px(10.))
+                .gap(px(6.))
+                .child(
+                    div()
+                        .id("rail-logo")
+                        .w_full()
+                        .h(px(48.))
+                        .mb(px(4.))
+                        .border_b_1()
+                        .border_color(hairline())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(tooltip("Unified VMS"))
+                        .child(img(crate::assets::LOGO).size(px(24.)).flex_none()),
                 )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.page == Page::Users {
-                        this.forget_new_password(cx);
-                    }
-                    this.close_recordings(window, cx);
-                    this.page = Page::Live;
-                    cx.notify();
-                })),
-            )
-            .child(
-                nav_tab(
-                    "nav-events",
-                    crate::assets::ICON_BELL,
-                    if self.alarms.unseen > 0 {
-                        format!("Events ({})", self.alarms.unseen)
-                    } else {
-                        "Events".to_string()
-                    },
-                    self.page == Page::Events,
+                .child(
+                    rail_btn(
+                        "rail-live",
+                        crate::assets::ICON_VIDEO,
+                        "Live wall",
+                        self.page == Page::Live,
+                        None,
+                    )
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.switch_page(Page::Live, window, cx)),
+                    ),
                 )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.page == Page::Users {
-                        this.forget_new_password(cx);
-                    }
-                    this.close_recordings(window, cx);
-                    this.page = Page::Events;
-                    this.alarms.unseen = 0;
-                    cx.notify();
-                })),
-            )
-            .when(self.perms.manage_users, |d| {
-                d.child(
-                    nav("nav-users", crate::assets::ICON_USERS, "Users", Page::Users).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            if this.page != Page::Users {
-                                this.open_users(cx);
-                                cx.notify();
-                            }
+                .child(
+                    rail_btn(
+                        "rail-events",
+                        crate::assets::ICON_BELL,
+                        "Events & alarms",
+                        self.page == Page::Events,
+                        (self.alarms.unseen > 0).then(|| {
+                            let txt = if self.alarms.unseen > 9 {
+                                "9+".into()
+                            } else {
+                                self.alarms.unseen.to_string()
+                            };
+                            (colors().danger, Some(txt))
+                        }),
+                    )
+                    .on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.switch_page(Page::Events, window, cx)
                         }),
                     ),
                 )
-            })
-            .when(self.perms.view_audit, |d| {
-                d.child(
-                    nav(
-                        "nav-audit",
-                        crate::assets::ICON_AUDIT,
-                        "Audit log",
-                        Page::Audit,
+                .when(self.perms.manage_device, |d| {
+                    d.child(
+                        rail_btn(
+                            "rail-fleet",
+                            crate::assets::ICON_ACTIVITY,
+                            "Fleet & devices",
+                            self.page == Page::Fleet,
+                            (issues > 0).then_some((colors().warn, None)),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.switch_page(Page::Fleet, window, cx)
+                        })),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.open_audit(cx))),
-                )
-            })
-            .child(div().flex_1())
-            .children(self.render_export_cancel(cx))
-            .child(self.render_theme_toggle(cx));
-        let content = match self.page {
-            Page::Live => self.render_live(window, cx).into_any_element(),
-            Page::Users | Page::Audit | Page::Events => div()
-                .id(("admin-page", usize::from(self.page == Page::Audit)))
-                .size_full()
-                .overflow_y_scroll()
-                .p(px(20.))
-                .bg(rgb(colors().card))
-                .child(div().max_w(px(900.)).mx_auto().child(match self.page {
-                    Page::Users => self.render_users(cx),
-                    Page::Events => self.render_events(cx),
-                    _ => self.render_audit(),
-                }))
-                .into_any_element(),
-        };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(header)
-            .child(div().flex_1().min_h_0().overflow_hidden().child(content))
-    }
-
-    fn render_live(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let cameras = self.has_cameras();
-        let compact = window.viewport_size().width < px(RECORDINGS_COMPACT_WIDTH);
-        if let Some(recordings) = self.render_recordings(compact, cx) {
-            // The recording dock sits under the video, as wide as the window.
-            return div()
-                .size_full()
-                .flex()
-                .flex_col()
+                })
+                .when(self.perms.manage_users, |d| {
+                    d.child(
+                        rail_btn(
+                            "rail-users",
+                            crate::assets::ICON_USERS,
+                            "Users & permissions",
+                            self.page == Page::Users,
+                            None,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.switch_page(Page::Users, window, cx)
+                        })),
+                    )
+                })
+                .when(self.perms.view_audit, |d| {
+                    d.child(
+                        rail_btn(
+                            "rail-audit",
+                            crate::assets::ICON_AUDIT,
+                            "Audit log & chain",
+                            self.page == Page::Audit,
+                            None,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.switch_page(Page::Audit, window, cx)
+                        })),
+                    )
+                })
+                .child(div().flex_1())
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .flex()
-                        .child(self.render_tile(self.selected, &[], false, cx)),
+                    rail_btn(
+                        "rail-shortcuts",
+                        crate::assets::ICON_KEYBOARD,
+                        "Keyboard shortcuts (?)",
+                        false,
+                        None,
+                    )
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_shortcuts_dialog(window, cx)),
+                    ),
                 )
-                .child(recordings);
-        }
+                .child(
+                    rail_btn(
+                        "rail-settings",
+                        crate::assets::ICON_SETTINGS,
+                        "System settings & .uvms",
+                        self.page == Page::Settings,
+                        (!self.secrets_ok).then_some((colors().warn, None)),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.switch_page(Page::Settings, window, cx)
+                    })),
+                );
+
         let grid_icon = |g: GridSize| match g {
             GridSize::One => (crate::assets::ICON_GRID_1, "1×1 (1 camera)"),
             GridSize::Four => (crate::assets::ICON_GRID_4, "2×2 (4 cameras)"),
             GridSize::Nine => (crate::assets::ICON_GRID_9, "3×3 (9 cameras)"),
             GridSize::Sixteen => (crate::assets::ICON_GRID_16, "4×4 (16 cameras)"),
         };
-        let top = div()
+
+        let left_topbar = if self.page == Page::Live {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    icon_button(
+                        "toggle-drawer",
+                        if self.drawer_open {
+                            crate::assets::ICON_PANEL_LEFT_CLOSE
+                        } else {
+                            crate::assets::ICON_PANEL_LEFT_OPEN
+                        },
+                        if self.drawer_open {
+                            "Hide camera drawer"
+                        } else {
+                            "Show camera drawer"
+                        },
+                    )
+                    .size(px(30.))
+                    .bg(rgb(colors().bg_deep))
+                    .border_1()
+                    .border_color(hairline())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.drawer_open = !this.drawer_open;
+                        cx.notify();
+                    })),
+                )
+                .child(vrule())
+                .child(self.render_topbar_views(cx))
+        } else {
+            let (title, sub) = match self.page {
+                Page::Events => (
+                    "Events & Live Alarms",
+                    "Motion and alarm clips across sites",
+                ),
+                Page::Fleet => (
+                    "Fleet & Devices",
+                    "Recorder health, locks, and batch diagnostics",
+                ),
+                Page::Users => (
+                    "Users & Site Permissions",
+                    "Workstation roster, role ceilings, and grants",
+                ),
+                Page::Audit => ("Audit Trail", "Tamper-evident SHA-256 log and CSV export"),
+                Page::Settings => (
+                    "System Settings",
+                    "Setup backups, updates, keyring, and session",
+                ),
+                Page::Live => unreachable!(),
+            };
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors().text))
+                        .child(title),
+                )
+                .child(vrule())
+                .child(div().flex_1().min_w_0().truncate().child(hint(sub)))
+        };
+
+        let alarms_on = self.alarms.on();
+        let account_btn = self.app.current_user().map(|u| {
+            let initials = crate::users::user_initials(&u.display_name);
+            let is_owner = u.role == vms_domain::Role::SystemOwner;
+            div()
+                .id("topbar-account")
+                .flex_none()
+                .cursor_pointer()
+                .tooltip(tooltip(format!("{} ({})", u.display_name, u.role.label())))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.palette.open = false;
+                    this.account_menu_open = !this.account_menu_open;
+                    cx.notify();
+                }))
+                .child(avatar_box(initials, 30., is_owner))
+        });
+
+        let topbar = div()
+            .id("topbar")
+            .debug_selector(|| "topbar".into())
             .flex_none()
+            .h(px(48.))
             .px(px(12.))
-            .py(px(6.))
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap_x(px(16.))
-            .gap_y(px(8.))
+            .gap(px(8.))
             .bg(rgb(colors().card))
             .border_b_1()
             .border_color(hairline())
-            .child(self.render_health())
-            .child(div().flex_1())
-            .child(segmented().flex_none().children(GridSize::ALL.map(|g| {
-                let (path, tip) = grid_icon(g);
-                let on = self.grid == g;
+            .child(left_topbar)
+            .child(
                 div()
-                    .id(("grid", g.cells()))
-                    .size(px(28.))
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .rounded(px(RADIUS))
-                    .cursor_pointer()
-                    .when(on, |d| d.bg(rgb(colors().hover)))
-                    .when(!on, |d| d.hover(|s| s.bg(rgb(colors().hover))))
-                    .tooltip(tooltip(tip))
-                    .child(icon(path).text_color(rgb(if on {
-                        colors().text
-                    } else {
-                        colors().muted
-                    })))
-                    .on_click(cx.listener(move |this, _, window, cx| this.set_grid(g, window, cx)))
-            })));
-        let center = if self.devices.is_empty() {
+                    .gap(px(6.))
+                    .children(self.render_export_cancel(cx))
+                    .when(!self.secrets_ok, |d| {
+                        d.child(
+                            div()
+                                .id("topbar-keyring")
+                                .h(px(28.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .bg(rgba((colors().warn << 8) | 0x1e))
+                                .border_1()
+                                .border_color(rgba((colors().warn << 8) | 0x55))
+                                .text_size(px(11.5))
+                                .text_color(rgb(colors().warn))
+                                .cursor_pointer()
+                                .tooltip(tooltip("OS keyring locked — open Settings"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switch_page(Page::Settings, window, cx)
+                                }))
+                                .child(
+                                    icon(crate::assets::ICON_SHIELD_ALERT)
+                                        .size(px(13.))
+                                        .text_color(rgb(colors().warn)),
+                                )
+                                .child("Keyring locked"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("topbar-pulse")
+                            .h(px(28.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .bg(rgb(if self.page == Page::Live && self.attention_open {
+                                colors().selected
+                            } else {
+                                colors().bg_deep
+                            }))
+                            .border_1()
+                            .border_color(if issues > 0 {
+                                rgba((colors().warn << 8) | 0x66)
+                            } else {
+                                hairline()
+                            })
+                            .font_family(MONO)
+                            .text_size(px(11.5))
+                            .text_color(rgb(colors().text_2))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(colors().hover)))
+                            .tooltip(tooltip(if self.page == Page::Live {
+                                "Toggle Attention drawer"
+                            } else {
+                                "Open Fleet & devices"
+                            }))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.page == Page::Live {
+                                    this.attention_open = !this.attention_open;
+                                    cx.notify();
+                                } else if this.perms.manage_device {
+                                    this.switch_page(Page::Fleet, window, cx);
+                                } else {
+                                    this.switch_page(Page::Live, window, cx);
+                                    this.attention_open = true;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(dot(pulse_dot))
+                            .child(pulse_text),
+                    )
+                    .child(
+                        div()
+                            .id("topbar-alarms")
+                            .h(px(28.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .bg(rgb(colors().bg_deep))
+                            .border_1()
+                            .border_color(if self.alarms.unseen > 0 {
+                                rgba((colors().danger << 8) | 0x66)
+                            } else {
+                                hairline()
+                            })
+                            .text_size(px(11.5))
+                            .text_color(rgb(if self.alarms.unseen > 0 {
+                                colors().danger
+                            } else {
+                                colors().text_2
+                            }))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(colors().hover)))
+                            .tooltip(tooltip("Open live alarms & events"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.switch_page(Page::Events, window, cx)
+                            }))
+                            .child(
+                                icon(if alarms_on {
+                                    crate::assets::ICON_BELL
+                                } else {
+                                    crate::assets::ICON_BELL_OFF
+                                })
+                                .size(px(13.))
+                                .text_color(rgb(
+                                    if self.alarms.unseen > 0 {
+                                        colors().danger
+                                    } else {
+                                        colors().muted
+                                    },
+                                )),
+                            )
+                            .child(if self.alarms.unseen > 0 {
+                                format!("{} Alarms", self.alarms.unseen)
+                            } else {
+                                "Alarms".to_string()
+                            }),
+                    )
+                    .when(self.page == Page::Live && !self.devices.is_empty(), |d| {
+                        d.child(segmented().flex_none().children(GridSize::ALL.map(|g| {
+                            let (path, tip) = grid_icon(g);
+                            let on = self.grid == g && self.maximized_tile.is_none();
+                            div()
+                                .id(("grid", g.cells()))
+                                .size(px(26.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .when(on, |b| b.bg(rgb(colors().selected)))
+                                .when(!on, |b| b.hover(|s| s.bg(rgb(colors().hover))))
+                                .tooltip(tooltip(tip))
+                                .child(icon(path).text_color(rgb(if on {
+                                    colors().accent_ink
+                                } else {
+                                    colors().muted
+                                })))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.maximized_tile = None;
+                                    this.set_grid(g, window, cx);
+                                }))
+                        })))
+                        .child(
+                            icon_button(
+                                "toggle-inspector",
+                                crate::assets::ICON_PANEL_RIGHT,
+                                "Toggle Camera Inspector",
+                            )
+                            .size(px(30.))
+                            .bg(rgb(if self.inspector_open {
+                                colors().selected
+                            } else {
+                                colors().bg_deep
+                            }))
+                            .border_1()
+                            .border_color(hairline())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.inspector_open = !this.inspector_open;
+                                cx.notify();
+                            })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("topbar-palette")
+                            .h(px(30.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .bg(rgb(colors().bg_deep))
+                            .border_1()
+                            .border_color(hairline())
+                            .font_family(MONO)
+                            .text_size(px(11.5))
+                            .text_color(rgb(colors().text_2))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(colors().hover)))
+                            .tooltip(tooltip("Quick jump (⌘K / Ctrl+K)"))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_palette(window, cx)),
+                            )
+                            .child(icon(crate::assets::ICON_COMMAND).size(px(13.)))
+                            .child("⌘K"),
+                    )
+                    .child(self.render_theme_toggle(cx))
+                    .children(account_btn),
+            );
+
+        let content = match self.page {
+            Page::Live => self.render_live(window, cx).into_any_element(),
+            Page::Fleet | Page::Audit => {
+                let (id_tag, max_w, inner) = match self.page {
+                    Page::Fleet => ("page-fleet", 1240., self.render_fleet_page(cx)),
+                    Page::Audit => ("page-audit", 1240., self.render_audit_page(cx)),
+                    _ => unreachable!(),
+                };
+                div()
+                    .id(id_tag)
+                    .debug_selector(move || id_tag.into())
+                    .size_full()
+                    .overflow_hidden()
+                    .p(px(20.))
+                    .bg(rgb(colors().bg))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(max_w))
+                            .mx_auto()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(inner),
+                    )
+                    .into_any_element()
+            }
+            Page::Events | Page::Users | Page::Settings => {
+                let (id_tag, max_w, inner) = match self.page {
+                    Page::Events => ("page-events", 1160., self.render_events(cx)),
+                    Page::Users => ("page-users", 1240., self.render_users(cx)),
+                    Page::Settings => ("page-settings", 1160., self.render_settings_page(cx)),
+                    _ => unreachable!(),
+                };
+                div()
+                    .id(id_tag)
+                    .debug_selector(move || id_tag.into())
+                    .size_full()
+                    .overflow_y_scroll()
+                    .p(px(20.))
+                    .bg(rgb(colors().bg))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(max_w))
+                            .mx_auto()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .child(inner),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        div().size_full().flex().child(left_rail).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(topbar)
+                .child(div().flex_1().min_h_0().overflow_hidden().child(content)),
+        )
+    }
+
+    fn render_live(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let short_window = window.viewport_size().height < px(SHORT_WINDOW_HEIGHT);
+        let center_w = window.viewport_size().width
+            - px(52.)
+            - if self.drawer_open {
+                px(SIDEBAR_W)
+            } else {
+                px(0.)
+            }
+            - if self.inspector_open && !self.devices.is_empty() {
+                px(300.)
+            } else {
+                px(0.)
+            };
+        let compact = center_w < px(920.);
+        let center_wall = if self.devices.is_empty() {
             self.render_empty(cx).into_any_element()
         } else {
             self.render_grid(cx).into_any_element()
         };
+
         div()
+            .relative()
             .size_full()
             .flex()
-            .child(self.render_sidebar(window.viewport_size().height < px(SHORT_WINDOW_HEIGHT), cx))
+            .when(self.drawer_open, |d| {
+                d.child(self.render_sidebar(short_window, cx))
+            })
             .child(
                 div()
                     .flex_1()
@@ -291,88 +671,125 @@ impl Root {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .border_l_1()
-                    .border_color(hairline())
-                    .bg(rgb(colors().card))
+                    .bg(rgb(VIDEO_WALL))
                     .overflow_hidden()
-                    .when(cameras, |d| d.child(top))
-                    .child(div().flex_1().min_h_0().flex().child(center)),
+                    .child(div().flex_1().min_h_0().flex().child(center_wall))
+                    .when_some(self.render_recordings(compact, cx), |d, dock| d.child(dock)),
             )
+            .when(self.inspector_open && !self.devices.is_empty(), |d| {
+                d.child(self.render_inspector(window, cx))
+            })
+            .children(self.render_attention_drawer(cx))
     }
 
-    fn open_audit(&mut self, cx: &mut Context<Self>) {
-        match self.app.audit_events(300) {
-            Ok(events) => {
-                if self.page == Page::Users {
-                    self.forget_new_password(cx);
-                }
-                self.audit = events;
-                self.page = Page::Audit;
-            }
-            Err(e) => self.set_status(e.to_string(), true),
-        }
-        cx.notify();
-    }
-
-    /// The grid area while there are no devices: the welcome card for administrators,
-    /// a note for everyone else.
+    /// The grid area while there are no devices: role-aware onboarding for admins, clear notice
+    /// for operators/supervisors.
     fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let admin = self.perms.manage_device;
         let content = if admin {
             div()
-                .w(px(480.))
+                .w(px(620.))
+                .max_w_full()
+                .p(px(24.))
+                .bg(rgb(colors().card))
+                .border_1()
+                .border_color(hairline())
                 .flex()
                 .flex_col()
-                .gap(px(20.))
+                .gap(px(16.))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(4.))
                         .child(
-                            div()
-                                .text_size(px(18.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child("Add your first recorder or camera"),
+                            section_label("CONTROL ROOM READY · 0 DEVICES")
+                                .text_color(rgb(colors().accent_ink)),
                         )
-                        .child(hint("Choose your camera or recorder brand")),
+                        .child(
+                            div()
+                                .text_size(px(20.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors().text))
+                                .child("Connect your first recorder or camera"),
+                        )
+                        .child(hint(
+                            "Auto-scan your local network or pick a brand to connect cameras locally.",
+                        )),
                 )
                 .children(self.secrets_notice())
-                .child(div().flex().flex_col().gap(px(8.)).children(BRANDS.map(
-                    |(vendor, what)| {
-                        brand_card(
-                            SharedString::from(format!("brand-{}", vendor.as_str())),
-                            vendor.label(),
-                            what,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.open_add_device(Some(vendor), window, cx)
-                            },
-                        ))
-                    },
-                )))
-                .child(div().flex().child(
-                    text_button("import-setup", "Import a setup file").on_click(
-                        cx.listener(|this, _, window, cx| this.open_import_setup(window, cx)),
-                    ),
-                ))
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(4.))
                 .child(
                     div()
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child("No cameras yet"),
+                        .grid()
+                        .grid_cols(2)
+                        .gap(px(8.))
+                        .children(BRANDS.map(|(vendor, what)| {
+                            brand_card(
+                                SharedString::from(format!("brand-{}", vendor.as_str())),
+                                vendor.label(),
+                                what,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_add_device(Some(vendor), window, cx)
+                            }))
+                        })),
                 )
-                .child(hint("Ask an administrator to give you access to cameras"))
+                .child(
+                    div()
+                        .pt(px(4.))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            primary("empty-scan-lan", "Scan local network").on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_add_device(None, window, cx)
+                                }),
+                            ),
+                        )
+                        .child(
+                            icon_label_button(
+                                "import-setup",
+                                crate::assets::ICON_HARD_DRIVE,
+                                "Import .uvms setup file",
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_import_setup(window, cx)
+                            })),
+                        ),
+                )
+        } else {
+            let role_lbl = self
+                .app
+                .current_user()
+                .map(|u| format!("{} · {}", u.display_name, u.role.label()))
+                .unwrap_or_else(|| "Operator session".into());
+            div()
+                .w(px(460.))
+                .max_w_full()
+                .p(px(24.))
+                .bg(rgb(colors().card))
+                .border_1()
+                .border_color(hairline())
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(status_pill(role_lbl, colors().accent_ink, false))
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors().text))
+                        .child("No cameras assigned to your account"),
+                )
+                .child(hint(
+                    "Ask a System owner or Administrator to grant site access under Users & permissions.",
+                ))
         };
         div()
             .id("empty")
+            .debug_selector(|| "live-empty".into())
             .flex_1()
             .min_w_0()
             .h_full()
@@ -381,9 +798,8 @@ impl Root {
             .flex()
             .flex_col()
             .items_center()
-            .justify_center()
-            .bg(rgb(colors().card))
-            .child(content)
+            .bg(rgb(colors().bg))
+            .child(content.flex_none().my_auto())
     }
 
     /// Selects a sidebar row so its actions stay visible; selecting it again clears it.
@@ -397,7 +813,7 @@ impl Root {
     }
 
     /// The buttons of a row's actions, on the row's own background.
-    fn row_actions(bg: u32) -> Div {
+    pub(crate) fn row_actions(bg: u32) -> Div {
         div()
             .h_full()
             .flex()
@@ -411,7 +827,7 @@ impl Root {
     /// selected row, else only while the row is hovered. They take no room of their own, so
     /// the name and the second line keep the whole width while the actions are hidden; a
     /// short fade leads into them. `bg` is the row's background while they show.
-    fn action_overlay(
+    pub(crate) fn action_overlay(
         group: SharedString,
         selected: bool,
         bg: u32,
@@ -470,23 +886,10 @@ impl Root {
                     .on_click(open_edit)
                     .into_any_element()
             }
-            None => status_dot(id, colors().muted)
+            None => status_dot(id, colors().border)
                 .tooltip(tooltip("Not checked"))
                 .into_any_element(),
         }
-    }
-
-    /// Whether a device needs its password entered: none is saved, or the saved one is gone.
-    fn needs_password(&self, dev: &Device) -> bool {
-        dev.vendor != Vendor::GenericRtsp
-            && (dev.credential_ref.is_none()
-                || matches!(
-                    self.device_health.get(&dev.id),
-                    Some(DeviceHealth::Failed {
-                        problem: DeviceProblem::PasswordMissing,
-                        ..
-                    })
-                ))
     }
 
     fn render_sidebar(&self, short_window: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -508,6 +911,20 @@ impl Root {
                 .devices
                 .iter()
                 .filter(|d| d.site_id == site.id)
+                .filter(|d| {
+                    let is_issue = crate::fleet::is_device_issue(
+                        self.device_needs_password(d),
+                        self.device_health.get(&d.id),
+                        self.refusals.held(&d.id).is_some(),
+                    );
+                    match self.drawer_tab {
+                        DrawerTab::Issues => is_issue,
+                        DrawerTab::Healthy => {
+                            matches!(self.device_health.get(&d.id), Some(DeviceHealth::Ok))
+                        }
+                        DrawerTab::Sites | DrawerTab::Views => true,
+                    }
+                })
                 .map(|d| {
                     let all = self.channels.get(&d.id).map(Vec::as_slice).unwrap_or(&[]);
                     let dev_hit = site_hit || hit(&d.name);
@@ -517,7 +934,7 @@ impl Root {
                     site_hit || hit(&d.name) || !chans.is_empty()
                 })
                 .collect();
-            if !q.is_empty() && shown.is_empty() {
+            if (!q.is_empty() || self.drawer_tab != DrawerTab::Sites) && shown.is_empty() {
                 continue;
             }
             let first = !any;
@@ -526,22 +943,20 @@ impl Root {
             let selected = self.selected_row.as_ref() == Some(&site_row);
             let group = SharedString::from(format!("site-{}", site.id));
             let (edit, remove) = (site.clone(), site.clone());
-            // Site: a section label, closer to its own devices than to the site above.
             list = list.child(
                 div()
                     .id(group.clone())
                     .group(group.clone())
                     .relative()
-                    .h(px(28.))
-                    .mt(px(if first { 0. } else { 16. }))
+                    .h(px(24.))
+                    .mt(px(if first { 0. } else { 12. }))
                     .px(px(8.))
                     .pr(px(2.))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
                     .rounded(px(RADIUS))
                     .when(selected, |d| d.bg(rgb(colors().selected)))
-                    .child(icon(crate::assets::ICON_SITE))
+                    .tooltip(tooltip(format!("{} · {}", site.name, site.timezone)))
                     .child(
                         div()
                             .flex_1()
@@ -549,16 +964,8 @@ impl Root {
                             .truncate()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(colors().text_2))
+                            .text_color(rgb(colors().muted))
                             .child(site.name.clone()),
-                    )
-                    // A long zone gives way to the site's name.
-                    .child(
-                        hint(site.timezone.clone())
-                            .flex_shrink()
-                            .min_w_0()
-                            .max_w(px(TZ_MAX_W))
-                            .truncate(),
                     )
                     .when(admin, |d| {
                         d.cursor_pointer()
@@ -634,12 +1041,10 @@ impl Root {
                                     colors().muted
                                 })),
                             )
-                            // A set width (the row's 208 less its padding, icon and gap), so a
-                            // long name ends in an ellipsis.
                             .child(
                                 div()
                                     .flex_none()
-                                    .w(px(150.))
+                                    .w(px(SIDEBAR_W - 16. - 34. - 24. - 4.))
                                     .truncate()
                                     .text_color(rgb(if shown_now {
                                         colors().text
@@ -648,7 +1053,6 @@ impl Root {
                                     }))
                                     .child(ch.name.clone()),
                             )
-                            // The pencil shows while the row is hovered, on the hover surface.
                             .when(admin, |d| {
                                 d.child(Self::action_overlay(
                                     group,
@@ -690,73 +1094,104 @@ impl Root {
                         "No cameras yet"
                     })),
             );
+        } else if !any {
+            list = list.child(
+                div()
+                    .px(px(8.))
+                    .pt(px(4.))
+                    .child(hint(match self.drawer_tab {
+                        DrawerTab::Issues => "No devices need attention right now",
+                        DrawerTab::Healthy => "No verified healthy devices yet",
+                        _ => "No items",
+                    })),
+            );
         }
+
+        let tab_btn = |id: &'static str, tab: DrawerTab, label: SharedString| {
+            toggle(id, label, self.drawer_tab == tab)
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .px(px(4.))
+                .h(px(26.))
+                .text_size(px(11.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.drawer_tab = tab;
+                    cx.notify();
+                }))
+        };
+        let (_, _, _, issues) = self.fleet_counts();
+        let issues_label: SharedString = if issues > 0 {
+            format!("Issues·{issues}").into()
+        } else {
+            "Issues".into()
+        };
+
         div()
             .id("sidebar")
-            .w(px(224.))
+            .debug_selector(|| "sidebar".into())
+            .w(px(SIDEBAR_W))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
             .bg(rgb(colors().bg_deep))
+            .border_r_1()
+            .border_color(hairline())
             .when(short_window, |d| d.overflow_y_scroll())
             .child(
                 div()
                     .flex_none()
                     .flex()
                     .flex_col()
-                    .gap(px(12.))
-                    .p(px(16.))
-                    .pb(px(12.))
-                    .border_t_1()
+                    .gap(px(10.))
+                    .p(px(12.))
+                    .border_b_1()
                     .border_color(hairline())
                     .child(
                         div()
-                            .h(px(28.))
                             .flex()
                             .items_center()
-                            .child(heading("Cameras")),
-                    )
-                    .when(cameras, |d| d.child(self.search.clone()))
-                    .when(cameras, |d| {
-                        let loc_label = if self.groups.is_empty() {
-                            "Locations".to_string()
-                        } else {
-                            format!("Locations ({})", self.groups.len())
-                        };
-                        d.child(
-                            segmented()
-                                .w_full()
-                                .child(
-                                    toggle(
-                                        "side-tab-devices",
-                                        "Devices",
-                                        self.sidebar_tab == SidebarTab::Devices,
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(section_label("CAMERA DRAWER"))
+                            .when(admin, |d| {
+                                d.child(
+                                    icon_button(
+                                        "drawer-add-top",
+                                        crate::assets::ICON_PLUS,
+                                        "Add device",
                                     )
-                                    .flex_1()
+                                    .size(px(24.))
                                     .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.sidebar_tab = SidebarTab::Devices;
-                                            cx.notify();
+                                        |this, _, window, cx| {
+                                            this.open_add_device(None, window, cx)
                                         },
                                     )),
                                 )
-                                .child(
-                                    toggle(
-                                        "side-tab-locations",
-                                        loc_label,
-                                        self.sidebar_tab == SidebarTab::Locations,
-                                    )
-                                    .flex_1()
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.sidebar_tab = SidebarTab::Locations;
-                                            cx.notify();
-                                        },
-                                    )),
-                                ),
-                        )
-                    }),
+                            }),
+                    )
+                    .when(cameras, |d| d.child(self.search.clone()))
+                    .child(
+                        segmented()
+                            .w_full()
+                            .child(tab_btn("side-tab-sites", DrawerTab::Sites, "Sites".into()))
+                            .child(tab_btn("side-tab-issues", DrawerTab::Issues, issues_label))
+                            .child(tab_btn(
+                                "side-tab-healthy",
+                                DrawerTab::Healthy,
+                                "Healthy".into(),
+                            ))
+                            .child(tab_btn(
+                                "side-tab-views",
+                                DrawerTab::Views,
+                                if self.groups.is_empty() {
+                                    "Views".into()
+                                } else {
+                                    format!("Views·{}", self.groups.len()).into()
+                                },
+                            )),
+                    ),
             )
             .child(
                 div()
@@ -764,13 +1199,13 @@ impl Root {
                     .when(short_window, |d| d.flex_none())
                     .when(!short_window, |d| d.flex_1().min_h_0().overflow_y_scroll())
                     .px(px(8.))
-                    .pb(px(16.))
+                    .py(px(10.))
                     .flex()
                     .flex_col()
-                    .gap(px(12.))
+                    .gap(px(10.))
                     .when_some(self.render_editor(cx), |d, e| d.child(e))
                     .map(|d| {
-                        if cameras && self.sidebar_tab == SidebarTab::Locations {
+                        if self.drawer_tab == DrawerTab::Views {
                             d.child(self.render_locations_sidebar(&q, cx))
                         } else {
                             d.child(list)
@@ -781,56 +1216,31 @@ impl Root {
                 d.child(
                     div()
                         .flex_none()
-                        .p(px(12.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
+                        .p(px(10.))
                         .border_t_1()
                         .border_color(hairline())
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
                         .child(
                             icon_label_button("add-device", crate::assets::ICON_PLUS, "Add device")
-                                .w_full()
+                                .flex_1()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_add_device(None, window, cx)
                                 })),
                         )
                         .child(
-                            nav_item("setup-file", crate::assets::ICON_SETUP, "Setup file", false)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_setup_chooser(window, cx)
-                                })),
-                        ),
-                )
-            })
-            .when_some(self.app.current_user(), |d, user| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .m(px(12.))
-                        .mt_0()
-                        .p(px(12.))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .rounded(px(RADIUS_L))
-                        .border_1()
-                        .border_color(hairline())
-                        .bg(rgb(colors().card))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(div().truncate().child(user.display_name))
-                                .child(hint(user.role.label())),
-                        )
-                        .child(
-                            icon_button("logout", crate::assets::ICON_LOG_OUT, "Sign out")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.logout(window, cx)),
-                                ),
+                            icon_button(
+                                "setup-file",
+                                crate::assets::ICON_SETUP,
+                                "Setup file: export or import .uvms",
+                            )
+                            .bg(rgb(colors().raised))
+                            .border_1()
+                            .border_color(hairline())
+                            .on_click(cx.listener(
+                                |this, _, window, cx| this.open_setup_chooser(window, cx),
+                            )),
                         ),
                 )
             })
@@ -847,7 +1257,6 @@ impl Root {
         let dev_row = SidebarRow::Device(dev.id.clone());
         let selected = self.selected_row.as_ref() == Some(&dev_row);
         let group = SharedString::from(format!("dev-{}", dev.id));
-        // Generic RTSP devices have no connection form: only Remove (and the camera pencil).
         let generic = dev.vendor == Vendor::GenericRtsp;
         let action = |what: &str| SharedString::from(format!("{what}-{}", dev.id));
         let (check, edit, remove, password, collapse_id) = (
@@ -857,9 +1266,11 @@ impl Root {
             dev.id.clone(),
             dev.id.clone(),
         );
-        let second_line = if admin && self.needs_password(dev) {
+        let name_w = SIDEBAR_W - 16. - 6. - 28. - if admin && !generic { 24. } else { 4. };
+        let second_line = if admin && self.device_needs_password(dev) {
             div()
                 .id(action("password"))
+                .w(px(name_w))
                 .truncate()
                 .text_size(px(12.))
                 .line_height(px(16.))
@@ -873,20 +1284,18 @@ impl Root {
                 }))
                 .into_any_element()
         } else {
-            let suffix = if collapsed && camera_count > 0 {
-                format!(
-                    " · {camera_count} {}",
-                    if camera_count == 1 { "cam" } else { "cams" }
-                )
-            } else {
-                String::new()
+            let suffix = match camera_count {
+                0 => String::new(),
+                1 => " · 1 camera".to_string(),
+                n => format!(" · {n} cameras"),
             };
             hint(format!(
-                "{} · {}{}",
+                "{} {}{}",
                 dev.vendor.label(),
                 dev.kind.label(),
                 suffix
             ))
+            .w(px(name_w))
             .truncate()
             .into_any_element()
         };
@@ -925,16 +1334,21 @@ impl Root {
                     cx.notify();
                 })),
             )
-            .child(icon(crate::assets::ICON_DEVICE))
-            // A set width, so long names end in an ellipsis (see `one_line`): the row's 202
-            // less the chevron, the icon, the gaps and, where it shows, the status dot.
+            // Each line has a set width of its own, so a long name ends in an ellipsis: a
+            // line measured before its column has a width is cut down to the ellipsis alone.
             .child(
                 div()
                     .flex_none()
-                    .w(px(if admin && !generic { 134. } else { 154. }))
+                    .w(px(name_w))
                     .flex()
                     .flex_col()
-                    .child(one_line(dev.name.clone()))
+                    .child(
+                        div()
+                            .w(px(name_w))
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(dev.name.clone()),
+                    )
                     .child(second_line),
             )
             .when(admin, |d| {

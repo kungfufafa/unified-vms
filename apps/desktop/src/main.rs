@@ -7,20 +7,27 @@
 
 mod alarms;
 mod assets;
+mod audit_ui;
 mod device_rules;
 mod device_tools;
 mod device_wizard;
 mod dialog;
 mod events;
+mod fleet;
 mod grid;
+mod inspector;
 mod label_qr;
 mod live_tools;
 mod location_rules;
 mod login;
 mod organize;
+mod palette;
 mod problem_text;
+#[cfg(test)]
+mod qa_tests;
 mod recording;
 mod root;
+mod settings_ui;
 mod setup_transfer;
 mod sidebar;
 mod smartpss;
@@ -42,24 +49,45 @@ use tracing_subscriber::EnvFilter;
 use vms_application::AppService;
 use vms_storage::Database;
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_DATA_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_data_dir(dir: Option<PathBuf>) {
+    TEST_DATA_DIR.with(|slot| *slot.borrow_mut() = dir);
+}
+
 fn data_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = TEST_DATA_DIR.with(|slot| slot.borrow().clone()) {
+        return dir;
+    }
     if let Some(d) = std::env::var_os("VMS_DATA_DIR") {
         return PathBuf::from(d);
     }
-    let var = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let base = if cfg!(windows) {
-        var("LOCALAPPDATA")
-    } else if cfg!(target_os = "macos") {
-        var("HOME").map(|h| h.join("Library/Application Support"))
-    } else {
-        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|h| h.join(".local/share")))
-    };
-    base.map(|p| p.join("UnifiedVMS"))
-        .unwrap_or_else(|| PathBuf::from(".unified-vms"))
+    #[cfg(test)]
+    {
+        std::env::temp_dir().join(format!("unified-vms-unit-{}", std::process::id()))
+    }
+    #[cfg(not(test))]
+    {
+        let var = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let base = if cfg!(windows) {
+            var("LOCALAPPDATA")
+        } else if cfg!(target_os = "macos") {
+            var("HOME").map(|h| h.join("Library/Application Support"))
+        } else {
+            var("XDG_DATA_HOME").or_else(|| var("HOME").map(|h| h.join(".local/share")))
+        };
+        base.map(|p| p.join("UnifiedVMS"))
+            .unwrap_or_else(|| PathBuf::from(".unified-vms"))
+    }
 }
 
 /// Points GStreamer at the runtime shipped with the release, unless the environment already
@@ -184,6 +212,7 @@ fn main() {
             set_dock_icon();
             text_input::bind_keys(cx);
             dialog::bind_keys(cx);
+            palette::bind_keys(cx);
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

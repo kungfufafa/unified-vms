@@ -2,7 +2,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use vms_domain::{
     Channel, ChannelId, Device, DeviceId, DeviceProblem, FailureKind, GridSize, GroupId, LayoutId,
-    SessionState, StreamQuality, VmsError,
+    SessionState, StreamQuality, Vendor, VmsError,
 };
 use vms_media::LiveConfig;
 
@@ -27,10 +27,10 @@ pub struct Open {
 /// Color of the session-state dot.
 pub fn state_color(s: &SessionState) -> u32 {
     match s {
-        SessionState::Playing => 0x4cc38a,
-        SessionState::Offline { .. } => 0xff777d,
+        SessionState::Playing => 0x5ec96f,
+        SessionState::Offline { .. } => 0xff7a70,
         SessionState::Idle | SessionState::Ended | SessionState::Paused => VIDEO_MUTED,
-        _ => 0xd6a23e,
+        _ => 0xedaa3b,
     }
 }
 
@@ -219,12 +219,13 @@ impl Root {
                     }
                     _ => stream_config(self.grid, want),
                 };
-                // The main stream was asked for to see detail: keep its pixels.
+                // The main stream was asked for to see detail: keep its pixels and frame rate.
                 if matches!(want, Want::Live(_)) && self.tiles[idx].force_main {
                     cfg.max_width = 1920;
                     cfg.max_height = 1080;
+                    cfg.max_fps = Some(25);
                 }
-                cfg.audio = self.audio_tile == Some(idx);
+                cfg.audio = matches!(want, Want::Live(_)) && self.audio_tile == Some(idx);
                 self.tiles[idx].start(label, d, cfg, window);
             }
             // Recordings can't play: the tile keeps what it shows.
@@ -436,7 +437,23 @@ impl Root {
             .cloned()
     }
 
+    pub fn toggle_maximize(&mut self, idx: usize, _window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.tiles.len() {
+            return;
+        }
+        self.selected = idx;
+        self.maximized_tile = if self.maximized_tile == Some(idx) {
+            None
+        } else {
+            Some(idx)
+        };
+        cx.notify();
+    }
+
     pub fn open_free_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.maximized_tile = None;
+        self.mute_active_audio(window, cx);
+        self.reset_live_tools();
         self.active_view = ActiveView::Free;
         if let Some((grid, slots)) = self.free_view.take() {
             self.apply_slots(grid, &slots, window, cx);
@@ -454,6 +471,9 @@ impl Root {
         else {
             return;
         };
+        self.maximized_tile = None;
+        self.mute_active_audio(window, cx);
+        self.reset_live_tools();
         if self.active_view == ActiveView::Free {
             self.free_view = Some((self.grid, self.tile_slots()));
         }
@@ -476,6 +496,9 @@ impl Root {
         else {
             return;
         };
+        self.maximized_tile = None;
+        self.mute_active_audio(window, cx);
+        self.reset_live_tools();
         if self.active_view == ActiveView::Free {
             self.free_view = Some((self.grid, self.tile_slots()));
         }
@@ -495,6 +518,13 @@ impl Root {
         else {
             return;
         };
+        let active_tour = self
+            .tour
+            .map(|_| std::time::Instant::now() + crate::live_tools::TOUR_STEP);
+        self.maximized_tile = None;
+        self.mute_active_audio(window, cx);
+        self.reset_live_tools();
+        self.tour = active_tour;
         let (clamped, slots) = page_slots(&members, self.grid, page);
         self.active_view = ActiveView::Group {
             id,
@@ -667,7 +697,7 @@ impl Root {
                 if locked || !self.perms.manage_device {
                     self.set_status(
                         format!(
-                            "Location \"{}\" is locked (Fix). Switch to Free or unlock Edit to add cameras.",
+                            "Location \"{}\" is locked. Switch to Free or unlock Edit to add cameras.",
                             group.name
                         ),
                         false,
@@ -686,12 +716,15 @@ impl Root {
                     locate_member(&group.members, &ch.id, self.grid)
                 {
                     self.set_group_page(target_page, window, cx);
+                    if self.maximized_tile.is_some() {
+                        self.maximized_tile = Some(tile_idx);
+                    }
                     self.select_tile(tile_idx, window, cx);
                 }
             }
             ActiveView::Layout { locked: true, .. } => {
                 self.set_status(
-                    "Layout is locked (Fix). Unlock to edit slots, or switch to Free view.",
+                    "Layout is locked. Unlock to edit slots, or switch to Free view.",
                     false,
                 );
                 cx.notify();
@@ -705,6 +738,9 @@ impl Root {
                         .position(|t| t.channel.is_none())
                         .unwrap_or(self.selected)
                 };
+                if self.maximized_tile.is_some() {
+                    self.maximized_tile = Some(idx);
+                }
                 self.open_live(idx, ch, window, cx);
                 self.select_tile(idx, window, cx);
                 self.persist_view();
@@ -713,6 +749,9 @@ impl Root {
     }
 
     pub fn set_grid(&mut self, g: GridSize, window: &mut Window, cx: &mut Context<Self>) {
+        self.maximized_tile = None;
+        self.mute_active_audio(window, cx);
+        self.reset_live_tools();
         if let ActiveView::Group { id, locked, .. } = self.active_view.clone()
             && let Some(members) = self
                 .groups
@@ -758,6 +797,9 @@ impl Root {
             self.show_recordings = false;
             self.rec.clear_results();
         }
+        if self.maximized_tile.is_some_and(|m| m >= g.cells()) {
+            self.maximized_tile = None;
+        }
         let live: Vec<(usize, Channel)> = (0..self.tiles.len())
             .filter(|&i| self.tiles[i].playback.is_none())
             .filter_map(|i| {
@@ -770,14 +812,14 @@ impl Root {
         cx.notify();
     }
 
-    fn render_view_bar(&self, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_topbar_views(&self, cx: &mut Context<Self>) -> Div {
         let admin = self.perms.manage_device;
         let playing_all = self.sync_playback && self.tiles.iter().any(|t| t.playback.is_some());
         let user_id = self.app.current_user().map(|u| u.id);
         let mut tabs = div()
             .id("view-tabs")
             .flex_1()
-            .min_w_0()
+            .min_w(px(120.))
             .overflow_x_scroll()
             .flex()
             .items_center()
@@ -914,7 +956,7 @@ impl Root {
                         } else {
                             crate::assets::ICON_LOCK_OPEN
                         },
-                        if *locked { "Fix" } else { "Editing" },
+                        if *locked { "Locked" } else { "Editing" },
                     )
                     .h(px(28.))
                     .when(!*locked, |b| {
@@ -964,7 +1006,7 @@ impl Root {
                     } else {
                         crate::assets::ICON_LOCK_OPEN
                     },
-                    if *locked { "Fix" } else { "Editing" },
+                    if *locked { "Locked" } else { "Editing" },
                 )
                 .h(px(28.))
                 .when(!*locked, |b| {
@@ -988,15 +1030,11 @@ impl Root {
         }
 
         div()
-            .flex_none()
-            .h(px(44.))
-            .px(px(12.))
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
-            .gap(px(8.))
-            .bg(rgb(colors().card))
-            .border_b_1()
-            .border_color(hairline())
+            .gap(px(6.))
             .child(tabs)
             .child(right)
     }
@@ -1014,16 +1052,34 @@ impl Root {
             .copied()
             .filter(|n| names.iter().filter(|m| *m == n).count() > 1)
             .collect();
-        let grid_body = div()
+        if let Some(m) = self
+            .maximized_tile
+            .filter(|&m| m < self.tiles.len() && self.tiles[m].channel.is_some())
+        {
+            return div()
+                .debug_selector(|| "live-grid".into())
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .overflow_hidden()
+                .p(px(2.))
+                .flex()
+                .bg(rgb(VIDEO_WALL))
+                .child(self.render_tile(m, &shared, true, cx));
+        }
+        div()
+            .debug_selector(|| "live-grid".into())
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .h_full()
             .overflow_hidden()
             .p(px(2.))
             .flex()
             .flex_col()
             .gap(px(2.))
-            .bg(rgb(colors().bg))
+            .bg(rgb(VIDEO_WALL))
             .children((0..cols).map(|r| {
                 div()
                     .flex_1()
@@ -1032,15 +1088,7 @@ impl Root {
                     .flex()
                     .gap(px(2.))
                     .children((0..cols).map(|c| self.render_tile(r * cols + c, &shared, true, cx)))
-            }));
-        div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .child(self.render_view_bar(cx))
-            .child(grid_body)
+            }))
     }
 
     /// The bottom line of a tile: stream figures while playing, else the state and why.
@@ -1093,7 +1141,7 @@ impl Root {
 
     /// The PTZ pad of tile `i`: four directions and zoom, on the video. Each press moves
     /// the camera a short step.
-    fn render_ptz_pad(&self, i: usize, cx: &mut Context<Self>) -> Div {
+    fn render_ptz_pad(&self, i: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         use vms_domain::PtzMove;
         let key = |id: &'static str, path, tip: &'static str, mv: PtzMove| {
             video_button((id, i), path, tip).on_click(cx.listener(move |this, _, _, cx| {
@@ -1104,6 +1152,9 @@ impl Root {
         let gap = || div().size(px(28.));
         let row = || div().flex().gap(px(2.));
         div()
+            .id(("ptz-pad", i))
+            .occlude()
+            .on_click(|_, _, cx| cx.stop_propagation())
             .absolute()
             .bottom(px(8.))
             .right(px(8.))
@@ -1168,7 +1219,7 @@ impl Root {
     }
 
     /// Arrows that move the magnified view of tile `i` around the picture.
-    fn render_zoom_pad(&self, i: usize, cx: &mut Context<Self>) -> Div {
+    fn render_zoom_pad(&self, i: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let key = |id: &'static str, path, tip: &'static str, dx: f32, dy: f32| {
             video_button((id, i), path, tip).on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
@@ -1176,6 +1227,9 @@ impl Root {
             }))
         };
         div()
+            .id(("zoom-pad", i))
+            .occlude()
+            .on_click(|_, _, cx| cx.stop_propagation())
             .absolute()
             .bottom(px(8.))
             .left(relative(0.5))
@@ -1259,8 +1313,15 @@ impl Root {
             ActiveView::Group { page, .. } => page * self.grid.cells() + i,
             _ => i,
         };
+        let talk_on = t
+            .channel
+            .as_ref()
+            .is_some_and(|(cid, _)| self.talk.as_ref().is_some_and(|(tc, _)| tc == cid));
+        let is_max = self.maximized_tile == Some(i);
+        let tile_grp = SharedString::from(format!("tile-grp-{i}"));
         div()
             .id(("tile", i))
+            .group(tile_grp.clone())
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -1271,15 +1332,26 @@ impl Root {
             .bg(rgb(VIDEO_BG))
             .when(in_grid, |d| {
                 d.border_1()
-                    .border_color(if selected {
+                    .when(talk_on, |b| b.border_2())
+                    .border_color(if talk_on {
+                        rgb(colors().danger)
+                    } else if selected {
                         rgb(colors().accent_ink)
                     } else {
                         rgb(crate::theme::VIDEO_BORDER)
                     })
                     .when(t.channel.is_some(), |d| d.cursor_pointer())
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.open_recordings(i, window, cx)),
-                    )
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if let ClickEvent::Mouse(m) = event
+                            && m.down.click_count >= 2
+                        {
+                            if this.tiles[i].channel.is_some() {
+                                this.toggle_maximize(i, window, cx);
+                            }
+                        } else {
+                            this.select_tile(i, window, cx);
+                        }
+                    }))
             })
             .when_some(t.image.clone(), |d, image| {
                 d.child({
@@ -1297,60 +1369,183 @@ impl Root {
             .map(|d| match &t.channel {
                 Some((id, name)) => {
                     let dev = self.device_of(id);
-                    d.child(
-                        scrim()
-                            .top(px(8.))
-                            .left(px(8.))
-                            .max_w(relative(0.8))
-                            .child(dot(state_color(&state)))
-                            .child(div().truncate().child(
-                                match dev.filter(|_| shared.contains(&name.as_str())) {
-                                    Some(dev) => format!("{} · {name}", dev.name),
-                                    None => name.clone(),
-                                },
-                            ))
-                            .when(show_brand, |s| {
-                                s.when_some(dev, |s, dev| {
+                    let id_rec = id.clone();
+                    let can_rec = self.can_search_recordings(&id_rec);
+                    let can_snap = t.image.is_some() && self.perms.snapshot.contains(id);
+                    let recovery_layer = if t.image.is_none() {
+                        if matches!(state, SessionState::Offline { .. })
+                            && self.perms.manage_device
+                            && let Some(dev_ref) = dev.filter(|d| d.vendor != Vendor::GenericRtsp)
+                        {
+                            let did = dev_ref.id.clone();
+                            let refused = t.refusal().is_some();
+                            Some(
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(8.))
+                                    .px(px(16.))
+                                    .child(
+                                        icon(crate::assets::ICON_WARN)
+                                            .size(px(20.))
+                                            .text_color(rgb(colors().warn)),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(10.))
+                                            .h(px(28.))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .bg(rgb(colors().accent))
+                                            .text_color(rgb(ON_ACCENT))
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(colors().accent_hover)))
+                                            .id(("tile-recover", i))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                if refused {
+                                                    this.open_edit_device(&did, false, window, cx);
+                                                } else {
+                                                    this.check_connection(&did, window, cx);
+                                                }
+                                            }))
+                                            .child(if refused {
+                                                "Edit credentials"
+                                            } else {
+                                                "Check connection"
+                                            }),
+                                    ),
+                            )
+                        } else if matches!(state, SessionState::Idle)
+                            && t.note.as_deref() == Some("Recordings only")
+                            && can_rec
+                        {
+                            Some(
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(8.))
+                                    .px(px(16.))
+                                    .child(
+                                        div()
+                                            .font_family(MONO)
+                                            .text_size(px(11.))
+                                            .text_color(rgb(VIDEO_MUTED))
+                                            .child("RECORDINGS ONLY"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("tile-rec-only", i))
+                                            .px(px(10.))
+                                            .h(px(28.))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .bg(rgba(0xffffff1a))
+                                            .border_1()
+                                            .border_color(rgb(VIDEO_BORDER))
+                                            .text_color(rgb(VIDEO_TEXT))
+                                            .text_size(px(12.))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgba(0xffffff2c)))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_recordings(i, window, cx);
+                                            }))
+                                            .child("Open playback"),
+                                    ),
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    d.children(recovery_layer)
+                        .child(
+                            scrim()
+                                .top(px(8.))
+                                .left(px(8.))
+                                .max_w(relative(0.8))
+                                .child(dot(state_color(&state)))
+                                .child(div().truncate().child(
+                                    match dev.filter(|_| shared.contains(&name.as_str())) {
+                                        Some(dev) => format!("{} · {name}", dev.name),
+                                        None => name.clone(),
+                                    },
+                                ))
+                                .when(show_brand, |s| {
+                                    s.when_some(dev, |s, dev| {
+                                        s.child(
+                                            div()
+                                                .text_color(rgb(VIDEO_MUTED))
+                                                .child(dev.vendor.label()),
+                                        )
+                                    })
+                                })
+                                .when(talk_on, |s| {
                                     s.child(
                                         div()
-                                            .text_color(rgb(VIDEO_MUTED))
-                                            .child(dev.vendor.label()),
+                                            .px(px(5.))
+                                            .bg(rgb(colors().danger))
+                                            .font_family(MONO)
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(ON_ACCENT))
+                                            .child("TALK"),
                                     )
                                 })
-                            })
-                            .child(div().text_color(rgb(VIDEO_MUTED)).child(
-                                match (t.playback, t.quality) {
-                                    (Some(_), _) => "Playback",
-                                    (None, Some(q)) => q.label(),
-                                    (None, None) => "",
-                                },
-                            )),
-                    )
-                    .when_some(stats, |d, s| {
-                        d.child(
-                            scrim()
-                                .bottom(px(8.))
-                                .left(px(8.))
-                                .font_family(MONO)
-                                .text_color(rgb(VIDEO_MUTED))
-                                .child(s),
+                                .child(div().text_color(rgb(VIDEO_MUTED)).child(
+                                    match (t.playback, t.quality) {
+                                        (Some(_), _) => "Playback",
+                                        (None, Some(q)) => q.label(),
+                                        (None, None) => "",
+                                    },
+                                )),
                         )
-                    })
-                    .when(self.ptz_tile == Some(i) && self.can_ptz(id), |d| {
-                        d.child(self.render_ptz_pad(i, cx))
-                    })
-                    .when(t.zoom > 1 && t.image.is_some(), |d| {
-                        d.child(self.render_zoom_pad(i, cx))
-                    })
-                    .when(
-                        (in_grid && !locked)
-                            || t.image.is_some()
-                            || t.session.is_some()
-                            || self.can_ptz(id),
-                        |d| {
+                        .when_some(stats, |d, s| {
+                            d.child(
+                                scrim()
+                                    .bottom(px(8.))
+                                    .left(px(8.))
+                                    .font_family(MONO)
+                                    .text_color(rgb(VIDEO_MUTED))
+                                    .child(s),
+                            )
+                        })
+                        .when(self.ptz_tile == Some(i) && self.can_ptz(id), |d| {
+                            d.child(self.render_ptz_pad(i, cx))
+                        })
+                        .when(t.zoom > 1 && t.image.is_some(), |d| {
+                            d.child(self.render_zoom_pad(i, cx))
+                        })
+                        .map(|d| {
                             let edits = in_grid && !locked;
+                            let pb_open = self.show_recordings && self.selected == i;
+                            let insp_open = self.inspector_open && self.selected == i;
+                            let compact_tile = self.grid.columns() >= 3 && !is_max;
+                            let always_show_hud = selected
+                                || is_max
+                                || talk_on
+                                || self.ptz_tile == Some(i)
+                                || self.audio_tile == Some(i)
+                                || pb_open
+                                || insp_open;
                             d.child(
                                 div()
+                                    .id(("tile-hud", i))
+                                    .occlude()
+                                    .on_click(|_, _, cx| cx.stop_propagation())
                                     .absolute()
                                     .top(px(6.))
                                     .right(px(6.))
@@ -1359,7 +1554,33 @@ impl Root {
                                     .gap(px(2.))
                                     .rounded(px(RADIUS))
                                     .bg(rgba(0x000000b3))
-                                    .when(self.can_ptz(id), |bar| {
+                                    .when(!always_show_hud, |bar| {
+                                        bar.invisible()
+                                            .group_hover(tile_grp.clone(), |s| s.visible())
+                                    })
+                                    .when(can_rec, |bar| {
+                                        bar.child(
+                                            video_button(
+                                                ("tile-pb", i),
+                                                crate::assets::ICON_HISTORY,
+                                                if pb_open {
+                                                    "Close playback dock"
+                                                } else {
+                                                    "Open playback timeline"
+                                                },
+                                            )
+                                            .when(pb_open, |b| b.bg(rgba(0xffffff26)))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                if pb_open {
+                                                    this.close_recordings(window, cx);
+                                                } else {
+                                                    this.open_recordings(i, window, cx);
+                                                }
+                                            })),
+                                        )
+                                    })
+                                    .when(!compact_tile && self.can_ptz(id), |bar| {
                                         let open = self.ptz_tile == Some(i);
                                         bar.child(
                                             video_button(
@@ -1383,7 +1604,8 @@ impl Root {
                                         )
                                     })
                                     .when(
-                                        t.session.is_some()
+                                        !compact_tile
+                                            && t.session.is_some()
                                             && t.playback.is_none()
                                             && self.grid != GridSize::One,
                                         |bar| {
@@ -1418,7 +1640,7 @@ impl Root {
                                             )
                                         },
                                     )
-                                    .when(t.image.is_some(), |bar| {
+                                    .when(!compact_tile && t.image.is_some(), |bar| {
                                         let level = t.zoom.max(1);
                                         bar.child(
                                             video_button(
@@ -1439,7 +1661,7 @@ impl Root {
                                             ),
                                         )
                                     })
-                                    .when(t.session.is_some() && t.playback.is_none(), |bar| {
+                                    .when(!compact_tile && t.session.is_some() && t.playback.is_none(), |bar| {
                                         let on = self.audio_tile == Some(i);
                                         bar.child(
                                             video_button(
@@ -1465,26 +1687,25 @@ impl Root {
                                         )
                                     })
                                     .when(
-                                        t.session.is_some()
-                                            && t.playback.is_none()
-                                            && t.channel
-                                                .as_ref()
-                                                .is_some_and(|(id, _)| self.can_talk(id)),
+                                        talk_on
+                                            || (!compact_tile
+                                                && t.session.is_some()
+                                                && t.playback.is_none()
+                                                && t.channel
+                                                    .as_ref()
+                                                    .is_some_and(|(id, _)| self.can_talk(id))),
                                         |bar| {
-                                            let on = t.channel.as_ref().is_some_and(|(id, _)| {
-                                                self.talk.as_ref().is_some_and(|(c, _)| c == id)
-                                            });
                                             bar.child(
                                                 video_button(
                                                     ("talk", i),
                                                     crate::assets::ICON_MIC,
-                                                    if on {
+                                                    if talk_on {
                                                         "Stop talking"
                                                     } else {
                                                         "Talk through this computer's microphone (ends after 2 minutes)"
                                                     },
                                                 )
-                                                .when(on, |b| b.bg(rgb(colors().danger)))
+                                                .when(talk_on, |b| b.bg(rgb(colors().danger)))
                                                 .on_click(cx.listener(
                                                     move |this, _, _, cx| {
                                                         cx.stop_propagation();
@@ -1494,7 +1715,7 @@ impl Root {
                                             )
                                         },
                                     )
-                                    .when(t.image.is_some(), |bar| {
+                                    .when(!compact_tile && can_snap, |bar| {
                                         bar.child(
                                             video_button(
                                                 ("snapshot", i),
@@ -1509,7 +1730,50 @@ impl Root {
                                             ),
                                         )
                                     })
-                                    .when(edits && editing_group && global_pos > 0, |bar| {
+                                    .child(
+                                        video_button(
+                                            ("tile-insp", i),
+                                            crate::assets::ICON_PANEL_RIGHT,
+                                            if insp_open {
+                                                "Hide camera inspector"
+                                            } else {
+                                                "Inspect camera"
+                                            },
+                                        )
+                                        .when(insp_open, |b| b.bg(rgba(0xffffff26)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            if insp_open {
+                                                this.inspector_open = false;
+                                                cx.notify();
+                                            } else {
+                                                this.select_tile(i, window, cx);
+                                                this.inspector_open = true;
+                                                cx.notify();
+                                            }
+                                        })),
+                                    )
+                                    .child(
+                                        video_button(
+                                            ("tile-max", i),
+                                            if is_max {
+                                                crate::assets::ICON_MINIMIZE
+                                            } else {
+                                                crate::assets::ICON_MAXIMIZE
+                                            },
+                                            if is_max {
+                                                "Restore grid (Esc)"
+                                            } else {
+                                                "Focus 1×1 (double-click)"
+                                            },
+                                        )
+                                        .when(is_max, |b| b.bg(rgba(0xffffff26)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_maximize(i, window, cx);
+                                        })),
+                                    )
+                                    .when(!compact_tile && edits && editing_group && global_pos > 0, |bar| {
                                         bar.child(
                                             video_button(
                                                 ("tleft", i),
@@ -1525,7 +1789,7 @@ impl Root {
                                         )
                                     })
                                     .when(
-                                        edits && editing_group && global_pos + 1 < group_len,
+                                        !compact_tile && edits && editing_group && global_pos + 1 < group_len,
                                         |bar| {
                                             bar.child(
                                                 video_button(
@@ -1559,6 +1823,15 @@ impl Root {
                                                     if editing_group {
                                                         this.remove_group_tile(i, window, cx);
                                                     } else {
+                                                        if this.maximized_tile == Some(i) {
+                                                            this.maximized_tile = None;
+                                                        }
+                                                        if this.audio_tile == Some(i) {
+                                                            this.audio_tile = None;
+                                                        }
+                                                        if this.ptz_tile == Some(i) {
+                                                            this.ptz_tile = None;
+                                                        }
                                                         this.tiles[i].clear(window);
                                                         if i == this.selected {
                                                             this.show_recordings = false;
@@ -1572,8 +1845,7 @@ impl Root {
                                         )
                                     }),
                             )
-                        },
-                    )
+                        })
                 }
                 None => d.child(
                     div()

@@ -364,9 +364,63 @@ impl AppService {
         Ok(())
     }
 
+    /// Replace a user's password as an administrator or system owner. Administrators may not
+    /// reset system-owner passwords.
+    pub fn reset_user_password(&self, id: &UserId, new_password: &str) -> VmsResult<()> {
+        let admin = self.authorize(Action::ManageUsers, &AccessTarget::global())?;
+        validate_password_policy(new_password)?;
+        let existing = {
+            let db = self.db.lock();
+            db.users()?
+                .into_iter()
+                .map(|s| s.user)
+                .find(|u| &u.id == id)
+                .ok_or_else(|| VmsError::NotFound {
+                    entity: "user",
+                    id: id.to_string(),
+                })?
+        };
+        Self::check_role_assignment(&admin, existing.role)?;
+        let hash = hash_password(new_password)?;
+        self.db.lock().set_password_hash(id, &hash)?;
+        *self.session_checked.lock() = None;
+        self.audit(
+            Some(&admin),
+            "user.password_reset",
+            &existing.username,
+            AuditOutcome::Success,
+            "",
+        );
+        Ok(())
+    }
+
     pub fn audit_events(&self, limit: usize) -> VmsResult<Vec<AuditEvent>> {
         self.authorize(Action::ViewAudit, &AccessTarget::global())?;
         self.db.lock().audit_events(limit)
+    }
+
+    /// Recomputes every SHA-256 chain link in the audit log, returning the count of verified
+    /// entries or the first broken sequence number.
+    pub fn verify_audit_chain(&self) -> VmsResult<usize> {
+        let user = self.authorize(Action::ViewAudit, &AccessTarget::global())?;
+        let res = self.db.lock().verify_audit_chain();
+        match &res {
+            Ok(n) => self.audit(
+                Some(&user),
+                "audit.verify",
+                "chain",
+                AuditOutcome::Success,
+                &format!("verified={n}"),
+            ),
+            Err(e) => self.audit(
+                Some(&user),
+                "audit.verify",
+                "chain",
+                AuditOutcome::Failed,
+                &e.to_string(),
+            ),
+        }
+        res
     }
 
     /// True when the signed-in user may view or manage `target`.
@@ -745,7 +799,7 @@ impl AppService {
     pub fn preview_stream(&self, id: &ChannelId, range: TimeRange) -> VmsResult<StreamDescriptor> {
         let (_, channel, device) = self.channel_access(id, Action::ViewRecording)?;
         let adapter = adapter_for(device.vendor);
-        self.with_context(&device, |ctx| adapter.playback_stream(ctx, &channel, range))
+        self.with_unrefused_context(&device, |ctx| adapter.playback_stream(ctx, &channel, range))
     }
 
     /// Starts (`start`) or stops the move `mv` of PTZ camera `id`. Requires Ptz on the
@@ -765,6 +819,27 @@ impl AppService {
             );
         }
         Ok(())
+    }
+
+    /// Nudges a PTZ camera for `duration` and sends stop even if the operator signs out meanwhile.
+    pub fn ptz_nudge(
+        &self,
+        id: &ChannelId,
+        mv: vms_domain::PtzMove,
+        duration: std::time::Duration,
+    ) -> VmsResult<()> {
+        let (user, channel, device) = self.channel_access(id, Action::Ptz)?;
+        let adapter = adapter_for(device.vendor);
+        self.with_unrefused_context(&device, |ctx| adapter.ptz(ctx, &channel, mv, true))?;
+        self.audit(
+            Some(&user),
+            "live.ptz",
+            id.as_str(),
+            AuditOutcome::Success,
+            mv.label(),
+        );
+        std::thread::sleep(duration);
+        self.with_context(&device, |ctx| adapter.ptz(ctx, &channel, mv, false))
     }
 
     /// Sends the sound of this computer's microphone to the speaker of camera `id` until
@@ -1580,5 +1655,30 @@ mod tests {
             svc.authorize(Action::ViewLive, &target),
             Err(VmsError::Unauthenticated)
         ));
+    }
+
+    #[test]
+    fn verify_audit_chain_and_password_reset_enforce_owner_guards() {
+        let svc = service();
+        let owner = svc.current_user().unwrap();
+        let adm = User::new("adm2", "Admin", Role::Administrator).unwrap();
+        svc.create_user(&adm, PW, &[]).unwrap();
+        let op = User::new("op4", "Op", Role::Operator).unwrap();
+        svc.create_user(&op, PW, &[]).unwrap();
+
+        let verified = svc.verify_audit_chain().unwrap();
+        assert!(verified >= 3);
+
+        svc.logout();
+        svc.login("adm2", PW).unwrap();
+        // Admin can reset Operator password, but cannot reset SystemOwner password.
+        assert!(matches!(
+            svc.reset_user_password(&owner.id, "NewStrongPass!9"),
+            Err(VmsError::PermissionDenied { .. })
+        ));
+        svc.reset_user_password(&op.id, "NewStrongPass!9").unwrap();
+        svc.logout();
+        assert!(svc.login("op4", PW).is_err());
+        svc.login("op4", "NewStrongPass!9").unwrap();
     }
 }

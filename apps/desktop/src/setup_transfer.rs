@@ -552,6 +552,68 @@ pub fn account_text(a: &AccountRow) -> (String, String) {
     (who, what.join(" · "))
 }
 
+/// Five-segment progress and Crockford Base32 hint for `.uvms` setup passphrases.
+pub fn passphrase_segments(raw: &str) -> (usize, bool, String) {
+    let canonical = canonical_passphrase(raw);
+    let len = canonical.chars().count();
+    let valid = validate_setup_passphrase(&canonical).is_ok();
+    let trimmed = raw.trim();
+    let looks_like_crockford = !trimmed.is_empty()
+        && !trimmed.contains(char::is_whitespace)
+        && trimmed.contains('-')
+        && trimmed.chars().all(|c| !c.is_ascii_lowercase())
+        && trimmed.split('-').all(|g| {
+            (1..=5).contains(&g.chars().count()) && g.chars().all(|c| c.is_ascii_alphanumeric())
+        });
+    let has_excluded =
+        looks_like_crockford && trimmed.chars().any(|c| matches!(c, 'I' | 'L' | 'O' | 'U'));
+    let segments = if len == 0 {
+        0
+    } else if valid && !has_excluded {
+        5
+    } else {
+        (len / 5).clamp(1, 4)
+    };
+    let note = if has_excluded {
+        "Excluded Crockford letters (I/L/O/U) detected — check characters".to_string()
+    } else if !canonical.chars().all(|c| c == ' ' || c.is_ascii_graphic()) {
+        "ASCII letters, digits, punctuation and spaces only".to_string()
+    } else if len > 256 {
+        "Passphrase is too long (256 max)".to_string()
+    } else if valid {
+        format!("{len} chars · Passphrase ready")
+    } else {
+        format!("{len}/16 min characters (or 25-char code)")
+    };
+    (segments, valid && !has_excluded, note)
+}
+
+fn render_passphrase_meter(raw: &str) -> Div {
+    let (segments, ok, msg) = passphrase_segments(raw);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .child(div().h(px(4.)).flex().gap(px(4.)).children((0..5).map(|i| {
+            let on = i < segments;
+            let col = if !on {
+                colors().border
+            } else if ok {
+                colors().ok
+            } else {
+                colors().accent
+            };
+            div().flex_1().h_full().bg(rgb(col))
+        })))
+        .child(
+            div()
+                .font_family(MONO)
+                .text_size(px(11.))
+                .text_color(rgb(if ok { colors().ok } else { colors().muted }))
+                .child(msg),
+        )
+}
+
 /// What's wrong with an own passphrase.
 #[derive(Debug, PartialEq, Eq)]
 pub enum OwnPassphrase {
@@ -1112,7 +1174,7 @@ impl Root {
         );
     }
 
-    fn open_export_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_export_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.app.can(Action::ManageDevice) || self.devices.is_empty() {
             return;
         }
@@ -1845,10 +1907,10 @@ impl Root {
             (true, None) if self.bootstrap => self.login.notice = Some(IMPORTED_NOTICE.into()),
             (true, None) => {}
         }
-        let to_check = if first_run {
-            Vec::new()
-        } else {
+        let to_check = if self.screen == crate::root::Screen::Main {
             devices_to_check(&self.devices, &with_file_password)
+        } else {
+            Vec::new()
         };
         if let Some(d) = self.import_mut() {
             d.to_check = to_check;
@@ -1883,9 +1945,9 @@ impl Root {
             return;
         }
         let run = self.next_gen();
+        let on_main = self.screen == crate::root::Screen::Main;
         let Some(d) = self.import_mut() else { return };
-        if d.step != ImportStep::Result || d.first_run || d.checks_started || d.to_check.is_empty()
-        {
+        if !on_main || d.step != ImportStep::Result || d.checks_started || d.to_check.is_empty() {
             return;
         }
         d.checks_started = true;
@@ -2340,9 +2402,11 @@ impl Root {
             ));
         }
         if e.own {
+            let typed = e.passphrase.read(cx).text();
             section = section
                 .child(
                     field("Passphrase", e.passphrase.clone())
+                        .child(render_passphrase_meter(&typed))
                         .when_some(e.errors.passphrase.clone(), |f, t| f.child(field_error(t)))
                         .child(hint(
                             "At least 16 characters. You need it to import, and it can't be \
@@ -2387,9 +2451,38 @@ impl Root {
                         .child(name),
                 )
             });
+        let typed_pp = d.passphrase.read(cx).text();
         DialogFrame::new("Import a setup file")
             .width(480.)
             .body_id("setup-import-file")
+            .child(
+                div()
+                    .p(px(10.))
+                    .bg(rgb(colors().bg_deep))
+                    .border_1()
+                    .border_color(hairline())
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        img(crate::assets::AUTH_ART_VAULT)
+                            .size(px(52.))
+                            .flex_none()
+                            .object_fit(ObjectFit::Cover),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(heading("Encrypted AES-256-GCM .uvms restore"))
+                            .child(hint(
+                                "Paste your 25-character code or custom passphrase to preview changes before importing.",
+                            )),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -2401,6 +2494,7 @@ impl Root {
             )
             .child(
                 field("Passphrase", d.passphrase.clone())
+                    .child(render_passphrase_meter(&typed_pp))
                     .when_some(d.passphrase_error.clone(), |f, t| f.child(field_error(t))),
             )
             .when_some(d.error.clone(), |f, (title, help)| {
@@ -2539,9 +2633,10 @@ impl Root {
                     names_text(&needing),
                 ))
             })
-            .when(!d.first_run && !d.to_check.is_empty(), |f| {
-                f.child(self.checks_row(d, cx))
-            })
+            .when(
+                self.screen == crate::root::Screen::Main && !d.to_check.is_empty(),
+                |f| f.child(self.checks_row(d, cx)),
+            )
             .footer_right(
                 primary("import-done", "Done")
                     .on_click(cx.listener(|this, _, window, cx| this.close_import(window, cx))),
@@ -3389,5 +3484,17 @@ mod tests {
                 "This computer's setup changed; open the file again".into()
             )
         );
+    }
+
+    #[test]
+    fn passphrase_meter_tracks_length_and_excluded_crockford_letters() {
+        assert_eq!(super::passphrase_segments("").0, 0);
+        let (seg_ok, ok, _) = super::passphrase_segments("7G2KQ-M4XZT-0B9RW-HN3PC-V8SJE");
+        assert_eq!((seg_ok, ok), (5, true));
+        let (phrase_seg, phrase_ok, _) = super::passphrase_segments("correct-horse-battery-staple");
+        assert_eq!((phrase_seg, phrase_ok), (5, true));
+        let (_, bad_ok, note) = super::passphrase_segments("7G2IQ-M4XZT");
+        assert!(!bad_ok);
+        assert!(note.contains("Crockford"));
     }
 }

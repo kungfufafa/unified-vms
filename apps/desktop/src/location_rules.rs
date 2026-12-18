@@ -17,12 +17,14 @@ pub enum ActiveView {
     Layout { id: LayoutId, locked: bool },
 }
 
-/// Which mode the left sidebar shows.
+/// Which filter mode the collapsible smart drawer shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SidebarTab {
+pub enum DrawerTab {
     #[default]
-    Devices,
-    Locations,
+    Sites,
+    Issues,
+    Healthy,
+    Views,
 }
 
 /// Whether the active view is locked (`Fix`), preventing accidental tile changes.

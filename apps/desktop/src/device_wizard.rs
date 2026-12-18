@@ -127,7 +127,7 @@ pub struct DeviceWizard {
     pub test: TestState,
     /// A save runs with this number; the dialog can't be dismissed meanwhile.
     pub saving: Option<u64>,
-    photo_scan: Option<u64>,
+    pub photo_scan: Option<u64>,
     /// Add: this device comes from a SmartPSS file, with the ones still to add.
     import: Option<Import>,
     /// Edit: where "Restart device" stands.
@@ -2039,15 +2039,30 @@ impl Root {
             .get(id)
             .map(|cameras| cameras.iter().map(|c| c.id.clone()).collect())
             .unwrap_or_default();
-        for tile in &mut self.tiles {
+        for (i, tile) in self.tiles.iter_mut().enumerate() {
             if tile
                 .channel
                 .as_ref()
                 .is_some_and(|(channel, _)| gone.contains(channel))
             {
                 tile.clear(window);
+                if self.audio_tile == Some(i) {
+                    self.audio_tile = None;
+                }
+                if self.ptz_tile == Some(i) {
+                    self.ptz_tile = None;
+                }
+                if self.maximized_tile == Some(i) {
+                    self.maximized_tile = None;
+                }
             }
         }
+        self.alarms.rows.retain(|r| !gone.contains(&r.channel));
+        self.alarms
+            .toasts
+            .retain(|(r, _)| !gone.contains(&r.channel));
+        self.alarms.down.retain(|(did, ..)| did != id);
+        self.events.rows.retain(|r| !gone.contains(&r.channel));
         if self.tiles[self.selected].channel.is_none() {
             self.show_recordings = false;
         }

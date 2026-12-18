@@ -71,10 +71,19 @@ fn launch(pattern: &str, w: u32, h: u32, fps: u32, frames: Option<u32>) -> Strin
     let (w, h) = (w & !1, h & !1);
     let kbps = (w * h / 900).clamp(256, 4096);
     let frames = frames.map_or(String::new(), |n| format!(" num-buffers={n}"));
+    let overlay = if gst::ElementFactory::find("clockoverlay").is_some() {
+        "clockoverlay halignment=right valignment=top ! "
+    } else {
+        ""
+    };
+    let encoder = if gst::ElementFactory::find("x264enc").is_some() {
+        format!("x264enc tune=zerolatency speed-preset=ultrafast bitrate={kbps} key-int-max={fps}")
+    } else {
+        format!("openh264enc bitrate={} gop-size={fps}", kbps * 1000)
+    };
     format!(
         "( videotestsrc is-live=true{frames} pattern={pattern} ! video/x-raw,width={w},height={h},framerate={fps}/1 \
-         ! clockoverlay halignment=right valignment=top ! x264enc tune=zerolatency speed-preset=ultrafast \
-         bitrate={kbps} key-int-max={fps} ! rtph264pay name=pay0 pt=96 config-interval=1 )"
+         ! {overlay}{encoder} ! rtph264pay name=pay0 pt=96 config-interval=1 )"
     )
 }
 

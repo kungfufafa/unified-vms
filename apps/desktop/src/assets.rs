@@ -42,7 +42,6 @@ icons! {
     ICON_VIDEO => "video.svg",
     ICON_GROUP => "folder-open.svg",
     ICON_DEVICE => "server.svg",
-    ICON_SITE => "map-pin.svg",
     ICON_TRASH => "trash-2.svg",
     ICON_SETTINGS => "settings-2.svg",
     ICON_ERROR => "circle-alert.svg",
@@ -63,29 +62,54 @@ icons! {
     ICON_KEY => "key-round.svg",
     ICON_SUN => "sun.svg",
     ICON_MOON => "moon.svg",
+    ICON_ACTIVITY => "activity.svg",
+    ICON_SHIELD_ALERT => "shield-alert.svg",
+    ICON_SHIELD_CHECK => "shield-check.svg",
+    ICON_COMMAND => "command.svg",
+    ICON_MAXIMIZE => "maximize-2.svg",
+    ICON_MINIMIZE => "minimize-2.svg",
+    ICON_PANEL_LEFT_CLOSE => "panel-left-close.svg",
+    ICON_PANEL_LEFT_OPEN => "panel-left-open.svg",
+    ICON_PANEL_RIGHT => "panel-right.svg",
+    ICON_HISTORY => "history.svg",
+    ICON_SLIDERS => "sliders-horizontal.svg",
+    ICON_CSV => "file-spreadsheet.svg",
+    ICON_SEARCH => "search.svg",
+    ICON_CALENDAR => "calendar.svg",
+    ICON_KEYBOARD => "keyboard.svg",
+    ICON_HARD_DRIVE => "hard-drive.svg",
+    ICON_BELL_OFF => "bell-off.svg",
 }
 
 pub const LOGO: &str = "brand/unified-vms.png";
 const LOGO_BYTES: &[u8] = include_bytes!("../../../packaging/icons/unified-vms.png");
+pub const AUTH_ART_CONTROL_ROOM: &str = "brand/auth-control-room.jpg";
+const AUTH_ART_CONTROL_ROOM_BYTES: &[u8] =
+    include_bytes!("../../../design/assets/auth-02-1-control-room.jpg");
+pub const AUTH_ART_VAULT: &str = "brand/auth-uvms-vault.jpg";
+const AUTH_ART_VAULT_BYTES: &[u8] =
+    include_bytes!("../../../design/assets/auth-02-2-uvms-vault.jpg");
 
 pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if path == LOGO {
-            return Ok(Some(Cow::Borrowed(LOGO_BYTES)));
+        match path {
+            LOGO => Ok(Some(Cow::Borrowed(LOGO_BYTES))),
+            AUTH_ART_CONTROL_ROOM => Ok(Some(Cow::Borrowed(AUTH_ART_CONTROL_ROOM_BYTES))),
+            AUTH_ART_VAULT => Ok(Some(Cow::Borrowed(AUTH_ART_VAULT_BYTES))),
+            _ => Ok(ICONS
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, bytes)| Cow::Borrowed(*bytes))),
         }
-        Ok(ICONS
-            .iter()
-            .find(|(p, _)| *p == path)
-            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         Ok(ICONS
             .iter()
             .map(|(p, _)| *p)
-            .chain([LOGO])
+            .chain([LOGO, AUTH_ART_CONTROL_ROOM, AUTH_ART_VAULT])
             .filter(|p| p.starts_with(path))
             .map(SharedString::from)
             .collect())

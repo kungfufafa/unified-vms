@@ -59,7 +59,10 @@ pub struct UpdateManager {
 impl UpdateManager {
     pub fn new() -> Self {
         let current = CurrentVersion::detect();
-        let config = UpdateConfig::from_env(&current);
+        let mut config = UpdateConfig::from_env(&current);
+        if cfg!(test) {
+            config.disabled = true;
+        }
         Self {
             current,
             target: None,
@@ -103,6 +106,7 @@ impl Root {
                     updater::detect_install_target()
                 })
                 .await;
+            let check_target = target.clone();
             let _ = this.update(cx, |root, _| {
                 root.update.target = Some(target);
             });
@@ -113,7 +117,12 @@ impl Root {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    updater::check_for_update(&current, TargetPlatform::current(), &config)
+                    updater::check_for_update_for_target(
+                        &current,
+                        TargetPlatform::current(),
+                        Some(&check_target),
+                        &config,
+                    )
                 })
                 .await;
             if let Ok(CheckOutcome::Available(rel)) = outcome {
@@ -131,6 +140,9 @@ impl Root {
     }
 
     pub fn open_update_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen != crate::root::Screen::Main || !self.perms.manage_device {
+            return;
+        }
         self.open_dialog(Dialog::Update, window, cx);
         if matches!(self.update.status, UpdateStatus::Idle) && !self.update.config.disabled {
             self.check_for_updates(cx);
@@ -149,17 +161,26 @@ impl Root {
         self.update.status = UpdateStatus::Checking;
         let current = self.update.current.clone();
         let config = self.update.config.clone();
-        let need_target = self.update.target.is_none();
+        let existing_target = self.update.target.clone();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let (target, outcome) = cx
                 .background_executor()
                 .spawn(async move {
-                    let target = need_target.then(updater::detect_install_target);
-                    let outcome =
-                        updater::check_for_update(&current, TargetPlatform::current(), &config);
-                    (target, outcome)
+                    let detected = if existing_target.is_none() {
+                        Some(updater::detect_install_target())
+                    } else {
+                        None
+                    };
+                    let effective = existing_target.as_ref().or(detected.as_ref());
+                    let outcome = updater::check_for_update_for_target(
+                        &current,
+                        TargetPlatform::current(),
+                        effective,
+                        &config,
+                    );
+                    (detected, outcome)
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
@@ -187,6 +208,9 @@ impl Root {
     }
 
     pub fn start_update_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen != crate::root::Screen::Main || !self.perms.manage_device {
+            return;
+        }
         let rel = match &self.update.status {
             UpdateStatus::Available(r) => r.clone(),
             UpdateStatus::Failed {
@@ -291,6 +315,18 @@ impl Root {
                 root.update.progress = None;
                 match result {
                     Ok(InstallFinish::RestartReady) => {
+                        if root.screen != crate::root::Screen::Main
+                            || !root.perms.manage_device
+                            || root.rec.export_cancel.is_some()
+                        {
+                            root.update.status = UpdateStatus::Available(rel);
+                            root.set_status(
+                                "Update deferred until an administrator without an active export applies it",
+                                true,
+                            );
+                            cx.notify();
+                            return;
+                        }
                         for t in &mut root.tiles {
                             t.clear(window);
                         }
@@ -558,47 +594,43 @@ impl Root {
                 } else {
                     format_bytes(*downloaded)
                 };
-                frame =
-                    frame
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(div().child(format!("Downloading {}…", release.tag)))
-                                        .child(
-                                            div()
-                                                .font_family(MONO)
-                                                .text_size(px(12.))
-                                                .text_color(rgb(colors().text_2))
-                                                .child(fig),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(6.))
-                                        .rounded_full()
-                                        .bg(rgb(colors().raised))
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(relative(ratio))
-                                                .rounded_full()
-                                                .bg(rgb(colors().accent)),
-                                        ),
-                                )
-                                .child(hint("SHA-256 checksum will be verified before installing")),
-                        )
-                        .footer_right(button("update-cancel-dl", "Cancel").on_click(
+                frame = frame
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().child(format!("Downloading {}…", release.tag)))
+                                    .child(
+                                        div()
+                                            .font_family(MONO)
+                                            .text_size(px(12.))
+                                            .text_color(rgb(colors().text_2))
+                                            .child(fig),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(6.))
+                                    .bg(rgb(colors().raised))
+                                    .overflow_hidden()
+                                    .child(
+                                        div().h_full().w(relative(ratio)).bg(rgb(colors().accent)),
+                                    ),
+                            )
+                            .child(hint("SHA-256 checksum will be verified before installing")),
+                    )
+                    .footer_right(
+                        button("update-cancel-dl", "Cancel").on_click(
                             cx.listener(|this, _, _, cx| this.cancel_update_download(cx)),
-                        ));
+                        ),
+                    );
             }
             UpdateStatus::Verifying { release } => {
                 frame = frame
@@ -621,7 +653,8 @@ impl Root {
             UpdateStatus::DownloadedManual { release, path } => {
                 let open_path = path.clone();
                 let reveal_path = path.clone();
-                let open_label = if cfg!(target_os = "macos") {
+                let direct_open = updater::is_direct_installer_package(path);
+                let open_label = if direct_open {
                     "Open installer"
                 } else {
                     "Open folder"
@@ -629,10 +662,7 @@ impl Root {
                 frame = frame
                     .child(notice_lines(
                         NoticeKind::Info,
-                        format!(
-                            "{} downloaded and verified (SHA-256 colors().ok)",
-                            release.tag
-                        ),
+                        format!("{} downloaded and verified (SHA-256 verified)", release.tag),
                         vec![
                             notice_text("Saved to:").into_any_element(),
                             div()
@@ -652,7 +682,7 @@ impl Root {
                     ))
                     .footer_right(primary("update-open-installer", open_label).on_click(
                         cx.listener(move |_, _, _, cx| {
-                            if cfg!(target_os = "macos") {
+                            if direct_open {
                                 cx.open_with_system(&open_path);
                             } else {
                                 cx.reveal_path(&open_path);
@@ -673,19 +703,36 @@ impl Root {
                     );
                 }
                 let has_release = release.as_ref().and_then(|r| r.asset.as_ref()).is_some();
+                let auto = self
+                    .update
+                    .target
+                    .as_ref()
+                    .is_none_or(InstallTarget::can_auto_update);
+                let export_running = auto && has_release && self.rec.export_cancel.is_some();
                 frame = frame
+                    .when(export_running, |f| {
+                        f.child(notice(
+                            NoticeKind::Warn,
+                            "A clip export is running",
+                            "Wait for it to finish or cancel it before retrying the update",
+                        ))
+                    })
                     .footer_right(button("update-close", "Close").on_click(
                         cx.listener(|this, _, window, cx| this.cancel_dialog(window, cx)),
                     ))
-                    .footer_right(primary("update-retry", "Try again").on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            if has_release {
-                                this.start_update_install(window, cx);
-                            } else {
-                                this.check_for_updates(cx);
-                            }
-                        },
-                    )));
+                    .footer_right(if export_running {
+                        primary_disabled("update-retry", "Try again")
+                    } else {
+                        primary("update-retry", "Try again").on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if has_release {
+                                    this.start_update_install(window, cx);
+                                } else {
+                                    this.check_for_updates(cx);
+                                }
+                            },
+                        ))
+                    });
             }
         }
 

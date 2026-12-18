@@ -16,7 +16,6 @@ use crate::problem_text::stream_problem;
 pub const LIVE_CHECK_FAILED: &str = "Live video didn't pass the check";
 
 /// One grid cell: which channel it shows, its media session and the last uploaded frame.
-#[derive(Default)]
 pub struct Tile {
     pub channel: Option<(ChannelId, String)>,
     pub session: Option<LiveSession>,
@@ -41,6 +40,27 @@ pub struct Tile {
     pub zoom: u8,
     /// Center of the magnified view, as fractions of the picture.
     pub pan: (f32, f32),
+}
+
+impl Default for Tile {
+    fn default() -> Self {
+        Self {
+            channel: None,
+            session: None,
+            image: None,
+            generation: 0,
+            quality: None,
+            playback: None,
+            note: None,
+            main_retry: false,
+            pending: None,
+            refusal_noted: false,
+            user: None,
+            force_main: false,
+            zoom: 0,
+            pan: (0.5, 0.5),
+        }
+    }
 }
 
 /// What a tile asks for when it looks up a camera's stream.

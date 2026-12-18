@@ -1,0 +1,377 @@
+{
+  "frameSize": [
+    1440,
+    900
+  ],
+  "singlePage": true,
+  "targetPage": "Unified VMS · Product Design & Interactive Prototype",
+  "batches": [
+    {
+      "file": "B1.html",
+      "frames": [
+        "00.1 · Master 8-Domain Feature Flow Map",
+        "00.2 · RBAC Matrix & 7-Vendor Capability Truth Table",
+        "00.3 · Legacy vs Overhaul IA & UX Fixes",
+        "01.1 · Dark & Light Color Tokens + Typography",
+        "01.2 · Core Component Kit (Tile HUD, Timeline, Badges, Drawers, Dialogs)",
+        "01.3 · Camera Tile States — All 12 Visual Variants",
+        "02.1 · First Run: Create System Owner",
+        "02.2 · First Run: Import .uvms + Admin Proof",
+        "02.3 · Sign In — Operator Shift Handoff",
+        "02.4 · Session Expired — 12h Re-Auth Over Live Wall",
+        "02.5 · OS Keyring Unavailable Guard",
+        "03.1 · Empty State — First Run (Owner & Admin)",
+        "03.2 · Empty State — No Shared Cameras (Operator View)",
+        "03.3 · Live Wall 3x3 Dark (Default Control Room)"
+      ]
+    },
+    {
+      "file": "B2.html",
+      "frames": [
+        "03.4 · Fleet Attention Drawer Open (5 Issues, Inline Fix)",
+        "03.5 · Selected-Camera Inspector Open (PTZ + Stream Health)",
+        "03.6 · Location TUPAREV + Patrol Tour + Talk Countdown + Zoom",
+        "03.7 · Non-Destructive 1x1 Maximize + Cmd+K Command Palette",
+        "03.8 · Account & Role Menu + Keyboard Shortcuts (?)",
+        "03.9 · Live Wall 3x3 Light Theme Parity",
+        "04.1 · Single-Cam Playback Drawer + Calendar Popover + 8 Thumbs",
+        "04.2 · Multi-Cam Sync Playback + Shared Transport Bar",
+        "04.3 · Active MP4 Export Progress + SHA-256 Completed",
+        "05.1 · Fleet & Devices Hub (10 Devices / 62 Cams + Batch Check)",
+        "05.2 · Add Device Step 1: Brand + LAN Discovery + SmartPSS XML",
+        "05.3 · Add Device Step 2a: Imou Label QR Auto-Fill",
+        "05.4 · Add Device Step 2b: SmartPSS XML Batch Queue (Dahua P2P)",
+        "05.5 · Add Device Step 2c: Hikvision Lockout Shield (17:46 Cooldown)"
+      ]
+    },
+    {
+      "file": "B3.html",
+      "frames": [
+        "05.6 · Add Device Step 3: Review + Capability Preview + Site Picker",
+        "05.7 · Edit Device Connection & Maintenance Tools",
+        "05.8 · Edit Camera RTSP Override & Visibility",
+        "06.1 · Global Alarm Drawer & Stacked Toast Queue over Live Wall",
+        "06.2 · Live Alarms Watch + Down-Device Notices",
+        "06.3 · Recorded Events Auto-Search + Camera/Kind Filters + Cancel",
+        "07.1 · Users & Per-Site RBAC Matrix (Snapshot + Role Caps)",
+        "07.2 · Audit Log + SHA-256 Chain Verified + Detail + CSV",
+        "07.3 · System Settings — Setup File, Updates, Keyring & Appearance",
+        "07.4 · Export Setup File (.uvms) — Encrypted 25-Char Passphrase",
+        "07.5 · Import Setup File (.uvms) — Dry-Run Collision & Demotion Preview",
+        "07.6 · Software Update — SHA-256 Verified & Active Export Guard",
+        "07.7 · Destructive Confirmation — Remove Device (Type-to-Confirm)"
+      ]
+    }
+  ],
+  "sections": [
+    {
+      "key": "P00_flows",
+      "section": "00 · Product Overview & Flows",
+      "desc": "High-level product flows, who can do what (RBAC), supported camera brands, and improvements over the legacy UI.",
+      "persona": "FOR: Product, Stakeholders & New Engineers",
+      "row": 0,
+      "y": 0,
+      "file": "P00_flows.html",
+      "frames": [
+        "00.1 · Master 8-Domain Feature Flow Map",
+        "00.2 · RBAC Matrix & 7-Vendor Capability Truth Table",
+        "00.3 · Legacy vs Overhaul IA & UX Fixes"
+      ],
+      "frameDetails": [
+        {
+          "title": "00.1 · Master 8-Domain Feature Flow Map",
+          "cap": "F1–F8 with their state chains and the hand-offs between them. FLOWS.md has the full transition tables."
+        },
+        {
+          "title": "00.2 · RBAC Matrix & 7-Vendor Capability Truth Table",
+          "cap": "4 roles × 8 actions (Snapshot included) and the 7 + 1 connection modes. FLOWS.md mirrors both tables."
+        },
+        {
+          "title": "00.3 · Legacy vs Overhaul IA & UX Fixes",
+          "cap": "160 px of stacked chrome become one 48 px bar. Fourteen legacy bugs and the frame that shows each fix."
+        }
+      ]
+    },
+    {
+      "key": "P01_design_system",
+      "section": "01 · Design System & Tile States",
+      "desc": "Dark-first and light-mode color tokens, typography scale, core UI components, and all 12 camera tile visual states.",
+      "persona": "FOR: UI/UX Designers & Frontend Developers",
+      "row": 1,
+      "y": 1560,
+      "file": "P01_design_system.html",
+      "frames": [
+        "01.1 · Dark & Light Color Tokens + Typography",
+        "01.2 · Core Component Kit (Tile HUD, Timeline, Badges, Drawers, Dialogs)",
+        "01.3 · Camera Tile States — All 12 Visual Variants"
+      ],
+      "frameDetails": [
+        {
+          "title": "01.1 · Dark & Light Color Tokens + Typography",
+          "cap": "Dark warm-carbon first, warm-paper light at parity, Factory Blaze Orange #FF5A00 accent. Contrast ratios computed by build.py."
+        },
+        {
+          "title": "01.2 · Core Component Kit (Tile HUD, Timeline, Badges, Drawers, Dialogs)",
+          "cap": "Core UI components built to the Factory sharp dark theme tokens. Light theme uses identical layout geometry."
+        },
+        {
+          "title": "01.3 · Camera Tile States — All 12 Visual Variants",
+          "cap": "Complete camera tile specification matrix moved to Design System so Live Workspace remains 100% real clickable screens."
+        }
+      ]
+    },
+    {
+      "key": "P02_auth",
+      "section": "02 · First-Time Setup & Daily Sign-In",
+      "desc": "Initial workstation claim, .uvms backup restore, daily shift sign-in, 12-hour session timeout, and keyring fallback.",
+      "persona": "FOR: System Owner & Daily Operators",
+      "row": 2,
+      "y": 3120,
+      "file": "P02_auth.html",
+      "frames": [
+        "02.1 · First Run: Create System Owner",
+        "02.2 · First Run: Import .uvms + Admin Proof",
+        "02.3 · Sign In — Operator Shift Handoff",
+        "02.4 · Session Expired — 12h Re-Auth Over Live Wall",
+        "02.5 · OS Keyring Unavailable Guard"
+      ],
+      "frameDetails": [
+        {
+          "title": "02.1 · First Run: Create System Owner",
+          "cap": "Editorial split stage replaces a narrow floating box: live password strength grid on the left, passive LAN preview & security architecture on the right."
+        },
+        {
+          "title": "02.2 · First Run: Import .uvms + Admin Proof",
+          "cap": "Unified paste-friendly 25-char passphrase field + 5-segment gauge on the left paired with the dual-key Codex Vault illustration on the right."
+        },
+        {
+          "title": "02.3 · Sign In — Operator Shift Handoff",
+          "cap": "Clean sign-in flow: quick shift selector and inline error on the left; neutral background engine telemetry (zero pre-auth data leakage) on the right."
+        },
+        {
+          "title": "02.4 · Session Expired — 12h Re-Auth Over Live Wall",
+          "cap": "Triggered after 12 hours: live video keeps playing behind the scrim so nothing is interrupted, and controls unlock immediately upon password re-entry."
+        },
+        {
+          "title": "02.5 · OS Keyring Unavailable Guard",
+          "cap": "When the OS credential store is locked, devices still work in session memory while showing clear remediation steps without overlapping dialogs."
+        }
+      ]
+    },
+    {
+      "key": "P03_live",
+      "section": "03 · Live Monitoring Workspace",
+      "desc": "Role-aware empty states, 3x3 control-room wall, fleet attention drawer, camera inspector, patrol tour, palette, and shortcuts.",
+      "persona": "FOR: 24/7 Control-Room Operators",
+      "row": 3,
+      "y": 4680,
+      "file": "P03_live.html",
+      "frames": [
+        "03.1 · Empty State — First Run (Owner & Admin)",
+        "03.2 · Empty State — No Shared Cameras (Operator View)",
+        "03.3 · Live Wall 3x3 Dark (Default Control Room)",
+        "03.4 · Fleet Attention Drawer Open (5 Issues, Inline Fix)",
+        "03.5 · Selected-Camera Inspector Open (PTZ + Stream Health)",
+        "03.6 · Location TUPAREV + Patrol Tour + Talk Countdown + Zoom",
+        "03.7 · Non-Destructive 1x1 Maximize + Cmd+K Command Palette",
+        "03.8 · Account & Role Menu + Keyboard Shortcuts (?)",
+        "03.9 · Live Wall 3x3 Light Theme Parity"
+      ],
+      "frameDetails": [
+        {
+          "title": "03.1 · Empty State — First Run (Owner & Admin)",
+          "cap": "What an Administrator or System owner sees right after setup before adding any recorder: clear 3-step onboarding and .uvms import shortcut."
+        },
+        {
+          "title": "03.2 · Empty State — No Shared Cameras (Operator View)",
+          "cap": "What an Operator sees when no cameras or sites are assigned yet: restricted rail, calm explanation, and one-click admin request instead of empty boxes."
+        },
+        {
+          "title": "03.3 · Live Wall 3x3 Dark (Default Control Room)",
+          "cap": "Primary 3×3 workspace after sign-in: one 48 px bar (views, bounded pulse, grid, alarms, ⌘K, inspector toggle) maximizes video area."
+        },
+        {
+          "title": "03.4 · Fleet Attention Drawer Open (5 Issues, Inline Fix)",
+          "cap": "Clicking the topbar attention pill opens a non-modal drawer isolating only unhealthy devices while all working cameras keep playing."
+        },
+        {
+          "title": "03.5 · Selected-Camera Inspector Open (PTZ + Stream Health)",
+          "cap": "Right inspector (toggled from the topbar icon or keyboard W) houses PTZ wheel, digital zoom, and live stream telemetry for the selected camera."
+        },
+        {
+          "title": "03.6 · Location TUPAREV + Patrol Tour + Talk Countdown + Zoom",
+          "cap": "Mixed-brand curated locations show vendor tags clearly. Active 2-way Talk shows a red perimeter ring and 2:00 auto-stop countdown."
+        },
+        {
+          "title": "03.7 · Non-Destructive 1x1 Maximize + Cmd+K Command Palette",
+          "cap": "Double-click maximizes 1×1 without discarding the 8 background cameras; ⌘K jumps straight to any camera, device, site, or action across 60–200+ channels."
+        },
+        {
+          "title": "03.8 · Account & Role Menu + Keyboard Shortcuts (?)",
+          "cap": "Top-right Account menu unifies role context, theme switching, Settings/.uvms backup, lock session, Sign out, and the ? Keyboard Shortcuts reference."
+        },
+        {
+          "title": "03.9 · Live Wall 3x3 Light Theme Parity",
+          "cap": "Warm-paper Light parity flips surrounding UI chrome while keeping video surfaces #090908 dark and all status pills >= 4.5:1 WCAG contrast."
+        }
+      ]
+    },
+    {
+      "key": "P04_playback",
+      "section": "04 · Playback, Sync & MP4 Export",
+      "desc": "One unified rec.position playhead driving single-camera review, synchronized multi-camera playback, and MP4 export.",
+      "persona": "FOR: Operators & Incident Supervisors",
+      "row": 4,
+      "y": 6240,
+      "file": "P04_playback.html",
+      "frames": [
+        "04.1 · Single-Cam Playback Drawer + Calendar Popover + 8 Thumbs",
+        "04.2 · Multi-Cam Sync Playback + Shared Transport Bar",
+        "04.3 · Active MP4 Export Progress + SHA-256 Completed"
+      ],
+      "frameDetails": [
+        {
+          "title": "04.1 · Single-Cam Playback Drawer + Calendar Popover + 8 Thumbs",
+          "cap": "Playback opens under the wall, never over it. The selected tile switches to REC; the other 8 stay live. Calendar dots show days with recordings."
+        },
+        {
+          "title": "04.2 · Multi-Cam Sync Playback + Shared Transport Bar",
+          "cap": "Sync is a state, not a page: mode chip reads Sync · 4. One transport drives every tile; Back to live closes playback and returns all tiles to live."
+        },
+        {
+          "title": "04.3 · Active MP4 Export Progress + SHA-256 Completed",
+          "cap": "Export uses the same playhead and I/O range. Progress lives in the top bar too, so closing the drawer never loses it. Every file gets a SHA-256."
+        }
+      ]
+    },
+    {
+      "key": "P05_devices",
+      "section": "05 · Devices, Wizard & Fleet Recovery",
+      "desc": "Fleet health hub, 3-step Add Device wizard (QR, SmartPSS XML batch, Lockout Shield, Review), and device/camera editors.",
+      "persona": "FOR: Administrators & Field Technicians",
+      "row": 5,
+      "y": 7800,
+      "file": "P05_devices.html",
+      "frames": [
+        "05.1 · Fleet & Devices Hub (10 Devices / 62 Cams + Batch Check)",
+        "05.2 · Add Device Step 1: Brand + LAN Discovery + SmartPSS XML",
+        "05.3 · Add Device Step 2a: Imou Label QR Auto-Fill",
+        "05.4 · Add Device Step 2b: SmartPSS XML Batch Queue (Dahua P2P)",
+        "05.5 · Add Device Step 2c: Hikvision Lockout Shield (17:46 Cooldown)",
+        "05.6 · Add Device Step 3: Review + Capability Preview + Site Picker",
+        "05.7 · Edit Device Connection & Maintenance Tools",
+        "05.8 · Edit Camera RTSP Override & Visibility"
+      ],
+      "frameDetails": [
+        {
+          "title": "05.1 · Fleet & Devices Hub (10 Devices / 62 Cams + Batch Check)",
+          "cap": "Grouped by site with capabilities shown as truth, not promises. Check all runs 2 at a time and skips NVR Gudang Patrol while its lockout shield is up."
+        },
+        {
+          "title": "05.2 · Add Device Step 1: Brand + LAN Discovery + SmartPSS XML",
+          "cap": "Brand first, then how this computer reaches it. LAN discovery fills the address. Generic RTSP stays visible but greyed: legacy catalog only."
+        },
+        {
+          "title": "05.3 · Add Device Step 2a: Imou Label QR Auto-Fill",
+          "cap": "Single-screen focus for Imou P2P onboarding: scanning a camera label photo fills both the serial number and the 8-char safety code at once."
+        },
+        {
+          "title": "05.4 · Add Device Step 2b: SmartPSS XML Batch Queue (Dahua P2P)",
+          "cap": "Importing a SmartPSS XML file skips already-added devices and steps sequentially through each Dahua serial with Pause and Skip controls."
+        },
+        {
+          "title": "05.5 · Add Device Step 2c: Hikvision Lockout Shield (17:46 Cooldown)",
+          "cap": "One shared shield keyed by address/serial stops all retries during a device lockout and lets the admin queue the corrected password for auto-retry."
+        },
+        {
+          "title": "05.6 · Add Device Step 3: Review + Capability Preview + Site Picker",
+          "cap": "Step 3 shows real detected model, firmware, clock offset, supported features, active channels, and site assignment before saving."
+        },
+        {
+          "title": "05.7 · Edit Device Connection & Maintenance Tools",
+          "cap": "Connection editor keeps saved passwords when blank, warns immediately when HTTPS disables 2-way Talk, and groups clock sync / restart tools."
+        },
+        {
+          "title": "05.8 · Edit Camera RTSP Override & Visibility",
+          "cap": "Per-camera settings accessible from both Fleet and Locations: validates RTSP overrides cleanly and never allows embedded usernames or tokens."
+        }
+      ]
+    },
+    {
+      "key": "P06_events",
+      "section": "06 · Events & Live Alarms",
+      "desc": "Global top-bar alarm popover, max-3 non-blocking toast stack, live recorder watch, and instant recorded-event search.",
+      "persona": "FOR: Control-Room Operators & Supervisors",
+      "row": 6,
+      "y": 9360,
+      "file": "P06_events.html",
+      "frames": [
+        "06.1 · Global Alarm Drawer & Stacked Toast Queue over Live Wall",
+        "06.2 · Live Alarms Watch + Down-Device Notices",
+        "06.3 · Recorded Events Auto-Search + Camera/Kind Filters + Cancel"
+      ],
+      "frameDetails": [
+        {
+          "title": "06.1 · Global Alarm Drawer & Stacked Toast Queue over Live Wall",
+          "cap": "The Alarms pill counts unseen alarms and watched recorders. Toasts stack to 3; the matching tile flashes red. Play 10 s before opens playback, not a new page."
+        },
+        {
+          "title": "06.2 · Live Alarms Watch + Down-Device Notices",
+          "cap": "Watching 2 of 3 is the honest number. Each unwatched recorder says why and when it comes back. Unsupported modes are named, not silently empty."
+        },
+        {
+          "title": "06.3 · Recorded Events Auto-Search + Camera/Kind Filters + Cancel",
+          "cap": "No Search button: changing a filter searches again and the old search is cancelled. Progress names the recorder and can be stopped."
+        }
+      ]
+    },
+    {
+      "key": "P07_admin",
+      "section": "07 · Users, Audit Trail, System & Backup",
+      "desc": "Per-site RBAC permission matrix, tamper-evident audit chain, unobstructed System Settings, .uvms migration, updater, and confirms.",
+      "persona": "FOR: System Owner & Administrators",
+      "row": 7,
+      "y": 10920,
+      "file": "P07_admin.html",
+      "frames": [
+        "07.1 · Users & Per-Site RBAC Matrix (Snapshot + Role Caps)",
+        "07.2 · Audit Log + SHA-256 Chain Verified + Detail + CSV",
+        "07.3 · System Settings — Setup File, Updates, Keyring & Appearance",
+        "07.4 · Export Setup File (.uvms) — Encrypted 25-Char Passphrase",
+        "07.5 · Import Setup File (.uvms) — Dry-Run Collision & Demotion Preview",
+        "07.6 · Software Update — SHA-256 Verified & Active Export Guard",
+        "07.7 · Destructive Confirmation — Remove Device (Type-to-Confirm)"
+      ],
+      "frameDetails": [
+        {
+          "title": "07.1 · Users & Per-Site RBAC Matrix (Snapshot + Role Caps)",
+          "cap": "Slim user roster + single 5-column per-site matrix (Live, Recordings, Snapshot, Export, PTZ) with inline role ceiling chips and locked columns above the role cap."
+        },
+        {
+          "title": "07.2 · Audit Log + SHA-256 Chain Verified + Detail + CSV",
+          "cap": "Every entry chains the previous hash. Verify recomputes the chain and names the first broken row if any. CSV export is logged too."
+        },
+        {
+          "title": "07.3 · System Settings — Setup File, Updates, Keyring & Appearance",
+          "cap": "Clean unobstructed System hub reached from the left-rail Settings gear or top-right Account menu: .uvms backup, signed updates, OS keyring, and theme parity."
+        },
+        {
+          "title": "07.4 · Export Setup File (.uvms) — Encrypted 25-Char Passphrase",
+          "cap": "System-owner-only export dialog: lets non-owners export topology safely while requiring an owner passphrase to include accounts and saved passwords."
+        },
+        {
+          "title": "07.5 · Import Setup File (.uvms) — Dry-Run Collision & Demotion Preview",
+          "cap": "Dry-run migration preview flags duplicate serials, address changes, and non-owner demotion before writing changes or batch-checking up to 64 hosts."
+        },
+        {
+          "title": "07.6 · Software Update — SHA-256 Verified & Active Export Guard",
+          "cap": "Updater verifies package SHA-256 checksums and detects active MP4 exports so operators can defer restart until clip saving finishes."
+        },
+        {
+          "title": "07.7 · Destructive Confirmation — Remove Device (Type-to-Confirm)",
+          "cap": "Standard destructive confirmation used across Device, Site, Location, Layout, and Reboot actions: clearly explains what is deleted vs preserved."
+        }
+      ]
+    }
+  ]
+}

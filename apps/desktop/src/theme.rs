@@ -17,8 +17,8 @@ use gpui::{
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeMode {
-    #[default]
     Light,
+    #[default]
     Dark,
 }
 
@@ -71,42 +71,42 @@ impl ThemeMode {
     fn palette(self) -> Palette {
         match self {
             Self::Light => Palette {
-                bg_deep: 0xf8f9fb,
-                bg: 0xf8f9fb,
+                bg_deep: 0xffffff,
+                bg: 0xf6f4f2,
                 card: 0xffffff,
-                raised: 0xffffff,
-                hover: 0xf0f2f5,
-                border: 0xd9dde3,
-                selected: 0xeaf2ff,
-                text: 0x20242c,
-                text_2: 0x555e6b,
-                muted: 0x636b76,
-                accent: 0x2563eb,
-                accent_hover: 0x1d4ed8,
-                accent_ink: 0x2563eb,
-                ok: 0x17845a,
-                warn: 0x94630a,
-                danger: 0xc9363e,
-                danger_hover: 0xb52c34,
+                raised: 0xf1eeeb,
+                hover: 0xe8e3df,
+                border: 0xc9c1ba,
+                selected: 0xf7eae2,
+                text: 0x1d1a18,
+                text_2: 0x524a45,
+                muted: 0x695f5a,
+                accent: 0xff5a00,
+                accent_hover: 0xe04f00,
+                accent_ink: 0xa63a00,
+                ok: 0x266e2c,
+                warn: 0x824f05,
+                danger: 0xad2215,
+                danger_hover: 0xb02418,
             },
             Self::Dark => Palette {
-                bg_deep: 0x131518,
-                bg: 0x131518,
-                card: 0x1b1e23,
-                raised: 0x24282e,
-                hover: 0x2d323a,
-                border: 0x363c45,
-                selected: 0x203351,
-                text: 0xededed,
-                text_2: 0xb0b7c2,
-                muted: 0x9ba3af,
-                accent: 0x2563eb,
-                accent_hover: 0x1d4ed8,
-                accent_ink: 0x78aaff,
-                ok: 0x4cc38a,
-                warn: 0xd6a23e,
-                danger: 0xff777d,
-                danger_hover: 0xb52c34,
+                bg_deep: 0x0c0b0a,
+                bg: 0x121110,
+                card: 0x171514,
+                raised: 0x1e1b19,
+                hover: 0x262220,
+                border: 0x3d3734,
+                selected: 0x2a1c14,
+                text: 0xfdfcfb,
+                text_2: 0xc4bcb6,
+                muted: 0x9c938d,
+                accent: 0xff5a00,
+                accent_hover: 0xe04f00,
+                accent_ink: 0xff945c,
+                ok: 0x5ec96f,
+                warn: 0xedaa3b,
+                danger: 0xff7a70,
+                danger_hover: 0xb02418,
             },
         }
     }
@@ -115,7 +115,7 @@ impl ThemeMode {
 // GPUI renders the entire desktop on its UI thread. Helpers also used by custom text painting
 // read the same palette without storing stale colors in individual views.
 thread_local! {
-    static MODE: Cell<ThemeMode> = const { Cell::new(ThemeMode::Light) };
+    static MODE: Cell<ThemeMode> = const { Cell::new(ThemeMode::Dark) };
 }
 
 pub fn mode() -> ThemeMode {
@@ -155,14 +155,17 @@ pub fn toggle_mode() -> io::Result<()> {
     save_mode(&crate::data_dir().join("appearance"), next)
 }
 
-pub const VIDEO_BG: u32 = 0x101216;
-pub const VIDEO_TEXT: u32 = 0xf4f5f7;
-pub const VIDEO_MUTED: u32 = 0xb7bec9;
+pub const VIDEO_WALL: u32 = 0x090908;
+pub const VIDEO_BG: u32 = 0x11100f;
+pub const VIDEO_TEXT: u32 = 0xf5f2ef;
+pub const VIDEO_MUTED: u32 = 0xbcb3ad;
 /// Hairline between camera tiles, on the video surface in both themes.
-pub const VIDEO_BORDER: u32 = 0x343a46;
+pub const VIDEO_BORDER: u32 = 0x2e2926;
 /// Selected text in an input (with alpha).
-pub const SELECTION: u32 = 0x5b9bf84d;
-const DESTRUCTIVE_BG: u32 = 0xc9363e;
+pub const SELECTION: u32 = 0xff5a0040;
+/// High-contrast dark ink on Blaze Orange primary surfaces (6.49:1).
+pub const ON_ACCENT: u32 = 0x0a0500;
+const DESTRUCTIVE_BG: u32 = 0xc92a1d;
 
 /// Interface family: the platform UI font (SF Pro on macOS, Segoe UI on Windows).
 pub const FONT: &str = ".SystemUIFont";
@@ -175,22 +178,21 @@ pub const MONO: &str = "Consolas";
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub const MONO: &str = "DejaVu Sans Mono";
 
-/// Corner radii: firm, near-square corners. Small marks (checkbox, tile, timeline bar),
-/// controls and rows, then cards, panels and dialogs.
-pub const RADIUS_S: f32 = 2.;
-pub const RADIUS: f32 = 4.;
-pub const RADIUS_L: f32 = 6.;
+/// Sharp `0 px` geometry across every structural level.
+pub const RADIUS_S: f32 = 0.;
+pub const RADIUS: f32 = 0.;
+pub const RADIUS_L: f32 = 0.;
 
 /// Control height for buttons, inputs and segmented items.
-pub const CONTROL_H: f32 = 32.;
+pub const CONTROL_H: f32 = 30.;
 /// Row height for lists.
-pub const ROW_H: f32 = 32.;
+pub const ROW_H: f32 = 30.;
 
 pub fn hairline() -> gpui::Rgba {
     rgb(colors().border)
 }
 
-/// A lucide line icon (16px, 1.5 stroke) in the muted text role.
+/// A lucide line icon (16px, 1.75 stroke) in the muted text role.
 pub fn icon(path: &'static str) -> Svg {
     svg()
         .path(path)
@@ -199,9 +201,9 @@ pub fn icon(path: &'static str) -> Svg {
         .text_color(rgb(colors().muted))
 }
 
-/// Small session-state dot, the signature detail.
+/// Small sharp session-state mark.
 pub fn dot(color: u32) -> Div {
-    div().flex_none().size(px(8.)).rounded_full().bg(rgb(color))
+    div().flex_none().size(px(7.)).bg(rgb(color))
 }
 
 /// A status dot that can carry a tooltip or a click.
@@ -346,11 +348,11 @@ fn control(id: impl Into<ElementId>) -> Stateful<Div> {
 pub fn primary_busy(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     control(id)
         .bg(rgb(colors().accent))
-        .text_color(rgb(0xffffff))
+        .text_color(rgb(ON_ACCENT))
         .cursor_default()
         .child(spin(
             "busy",
-            icon(crate::assets::ICON_LOADER).text_color(rgb(0xffffff)),
+            icon(crate::assets::ICON_LOADER).text_color(rgb(ON_ACCENT)),
         ))
         .child(label.into())
 }
@@ -359,7 +361,7 @@ pub fn primary_busy(id: impl Into<ElementId>, label: impl Into<SharedString>) ->
 pub fn primary_disabled(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     control(id)
         .bg(rgb(colors().accent))
-        .text_color(rgb(0xffffff))
+        .text_color(rgb(ON_ACCENT))
         .opacity(0.5)
         .cursor_default()
         .child(label.into())
@@ -492,20 +494,15 @@ pub fn icon_label_button(
 pub fn primary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     control(id)
         .bg(rgb(colors().accent))
-        .text_color(rgb(0xffffff))
+        .text_color(rgb(ON_ACCENT))
         .hover(|s| s.bg(rgb(colors().accent_hover)))
         .child(label.into())
 }
 
-/// `accent` keeps the blue active state for the page navigation; every other toggle is
-/// neutral, so blue marks where you are and the primary action, nothing else.
-fn toggle_base(id: impl Into<ElementId>, on: bool, accent: bool) -> Stateful<Div> {
+/// Segmented / toggle item: the active one sits on a darker surface step.
+fn toggle_base(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
     let c = control(id).px(px(10.)).border_1();
-    if on && accent {
-        c.bg(rgb(colors().selected))
-            .border_color(hairline())
-            .text_color(rgb(colors().accent_ink))
-    } else if on {
+    if on {
         c.bg(rgb(colors().hover))
             .border_color(hairline())
             .text_color(rgb(colors().text))
@@ -518,24 +515,7 @@ fn toggle_base(id: impl Into<ElementId>, on: bool, accent: bool) -> Stateful<Div
 
 /// Segmented / toggle item: the active one sits on a darker surface step.
 pub fn toggle(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
-    toggle_base(id, on, false).child(label.into())
-}
-
-/// Page navigation item with a leading icon and a blue active state.
-pub fn nav_tab(
-    id: impl Into<ElementId>,
-    path: &'static str,
-    label: impl Into<SharedString>,
-    on: bool,
-) -> Stateful<Div> {
-    toggle_base(id, on, true)
-        .pl(px(8.))
-        .child(icon(path).text_color(rgb(if on {
-            colors().accent_ink
-        } else {
-            colors().muted
-        })))
-        .child(label.into())
+    toggle_base(id, on).child(label.into())
 }
 
 /// Toggle with a leading icon.
@@ -545,7 +525,7 @@ pub fn icon_toggle(
     label: impl Into<SharedString>,
     on: bool,
 ) -> Stateful<Div> {
-    toggle_base(id, on, false)
+    toggle_base(id, on)
         .pl(px(8.))
         .child(icon(path).text_color(rgb(if on { colors().text } else { colors().muted })))
         .child(label.into())
@@ -596,7 +576,7 @@ pub fn checkbox(
                     if on {
                         d.bg(rgb(colors().accent))
                             .border_color(rgb(colors().accent))
-                            .child(icon(crate::assets::ICON_CHECK).text_color(rgb(0xffffff)))
+                            .child(icon(crate::assets::ICON_CHECK).text_color(rgb(ON_ACCENT)))
                     } else {
                         d.bg(rgb(colors().raised)).border_color(hairline())
                     }
@@ -638,38 +618,6 @@ pub fn video_button(
         .hover(|s| s.bg(rgba(0xffffff26)))
         .tooltip(tooltip(tip))
         .child(icon(path).text_color(rgb(VIDEO_TEXT)))
-}
-
-/// Primary navigation with a quiet surface and a blue active indicator.
-pub fn nav_item(
-    id: impl Into<ElementId>,
-    path: &'static str,
-    label: impl Into<SharedString>,
-    active: bool,
-) -> Stateful<Div> {
-    control(id)
-        .w_full()
-        .h(px(36.))
-        .justify_start()
-        .border_l_2()
-        .border_color(if active {
-            rgb(colors().accent_ink)
-        } else {
-            rgba(0)
-        })
-        .text_color(rgb(if active {
-            colors().accent_ink
-        } else {
-            colors().text_2
-        }))
-        .when(active, |d| d.bg(rgb(colors().selected)))
-        .when(!active, |d| d.hover(|s| s.bg(rgb(colors().hover))))
-        .child(icon(path).text_color(rgb(if active {
-            colors().accent_ink
-        } else {
-            colors().text_2
-        })))
-        .child(label.into())
 }
 
 /// A row of segmented items on a sunken track.
@@ -779,6 +727,101 @@ pub fn vrule() -> Div {
     div().flex_none().w(px(1.)).h(px(20.)).bg(hairline())
 }
 
+/// Sharp square toggle switch (30x18).
+pub fn switch_toggle(
+    id: impl Into<ElementId>,
+    label_text: impl Into<SharedString>,
+    on: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(26.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .cursor_pointer()
+        .text_size(px(12.))
+        .text_color(rgb(if on { colors().text } else { colors().text_2 }))
+        .child(
+            div()
+                .flex_none()
+                .w(px(30.))
+                .h(px(18.))
+                .p(px(2.))
+                .flex()
+                .items_center()
+                .justify_end()
+                .when(!on, |d| d.justify_start())
+                .bg(rgb(if on { colors().accent } else { colors().border }))
+                .child(
+                    div()
+                        .size(px(14.))
+                        .bg(rgb(if on { ON_ACCENT } else { 0xfdfcfb })),
+                ),
+        )
+        .child(label_text.into())
+}
+
+/// Crisp uppercase section label for drawers and inspectors.
+pub fn section_label(text: impl Into<SharedString>) -> Div {
+    div()
+        .font_family(MONO)
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(colors().muted))
+        .child(text.into())
+}
+
+/// Sharp monochrome or accent square avatar badge for user rosters and topbar menu.
+pub fn avatar_box(initials: impl Into<SharedString>, size_px: f32, accent: bool) -> Div {
+    div()
+        .flex_none()
+        .size(px(size_px))
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(if accent {
+            rgb(colors().accent)
+        } else {
+            hairline()
+        })
+        .bg(rgb(if accent {
+            colors().selected
+        } else {
+            colors().raised
+        }))
+        .font_family(MONO)
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(if accent {
+            colors().accent_ink
+        } else {
+            colors().text
+        }))
+        .child(initials.into())
+}
+
+/// Status badge pill with optional 7x7 square dot.
+pub fn status_pill(label_text: impl Into<SharedString>, color: u32, with_dot: bool) -> Div {
+    div()
+        .flex_none()
+        .h(px(22.))
+        .px(px(7.))
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .bg(rgba((color << 8) | 0x1e))
+        .border_1()
+        .border_color(rgba((color << 8) | 0x44))
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(color))
+        .when(with_dot, |d| d.child(dot(color)))
+        .child(label_text.into())
+}
+
 /// Plain text tooltip.
 pub fn tooltip(
     text: impl Into<SharedString>,
@@ -809,7 +852,8 @@ impl Render for Tooltip {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::{
-        DESTRUCTIVE_BG, ThemeMode, VIDEO_BG, VIDEO_MUTED, VIDEO_TEXT, read_mode, save_mode,
+        DESTRUCTIVE_BG, ON_ACCENT, ThemeMode, VIDEO_BG, VIDEO_MUTED, VIDEO_TEXT, read_mode,
+        save_mode,
     };
 
     #[test]
@@ -825,14 +869,14 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_invalid_preference_uses_light_theme() {
+    fn missing_or_invalid_preference_uses_dark_theme() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("appearance");
-        assert_eq!(read_mode(&path), ThemeMode::Light);
-        std::fs::write(&path, "unknown").unwrap();
-        assert_eq!(read_mode(&path), ThemeMode::Light);
-        std::fs::write(&path, "dark\n").unwrap();
         assert_eq!(read_mode(&path), ThemeMode::Dark);
+        std::fs::write(&path, "unknown").unwrap();
+        assert_eq!(read_mode(&path), ThemeMode::Dark);
+        std::fs::write(&path, "light\n").unwrap();
+        assert_eq!(read_mode(&path), ThemeMode::Light);
     }
 
     #[test]
@@ -874,7 +918,7 @@ mod tests {
                 }
             }
             assert!(contrast(p.accent_ink, p.selected) >= 4.5);
-            assert!(contrast(0xffffff, p.accent) >= 4.5);
+            assert!(contrast(ON_ACCENT, p.accent) >= 4.5);
             assert!(contrast(0xffffff, DESTRUCTIVE_BG) >= 4.5);
             for status in [p.ok, p.warn, p.danger] {
                 assert!(

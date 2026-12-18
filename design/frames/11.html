@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=1440"><title>02.5 · OS Keyring Unavailable Guard</title><style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#070606;padding:48px;display:flex;flex-direction:column;gap:56px;align-items:flex-start;font-family:'Geist',Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif}
+.pgh{font:500 30px/38px 'Geist',Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;letter-spacing:-0.02em;color:#FDFCFB;margin-top:24px}
+.pgh small{display:block;font:400 15px/22px 'Geist',Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;letter-spacing:0;color:#9C938D;margin-top:4px}
+.cap{font:500 17px/24px 'Geist',Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;letter-spacing:-0.015em;color:#FDFCFB;margin-bottom:12px;max-width:1440px}
+.cap small{display:block;font:400 13px/19px 'Geist',Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;letter-spacing:0;color:#9C938D;margin-top:2px}
+.f{--bgd:#0C0B0A;--bg:#121110;--card:#171514;--rs:#1E1B19;--hv:#262220;--bd:#3D3734;--bd2:#262220;--sel:#2A1C14;--tx:#FDFCFB;--tx2:#C4BCB6;--mu:#9C938D;--ac:#FF5A00;--ach:#E04F00;--onac:#0A0500;--ink:#FF945C;--ok:#5EC96F;--wa:#EDAA3B;--da:#FF7A70;--dfill:#C92A1D;--okb:rgba(94,201,111,.12);--wab:rgba(237,170,59,.13);--dab:rgba(255,122,112,.12);--acb:rgba(255,90,0,.16);--scrim:rgba(6,5,5,.68);--sh:0 8px 16px rgba(0,0,0,.62);--onda:#1A0605;
+width:1440px;height:900px;position:relative;overflow:hidden;background:var(--bg);color:var(--tx);font:13px/18px 'Geist',Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;letter-spacing:-0.01em;-webkit-font-smoothing:antialiased;flex:none}
+.f.lt{--bgd:#FFFFFF;--bg:#F6F4F2;--card:#FFFFFF;--rs:#F1EEEB;--hv:#E8E3DF;--bd:#C9C1BA;--bd2:#E2DCD7;--sel:#F7EAE2;--tx:#1D1A18;--tx2:#524A45;--mu:#695F5A;--ac:#FF5A00;--ach:#E04F00;--onac:#0A0500;--ink:#A63A00;--ok:#266E2C;--wa:#824F05;--da:#AD2215;--dfill:#C92A1D;--okb:rgba(38,110,44,.10);--wab:rgba(130,79,5,.11);--dab:rgba(173,34,21,.08);--acb:rgba(255,90,0,.09);--scrim:rgba(24,20,18,.42);--sh:0 8px 16px rgba(24,20,18,.16);--onda:#FFFFFF}
+.ic{flex:none;display:block}
+.row{display:flex;align-items:center}.col{display:flex;flex-direction:column}.wrap{flex-wrap:wrap}
+.g2{gap:2px}.g4{gap:4px}.g6{gap:6px}.g8{gap:8px}.g10{gap:10px}.g12{gap:12px}.g16{gap:16px}.g20{gap:20px}.g24{gap:24px}.sp{flex:1}.fx{flex:1;min-width:0}
+.t2{color:var(--tx2)}.mu{color:var(--mu)}.ok{color:var(--ok)}.wa{color:var(--wa)}.da{color:var(--da)}.ink{color:var(--ink)}
+.b{font-weight:600}.m{font-weight:500}.sm{font-size:12px;line-height:16px}.xs{font-size:11px;line-height:14px}.lg{font-size:15px;line-height:20px}
+.mono{font-family:'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;font-variant-numeric:tabular-nums}
+.el{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.nw{white-space:nowrap}
+.hr{height:1px;background:var(--bd2);flex:none}
+.vs{width:1px;height:20px;background:var(--bd);flex:none}
+.rail{position:absolute;left:0;top:0;width:52px;height:900px;background:var(--bgd);border-right:1px solid var(--bd2);display:flex;flex-direction:column;align-items:center;padding:9px 0 10px;gap:4px}
+.logo{width:32px;height:32px;display:flex;align-items:center;justify-content:center;color:var(--tx);margin-bottom:8px}
+.rb{width:38px;height:38px;border-radius:0;display:flex;align-items:center;justify-content:center;color:var(--mu);position:relative;flex:none}
+.rb.on{background:var(--rs);color:var(--tx);border:1px solid var(--bd2)}
+.rbi{position:absolute;left:-7px;top:7px;width:2px;height:22px;border-radius:0;background:var(--ac)}
+.rbn{position:absolute;right:2px;top:3px;min-width:15px;height:15px;padding:0 4px;border-radius:0;background:var(--wa);color:#161108;font:700 9.5px/15px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;text-align:center}
+.rb.off{opacity:.35}
+.ver{font:10px/12px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;color:var(--mu);margin-top:4px}
+.bar{position:absolute;left:52px;top:0;right:0;height:48px;background:var(--bgd);border-bottom:1px solid var(--bd2);display:flex;align-items:center;gap:8px;padding:0 10px 0 8px}
+.ib{width:30px;height:30px;border-radius:0;display:flex;align-items:center;justify-content:center;color:var(--tx2);flex:none}
+.ib.on{background:var(--rs);color:var(--tx);border:1px solid var(--bd2)}
+.ib.bd{border:1px solid var(--bd)}
+.tabs{display:flex;align-self:stretch;min-width:0}
+.vt{display:flex;align-items:center;gap:6px;padding:0 10px;font-size:12.5px;color:var(--tx2);border-bottom:2px solid transparent;border-top:2px solid transparent;white-space:nowrap}
+.vt.on{color:var(--tx);border-bottom-color:var(--ac);font-weight:600}
+.vt .ic{color:var(--mu)}
+.chipc{display:flex;align-items:center;gap:6px;height:28px;padding:0 9px;border-radius:0;border:1px solid var(--bd);font-size:12px;color:var(--tx2);white-space:nowrap;flex:none}
+.chipc.ed{border-color:var(--ac);background:var(--acb);color:var(--ink);font-weight:600}
+.chipc.on{color:var(--ink);border-color:var(--ink)}
+.chipc.dis{opacity:.45}
+.pttl{font-size:14px;font-weight:500;letter-spacing:-0.015em;padding-left:6px;white-space:nowrap}
+.pulse{display:flex;align-items:center;gap:7px;height:30px;padding:0 9px 0 10px;border-radius:0;border:1px solid var(--bd);font-size:12px;color:var(--tx2);white-space:nowrap;flex:none;background:var(--bgd)}
+.pulse.att{border-color:rgba(237,170,59,.55);background:var(--wab)}
+.f.lt .pulse.att{border-color:rgba(130,79,5,.45)}
+.pulse.calm{border-color:rgba(94,201,111,.45);background:var(--okb)}
+.pulse b{color:var(--tx);font-weight:600}
+.pulse .ic{color:var(--wa)}
+.pulse.calm .ic{color:var(--ok)}
+.gsw{display:flex;gap:1px;padding:2px;border-radius:0;border:1px solid var(--bd2);background:var(--rs);flex:none}
+.gsw div{width:28px;height:26px;border-radius:0;display:flex;align-items:center;justify-content:center;color:var(--mu)}
+.gsw div.on{background:var(--bgd);color:var(--tx);border:1px solid var(--bd)}
+.apill{display:flex;align-items:center;gap:6px;height:30px;padding:0 6px 0 9px;border-radius:0;border:1px solid var(--bd);font-size:12px;color:var(--tx2);white-space:nowrap;flex:none;position:relative}
+.apill.unseen{border-color:rgba(255,122,112,.5);background:var(--dab);color:var(--tx)}
+.f.lt .apill.unseen{border-color:rgba(173,34,21,.4)}
+.apill .wd{width:7px;height:7px;border-radius:0;background:#5EC96F;flex:none}
+.cnt{min-width:18px;height:18px;padding:0 5px;border-radius:0;background:var(--da);color:var(--onda);font:700 11px/18px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;text-align:center;flex:none}
+.f.lt .cnt{background:var(--dfill);color:#fff}
+.jump{display:flex;align-items:center;gap:6px;height:30px;padding:0 7px;border-radius:0;border:1px solid var(--bd);color:var(--mu);font-size:12px;flex:none}
+.kbd{font:10.5px/14px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;padding:1px 5px;border-radius:0;border:1px solid var(--bd);color:var(--tx2);background:var(--rs);white-space:nowrap}
+.av{width:28px;height:28px;border-radius:0;background:var(--rs);border:1px solid var(--bd);font:600 11px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;display:flex;align-items:center;justify-content:center;flex:none;color:var(--tx)}
+.xpill{display:flex;align-items:center;gap:7px;height:30px;padding:0 10px;border-radius:0;border:1px solid var(--ac);background:var(--acb);color:var(--ink);font-size:12px;font-weight:600;white-space:nowrap;flex:none}
+.mbar{width:46px;height:4px;border-radius:0;background:var(--bd);overflow:hidden;flex:none}.mbar i{display:block;height:4px;background:var(--ac)}
+.kpill{display:flex;align-items:center;gap:6px;height:30px;padding:0 10px;border-radius:0;background:var(--wab);color:var(--wa);border:1px solid rgba(237,170,59,.5);font-size:12px;font-weight:600;white-space:nowrap;flex:none}
+.drw{position:absolute;left:52px;top:48px;width:272px;bottom:0;background:var(--bg);border-right:1px solid var(--bd2);display:flex;flex-direction:column;overflow:hidden}
+.dh{padding:10px 10px 6px;display:flex;flex-direction:column;gap:8px}
+.srch{display:flex;align-items:center;gap:7px;height:30px;padding:0 9px;border-radius:0;border:1px solid var(--bd);background:var(--bgd);color:var(--mu);font-size:12.5px}
+.srch .v{color:var(--tx)}
+.spills{display:flex;gap:2px;padding:2px;border-radius:0;border:1px solid var(--bd2);background:var(--rs)}
+.spills div{flex:1;height:26px;border-radius:0;display:flex;align-items:center;justify-content:center;gap:4px;font-size:12px;color:var(--tx2);white-space:nowrap}
+.spills div.on{background:var(--bgd);color:var(--tx);font-weight:600;border:1px solid var(--bd)}
+.spills .n{font:600 10.5px/15px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;min-width:16px;height:15px;padding:0 4px;border-radius:0;background:var(--wab);color:var(--wa);text-align:center}
+.db{flex:1;padding:0 6px 10px;display:flex;flex-direction:column;overflow:hidden}
+.gh{display:flex;align-items:center;gap:6px;padding:10px 6px 4px;font:600 10.5px/14px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;letter-spacing:0.06em;text-transform:uppercase;color:var(--mu);white-space:nowrap}
+.gh .r{margin-left:auto;font:400 10.5px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;letter-spacing:0}
+.pin{margin:6px 0 2px;border-radius:0;background:var(--wab);border:1px solid rgba(237,170,59,.35);padding:2px 0 4px}
+.f.lt .pin{border-color:rgba(130,79,5,.3)}
+.pin .gh{color:var(--wa);padding-top:6px}
+.dvr{display:flex;align-items:center;gap:7px;height:28px;padding:0 6px;border-radius:0;font-size:12.5px;color:var(--tx);white-space:nowrap}
+.dvr .ic{color:var(--mu)}
+.dvr .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.dvr .c{font:11px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;color:var(--mu)}
+.dvr .c.da,.dvr .c.wa{font:600 11px 'Geist',Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif}.dvr .c.da{color:var(--da)}.dvr .c.wa{color:var(--wa)}
+.dvr .fix{font-size:11.5px;color:var(--ink);font-weight:600}
+.cr{display:flex;align-items:center;gap:8px;height:26px;padding:0 6px 0 28px;border-radius:0;font-size:12.5px;color:var(--tx2);white-space:nowrap}
+.cr.on{color:var(--tx)}
+.cr.hl{background:var(--sel);color:var(--tx);border-left:2px solid var(--ac);padding-left:26px}
+.cr .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.dot{width:8px;height:8px;border-radius:0;flex:none;background:var(--mu)}
+.dot.s{width:6px;height:6px;border-radius:0}
+.dok{background:#5EC96F}.dwa{background:#EDAA3B}.dda{background:#FF7A70}.dmu{background:#948C86}
+.f.lt .db .dok,.f.lt .tbl .dok{background:#266E2C}.f.lt .db .dwa,.f.lt .tbl .dwa{background:#824F05}.f.lt .db .dda,.f.lt .tbl .dda{background:#AD2215}
+.mini{font:10px/13px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;color:var(--mu);border:1px solid var(--bd);border-radius:0;padding:0 4px}
+.slot{font:600 10.5px/17px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;min-width:22px;height:17px;padding:0 4px;border-radius:0;background:var(--acb);color:var(--ink);text-align:center}
+.loc{display:flex;align-items:center;gap:9px;padding:8px;border-radius:0}
+.loc.on{background:var(--rs);border-left:2px solid var(--ac);padding-left:6px}
+.loc .ic{color:var(--mu)}
+.dfoot{padding:10px;border-top:1px solid var(--bd2)}
+.main{position:absolute;top:48px;bottom:0;display:flex;flex-direction:column;background:#090908;overflow:hidden}
+.page{position:absolute;top:48px;bottom:0;right:0;left:52px;background:var(--bg);padding:18px 22px;display:flex;flex-direction:column;gap:12px;overflow:hidden}
+.wall{flex:1;min-height:0;display:grid;gap:2px;padding:2px;background:#090908}
+.tile{position:relative;overflow:hidden;background:#11100F;color:#F7F5F3;min-width:0;min-height:0;font-size:12px;line-height:16px}
+.scn{position:absolute;left:0;top:0;width:100%;height:100%;display:block}
+.ring{position:absolute;left:0;top:0;right:0;bottom:0;border:2px solid #FF5A00}
+.ring.red{border-color:#FF7A70}.ring.dash{border-style:dashed}
+.ttop{position:absolute;left:0;right:0;top:0;display:flex;align-items:center;gap:6px;padding:7px 64px 18px 8px;background:linear-gradient(rgba(0,0,0,.66),rgba(0,0,0,0))}
+.tname{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.tg{font:600 10px/14px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;padding:0 5px;border-radius:0;background:rgba(255,255,255,.16);color:#F2EFEC;flex:none;white-space:nowrap}
+.tg.br{background:rgba(255,90,0,.26);color:#FFE4D4}
+.twin{position:absolute;top:4px;right:4px;display:flex;gap:2px}
+.twin .hb{background:rgba(9,9,8,.68)}
+.hb{width:26px;height:26px;border-radius:0;display:flex;align-items:center;justify-content:center;color:#E5DFDA;font:700 10.5px/26px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;flex:none}
+.hb.w{width:30px}
+.hb.on{background:#FF5A00;color:#0A0500}
+.hb.red{background:#FF7A70;color:#1A0605}
+.hb.off{opacity:.3}
+.tbdg{position:absolute;left:8px;top:30px;display:flex;gap:4px}
+.bdg{display:flex;align-items:center;gap:4px;height:19px;padding:0 6px;border-radius:0;background:rgba(9,9,8,.84);font:600 11px/19px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;color:#F2EFEC;white-space:nowrap}
+.bdg.acc{background:#4A200A;color:#FFE4D4}.bdg.red{background:#FF7A70;color:#1A0605}.bdg.amb{background:rgba(237,170,59,.92);color:#161108}.bdg.gr{background:rgba(148,140,134,.9);color:#0C0B0A}
+.osd{position:absolute;right:8px;bottom:6px;font:600 10px/12px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;color:rgba(255,255,255,.86);white-space:nowrap}
+.hud{position:absolute;left:0;right:0;bottom:0;height:34px;display:flex;align-items:center;gap:8px;padding:0 5px 0 9px;background:rgba(9,9,8,.88);border-top:1px solid rgba(255,255,255,.08)}
+.hst{font:11px/14px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;color:#BEB7B1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
+.htools{display:flex;gap:1px;flex:none;margin-left:auto}
+.prob{position:absolute;left:0;top:0;right:0;bottom:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;padding:30px 14px 10px;text-align:center;background:#141210}
+.prob .ic{color:#BEB7B1}.prob.da .ic{color:#FF7A70}.prob.wa .ic{color:#EDAA3B}
+.prob b{font-size:12.5px;font-weight:600;color:#F7F5F3}
+.prob span{font-size:11.5px;line-height:15px;color:#BEB7B1;max-width:290px}
+.prob.glass{background:rgba(9,9,8,.68)}
+.vbtn{height:24px;padding:0 10px;border-radius:0;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.18);color:#F7F5F3;font-size:11.5px;line-height:22px;margin-top:4px;display:flex;align-items:center;gap:5px;white-space:nowrap}
+.temp{position:absolute;left:6px;top:6px;right:6px;bottom:6px;border:1px dashed #38322F;border-radius:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;color:#A39B95;text-align:center;padding:8px}
+.temp b{font-size:12px;color:#C4BCB6;font-weight:600}.temp span{font-size:11.5px}
+.temp.sel{border:2px dashed #FF5A00;color:#FFB68E}.temp.sel b{color:#FFE4D4}
+.tpad{background:#0E0C0B}
+.pad{position:absolute;bottom:42px;display:flex;gap:4px;padding:4px;border-radius:0;background:rgba(9,9,8,.86);border:1px solid rgba(255,255,255,.14)}
+.pad.r{right:8px}
+.pad3{display:grid;grid-template-columns:24px 24px 24px;grid-template-rows:24px 24px 24px}
+.pad3 div{border-radius:0;display:flex;align-items:center;justify-content:center;color:#E5DFDA;font:700 10.5px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace}
+.pad3 div.k{background:rgba(255,255,255,.08)}
+.zc{display:flex;flex-direction:column;justify-content:space-around;width:24px;border-left:1px solid rgba(255,255,255,.12);padding-left:4px;color:#E5DFDA}
+.plbl{position:absolute;top:-17px;left:2px;font:600 10px/12px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;letter-spacing:0.06em;text-transform:uppercase;color:#C4BCB6;white-space:nowrap}
+.syncbar{height:40px;flex:none;display:flex;align-items:center;gap:8px;padding:0 10px 0 12px;background:#241208;color:#FFE4D4;font-size:12.5px;border-bottom:1px solid #4A240E}
+.syncbar b{font-family:'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;color:#fff}
+.sbtn{height:26px;padding:0 9px;border-radius:0;background:rgba(255,255,255,.08);color:#fff;font-size:12px;display:flex;align-items:center;gap:5px;white-space:nowrap}
+.sbtn.live{background:#FF5A00;color:#0A0500;font-weight:600}
+.fbar{height:36px;flex:none;display:flex;align-items:center;gap:8px;padding:0 10px 0 12px;background:#161413;color:#E5DFDA;font-size:12.5px;border-bottom:1px solid #2E2926}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:30px;padding:0 11px;border-radius:0;border:1px solid var(--bd);background:var(--rs);font-size:12.5px;white-space:nowrap;color:var(--tx);flex:none}
+.btn.s{height:26px;padding:0 9px;font-size:12px}
+.btn.p{background:var(--ac);border-color:var(--ac);color:var(--onac);font-weight:600}
+.btn.g{background:transparent;border-color:transparent;color:var(--tx2)}
+.btn.d{background:var(--dfill);border-color:var(--dfill);color:#fff;font-weight:600}
+.btn.dt{background:transparent;border-color:transparent;color:var(--da)}
+.btn.off{opacity:.45}
+.btn.w{width:100%}
+.btn.lk{background:transparent;border-color:transparent;color:var(--ink);padding:0 4px}
+.inp{height:32px;padding:0 10px;border-radius:0;border:1px solid var(--bd);background:var(--bgd);display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--tx);min-width:0}
+.inp .ph{color:var(--mu)}
+.inp.foc{border-color:var(--ink);box-shadow:0 0 0 2px var(--acb)}
+.inp.err{border-color:var(--da)}
+.inp.fill{border-color:var(--ok);background:var(--okb)}
+.inp.dis{opacity:.5}
+.lbl{font-size:12px;line-height:16px;color:var(--tx2);font-weight:500;margin-bottom:5px}
+.hint{font-size:11.5px;line-height:15px;color:var(--mu);margin-top:4px;display:flex;gap:5px;align-items:center}
+.hint.da{color:var(--da)}.hint.ok{color:var(--ok)}.hint.wa{color:var(--wa)}
+.seg{display:inline-flex;padding:2px;border-radius:0;border:1px solid var(--bd2);background:var(--rs);gap:1px;flex:none}
+.seg div{height:26px;padding:0 10px;border-radius:0;font-size:12px;line-height:26px;color:var(--tx2);white-space:nowrap;display:flex;align-items:center;gap:5px}
+.seg div.on{background:var(--bgd);color:var(--tx);font-weight:600;border:1px solid var(--bd);line-height:24px}
+.seg div em{font-style:normal;font:11px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;color:var(--mu)}
+.pl{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border-radius:0;border:1px solid var(--bd2);font-size:11.5px;font-weight:600;white-space:nowrap;background:var(--rs);color:var(--tx2);flex:none}
+.pl.ok{background:var(--okb);border-color:transparent;color:var(--ok)}.pl.wa{background:var(--wab);border-color:transparent;color:var(--wa)}.pl.da{background:var(--dab);border-color:transparent;color:var(--da)}.pl.ac{background:var(--acb);border-color:transparent;color:var(--ink)}
+.chip{display:inline-flex;align-items:center;padding:1px 6px;border-radius:0;border:1px solid var(--bd);font-size:11px;line-height:15px;color:var(--tx2);white-space:nowrap}
+.chip.off{opacity:.4;text-decoration:line-through}
+.chip.on{background:var(--acb);border-color:var(--ac);color:var(--ink)}
+.note{display:flex;gap:9px;padding:9px 11px;border-radius:0;font-size:12px;line-height:17px;background:var(--rs);color:var(--tx2);border:1px dashed var(--bd)}
+.note .ic{margin-top:1px;color:var(--mu)}
+.note b{color:var(--tx)}
+.note.wa{background:var(--wab);border:1px solid rgba(237,170,59,.35)}.note.wa .ic{color:var(--wa)}
+.note.da{background:var(--dab);border:1px solid rgba(255,122,112,.35)}.note.da .ic{color:var(--da)}
+.note.ok{background:var(--okb);border:1px solid rgba(94,201,111,.35)}.note.ok .ic{color:var(--ok)}
+.note.ac{background:var(--acb);border:1px solid rgba(255,90,0,.35)}.note.ac .ic{color:var(--ink)}
+.sw{width:30px;height:18px;border-radius:0;background:var(--bd);position:relative;flex:none}
+.sw i{position:absolute;left:2px;top:2px;width:14px;height:14px;border-radius:0;background:#FDFCFB}
+.sw.on{background:var(--ac)}.sw.on i{left:14px;background:var(--onac)}
+.ck{width:16px;height:16px;border-radius:0;border:1.5px solid var(--bd);flex:none;display:flex;align-items:center;justify-content:center;color:var(--onac);background:var(--bgd)}
+.ck.on{background:var(--ac);border-color:var(--ac)}
+.ck.dis{opacity:.35}
+.card{background:var(--card);border:1px solid var(--bd2);border-radius:0}
+.ch{display:flex;align-items:center;gap:8px;padding:11px 12px;border-bottom:1px solid var(--bd2)}
+.ch h2,.h2{font-size:13.5px;line-height:18px;font-weight:600}
+.h1{font-size:18px;line-height:24px;font-weight:500;letter-spacing:-0.02em}
+.sub{font-size:11.5px;line-height:15px;color:var(--mu)}
+.tbl{display:flex;flex-direction:column}
+.tr{display:flex;align-items:center;gap:12px;min-height:40px;padding:0 12px;border-bottom:1px solid var(--bd2);font-size:12.5px}
+.tr.h{min-height:32px;font:600 10.5px/14px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;letter-spacing:0.06em;text-transform:uppercase;color:var(--mu)}
+.tr.grp{min-height:32px;background:var(--bg);color:var(--tx2);font-weight:600;font-size:12px}
+.tr.hl{background:var(--sel)}
+.tr:last-child{border-bottom:0}
+.scrim{position:absolute;left:0;top:0;right:0;bottom:0;background:var(--scrim)}
+.dlg{position:absolute;background:var(--card);border:1px solid var(--bd);border-radius:0;box-shadow:var(--sh);display:flex;flex-direction:column;overflow:hidden}
+.mh{display:flex;align-items:center;gap:10px;padding:13px 14px 12px 18px;border-bottom:1px solid var(--bd2)}
+.mh h2{font-size:15px;line-height:20px;font-weight:600}
+.mb{padding:16px 18px;display:flex;flex-direction:column;gap:12px}
+.mf{display:flex;align-items:center;gap:8px;padding:12px 18px;border-top:1px solid var(--bd2);margin-top:auto}
+.steps{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--mu);margin-left:auto;white-space:nowrap}
+.steps span{display:flex;align-items:center;gap:6px}
+.steps i{width:18px;height:18px;border-radius:0;border:1px solid var(--bd);display:flex;align-items:center;justify-content:center;font:600 10.5px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;font-style:normal}
+.steps .on{color:var(--tx);font-weight:600}.steps .on i{background:var(--ac);border-color:var(--ac);color:var(--onac)}
+.steps .dn i{background:var(--okb);border-color:transparent;color:var(--ok)}
+.frm{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.full{grid-column:1/3}
+.pop{position:absolute;background:var(--card);border:1px solid var(--bd);border-radius:0;box-shadow:var(--sh);overflow:hidden}
+.poph{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--bd2);font-weight:600}
+.mi{display:flex;align-items:center;gap:9px;height:32px;padding:0 9px;border-radius:0;font-size:12.5px;white-space:nowrap}
+.mi .ic{color:var(--mu)}.mi .r{margin-left:auto;color:var(--mu);font-size:11.5px}
+.mi.on{background:var(--hv)}
+.toasts{position:absolute;display:flex;flex-direction:column;gap:8px}
+.toast{width:300px;padding:9px 10px 9px 12px;border-radius:0;background:var(--card);border:1px solid var(--bd);box-shadow:var(--sh);font-size:12.5px;line-height:17px;color:var(--tx)}
+.toast.al{border-left:3px solid var(--da)}
+.toast .sm{color:var(--mu)}
+.attn{position:absolute;top:48px;right:0;bottom:0;width:412px;background:var(--bg);border-left:1px solid var(--bd);box-shadow:var(--sh);display:flex;flex-direction:column}
+.atc{border:1px solid var(--bd2);border-left:3px solid var(--da);border-radius:0;background:var(--card);padding:10px 12px 11px}
+.atc.wa{border-left-color:var(--wa)}
+.atc p{margin:7px 0 9px;font-size:12px;line-height:17px;color:var(--tx2)}
+.insp{position:absolute;top:48px;right:0;bottom:0;width:300px;background:var(--bg);border-left:1px solid var(--bd2);display:flex;flex-direction:column;overflow:hidden}
+.blk{padding:13px 14px;border-top:1px solid var(--bd2)}
+.blk:first-child{border-top:0}
+.ulab{font:600 10.5px/14px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;letter-spacing:0.06em;text-transform:uppercase;color:var(--mu);margin-bottom:9px}
+.agrid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px}
+.agrid div{height:52px;border-radius:0;background:var(--rs);border:1px solid var(--bd2);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;font-size:11.5px;color:var(--tx2)}
+.agrid div.on{background:var(--dab);color:var(--da);border-color:var(--da)}
+.agrid div.ac{background:var(--acb);color:var(--ink);border-color:var(--ac)}
+.wheel{width:124px;height:124px;border-radius:0;border:1px solid var(--bd);background:var(--rs);position:relative;flex:none}
+.wheel div{position:absolute;width:30px;height:30px;border-radius:0;display:flex;align-items:center;justify-content:center;color:var(--tx2)}
+.kv{display:flex;align-items:center;font-size:12px;line-height:22px}
+.kv span:first-child{flex:1;color:var(--mu)}
+.pb{flex:none;height:320px;background:var(--bg);color:var(--tx);border-top:1px solid var(--bd);display:flex;flex-direction:column}
+.pbh{display:flex;align-items:center;gap:8px;height:44px;padding:0 10px 0 12px;border-bottom:1px solid var(--bd2);flex:none}
+.camsw{display:flex;align-items:center;border:1px solid var(--bd);border-radius:0;height:30px}
+.camsw .nm{padding:0 8px;font-weight:600;display:flex;align-items:center;gap:6px;white-space:nowrap}
+.camsw .nm small{font-weight:400;color:var(--mu);font-size:11.5px}
+.pbm{flex:1;min-width:0;display:flex;flex-direction:column;padding:10px 12px 8px;gap:8px}
+.pbs{width:420px;flex:none;border-left:1px solid var(--bd2);display:flex;flex-direction:column}
+.thumbs{display:grid;grid-template-columns:repeat(8,1fr);gap:4px;height:70px;flex:none}
+.th{position:relative;border-radius:0;overflow:hidden;background:#11100F;border:1px solid transparent;color:#BEB7B1;font-size:10.5px;display:flex;align-items:center;justify-content:center}
+.th.cur{border-color:var(--ac)}
+.th.load{background:#1B1816}
+.th.gap{background:#100F0E;color:#8E857E;border:1px dashed #38322F}
+.th.fail{background:#17130E;color:#EDAA3B;border:1px dashed #4E3E22}
+.th time{position:absolute;left:4px;bottom:3px;font:600 10px/12px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;color:#fff}
+.kp{display:flex;align-items:center;gap:5px;height:22px;padding:0 8px;border-radius:0;border:1px solid var(--bd);font-size:11.5px;color:var(--mu);white-space:nowrap}
+.kp i{width:8px;height:8px;border-radius:0;background:var(--bd)}
+.kp.on{color:var(--tx);background:var(--rs)}
+.tl{position:relative;height:70px;flex:none;border-radius:0;background:var(--bgd);border:1px solid var(--bd2);overflow:hidden}
+.tls{position:absolute;border-radius:0}
+.tlk{position:absolute;top:0;bottom:0;width:1px;background:var(--bd2)}
+.tlk span{position:absolute;bottom:2px;left:4px;font:10px/12px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;color:var(--mu);white-space:nowrap}
+.tlhead{position:absolute;top:0;bottom:0;width:2px;background:var(--ac)}
+.tlhv{position:absolute;top:0;bottom:0;width:1px;background:var(--mu)}
+.tlhv span{position:absolute;top:3px;left:5px;font:600 10.5px/14px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;background:var(--rs);border:1px solid var(--bd);border-radius:0;padding:0 4px;white-space:nowrap;color:var(--tx)}
+.pbsec{padding:10px 12px;border-bottom:1px solid var(--bd2)}
+.rec{display:flex;align-items:center;gap:8px;height:29px;padding:0 6px 0 12px;font-size:12px;border-bottom:1px solid var(--bd2);white-space:nowrap}
+.rec i{width:8px;height:8px;border-radius:0;flex:none}
+.prog{padding:8px 10px;border-radius:0;background:var(--acb);border:1px solid rgba(255,90,0,.35);font-size:12px}
+.prog.dn{background:var(--okb);border-color:rgba(94,201,111,.35)}
+.pbar{height:4px;border-radius:0;background:var(--bd);overflow:hidden;margin-top:6px}.pbar i{display:block;height:4px;background:var(--ac)}
+.cal{display:grid;grid-template-columns:repeat(7,1fr);gap:2px}
+.cal span{font-size:10.5px;color:var(--mu);text-align:center;line-height:20px}
+.cal div{height:30px;border-radius:0;font:12px/30px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;text-align:center;position:relative;color:var(--tx)}
+.cal div.dis{color:var(--mu);opacity:.45}
+.cal div.td{border:1px solid var(--bd);line-height:28px}
+.cal div.on{background:var(--ac);color:var(--onac);font-weight:600}
+.cal div i{position:absolute;left:50%;bottom:3px;width:4px;height:4px;margin-left:-2px;border-radius:0;background:#5C7085}
+.brand{border:1px solid var(--bd2);border-radius:0;padding:12px;background:var(--bg)}
+.modeb{display:flex;align-items:center;gap:8px;height:34px;padding:0 10px;border-radius:0;border:1px solid var(--bd);background:var(--card);font-size:12.5px;white-space:nowrap}
+.modeb .ic{color:var(--mu)}.modeb small{margin-left:auto;color:var(--mu);font-size:11px}
+.modeb.on{border-color:var(--ac);background:var(--acb)}
+.scan{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:0;border:1px solid var(--bd2);font-size:12.5px;background:var(--bg)}
+.scan.off{opacity:.55}
+.lab{background:#F2F0EE;color:#11100F;border-radius:0;padding:7px 9px;font:10.5px/15px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;display:flex;gap:9px;align-items:center}
+.kvg{display:grid;grid-template-columns:130px 1fr;gap:7px 12px;font-size:12.5px;line-height:18px}
+.kvg .k{color:var(--mu)}
+.ttabs{display:flex;gap:2px;border-bottom:1px solid var(--bd2)}
+.ttabs div{padding:7px 10px;font-size:12.5px;color:var(--tx2);border-bottom:2px solid transparent}
+.ttabs div.on{color:var(--tx);font-weight:600;border-bottom-color:var(--ac)}
+.hash{font:11px/17px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;color:var(--tx2);background:var(--bg);padding:9px 12px;border-radius:0;border:1px solid var(--bd2)}
+.pal{position:absolute;left:410px;top:110px;width:620px;background:var(--card);border:1px solid var(--bd);border-radius:0;box-shadow:var(--sh);overflow:hidden}
+.pali{display:flex;align-items:center;gap:10px;padding:0 14px;height:48px;border-bottom:1px solid var(--bd2);color:var(--mu);font-size:15px}
+.pi{display:flex;align-items:center;gap:10px;height:36px;padding:0 10px;border-radius:0;font-size:13px;white-space:nowrap}
+.pi.on{background:var(--acb);border-left:2px solid var(--ac)}
+.pi .ic{color:var(--mu)}
+.pi small{color:var(--mu);font-size:12px;overflow:hidden;text-overflow:ellipsis}
+.pi .ty{margin-left:auto;font-size:11px;color:var(--mu);flex:none}
+.tip{position:absolute;background:#FDFCFB;color:#121110;border:1px solid #C9C1BA;font:500 11.5px/15px 'Geist',Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;padding:5px 8px;border-radius:0;box-shadow:0 4px 14px rgba(0,0,0,.35);white-space:nowrap}
+.f.lt .tip{background:#1D1A18;color:#FDFCFB;border:1px solid #3D3734}
+.authbg{position:absolute;left:0;top:0;right:0;bottom:0;background:var(--bg);display:flex;align-items:center;justify-content:center}
+.acard{width:440px;background:var(--card);border:1px solid var(--bd);border-radius:0;padding:28px;display:flex;flex-direction:column;gap:16px;box-shadow:var(--sh)}
+.astage{position:absolute;left:0;top:0;right:0;bottom:0;background:var(--bg);display:flex;flex-direction:column;overflow:hidden}
+.abar{height:44px;background:var(--bgd);border-bottom:1px solid var(--bd2);display:flex;align-items:center;gap:10px;padding:0 22px;flex:none}
+.abody{flex:1;min-height:0;display:flex}
+.aleft{width:548px;flex:none;padding:34px 46px 26px;display:flex;flex-direction:column;gap:14px;border-right:1px solid var(--bd2);background:var(--bg)}
+.aright{flex:1;min-width:0;position:relative;background:var(--bgd);padding:30px 38px;display:flex;flex-direction:column;gap:16px;overflow:hidden}
+.atitle{font:400 26px/32px 'Geist',Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;letter-spacing:-0.025em;color:var(--tx)}
+.atabs{display:flex;gap:18px;border-bottom:1px solid var(--bd2);flex:none}
+.atab{padding:0 2px 9px;margin-bottom:-1px;font:500 12.5px/16px 'Geist',Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;color:var(--mu);border-bottom:2px solid transparent;display:flex;align-items:center;gap:6px;white-space:nowrap}
+.atab.on{color:var(--tx);font-weight:600;border-bottom-color:var(--ac)}
+.snode{padding:9px 12px;border:1px solid var(--bd);background:var(--card);display:flex;align-items:center;gap:8px;font:600 10.5px/14px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;letter-spacing:0.05em;text-transform:uppercase;color:var(--tx2);white-space:nowrap}
+.snode.on{border-color:var(--ac);background:var(--acb);color:var(--tx)}
+.snode.ok{border-color:rgba(94,201,111,.45);background:var(--okb);color:var(--ok)}
+.sline{flex:1;height:1px;border-top:1px dashed var(--bd);min-width:16px}
+.opgrid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.optile{padding:9px 10px;border:1px solid var(--bd2);background:var(--card);display:flex;align-items:center;gap:9px;min-width:0}
+.optile.on{border-color:var(--bd);border-left:2px solid var(--ac);background:var(--sel);padding-left:9px}
+.aart{flex:1;min-height:0;position:relative;border:1px solid var(--bd);background:#0C0B0A;overflow:hidden;display:flex;align-items:center;justify-content:center}
+.ahud{flex:none;padding:10px 14px;background:var(--card);border:1px solid var(--bd);border-left:2px solid var(--ac);display:flex;align-items:center;gap:12px}
+.doc{position:absolute;left:0;top:0;right:0;bottom:0;padding:32px 40px;background:var(--bg);display:flex;flex-direction:column;gap:16px}
+.doc>*{flex:none}
+.dtitle{font:500 23px/29px 'Geist',Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;letter-spacing:-0.02em;color:var(--tx)}
+.dsub{font-size:13px;line-height:19px;color:var(--mu)}
+.fcard{position:absolute;background:var(--card);border:1px solid var(--bd);border-radius:0;padding:12px 12px 10px;display:flex;flex-direction:column;gap:7px}
+.fk{font:600 10.5px/14px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;letter-spacing:0.06em;text-transform:uppercase;color:var(--ink)}
+.st{display:flex;align-items:center;gap:6px;font-size:11.5px;line-height:15px;color:var(--tx2)}
+.st b{font-weight:600;color:var(--tx);font-family:'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;font-size:11px;background:var(--rs);border:1px solid var(--bd2);border-radius:0;padding:1px 5px;white-space:nowrap}
+.st .ar{color:var(--mu);flex:none}
+.mx{display:flex;flex-direction:column;border:1px solid var(--bd2);border-radius:0;overflow:hidden;background:var(--card)}
+.mxr{display:flex;align-items:center;min-height:30px;border-bottom:1px solid var(--bd2);font-size:12px}
+.mxr:last-child{border-bottom:0}
+.mxr.h{background:var(--rs);font:600 10px/13px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;letter-spacing:0.03em;text-transform:uppercase;color:var(--tx2)}
+.mxr div{padding:0 8px;white-space:nowrap}
+.yes{color:var(--ok);font-weight:600}.no{color:var(--mu)}
+.swc{height:56px;border-radius:0;border:1px solid var(--bd2)}
+.spec{position:absolute;font:600 10.5px/13px 'Geist Mono','JetBrains Mono',Menlo,ui-monospace,monospace;color:var(--ink);white-space:nowrap}
+.specl{position:absolute;border-top:1px dashed var(--ink)}
+
+body{padding:0;gap:0}</style></head><body><div class="f" data-page="02 · First-Time Setup & Daily Sign-In" data-name="02.5 · OS Keyring Unavailable Guard"><div class="rail"><div class="logo"><svg width="26" height="26" viewBox="0 0 26 26" fill="none"><rect x="1" y="1" width="24" height="24" rx="0" stroke="currentColor" stroke-width="1.6"/><rect x="7.5" y="7.5" width="11" height="11" rx="0" stroke="currentColor" stroke-width="1.6"/><rect x="11" y="11" width="4" height="4" rx="0" fill="#FF5A00"/></svg></div><div class="rb"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/> <rect x="2" y="6" width="14" height="12" rx="2"/></svg></div><div class="rb"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10.268 21a2 2 0 0 0 3.464 0"/> <path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/></svg></div><div class="rb on"><span class="rbi"></span><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/> <rect width="20" height="8" x="2" y="14" rx="2" ry="2"/> <line x1="6" x2="6.01" y1="6" y2="6"/> <line x1="6" x2="6.01" y1="18" y2="18"/></svg><span class="rbn">5</span></div><div class="rb"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/> <path d="M16 3.128a4 4 0 0 1 0 7.744"/> <path d="M22 21v-2a4 4 0 0 0-3-3.87"/> <circle cx="9" cy="7" r="4"/></svg></div><div class="rb"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M15 12h-5"/> <path d="M15 8h-5"/> <path d="M19 17V5a2 2 0 0 0-2-2H4"/> <path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"/></svg></div><div class="sp"></div><div class="rb"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/></svg></div><div class="rb"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 17H5"/> <path d="M19 7h-9"/> <circle cx="17" cy="17" r="3"/> <circle cx="7" cy="7" r="3"/></svg></div><div class="ver">0.2.0</div></div><div class="bar"><div class="pttl">Devices &amp; fleet health</div><div class="sp"></div><div class="kpill"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/> <path d="M12 9v4"/> <path d="M12 17h.01"/></svg>Passwords can't be saved</div><div class="pulse att"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg><span><b class="mono">62</b> cams · <b class="mono">5/10</b> OK · <b class="mono">5</b> attention</span><svg class="ic mu" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></div><div class="apill"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10.268 21a2 2 0 0 0 3.464 0"/> <path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/></svg><span class="wd"></span>Alarms · 2 NVR</div><div class="jump"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg><span class="kbd">⌘K</span></div><div class="ib"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg></div><div class="av">DP</div></div><div class="page"><div class="row g10"><div class="card" style="flex:1;padding:11px 14px"><div class="sub">Cameras</div><div class="row g8" style="margin-top:3px"><span class="mono" style="font-size:20px;line-height:26px;font-weight:600">62</span><span class="sub">50 live · 12 dark</span></div></div><div class="card" style="flex:1;padding:11px 14px"><div class="sub">Devices</div><div class="row g8" style="margin-top:3px"><span class="mono" style="font-size:20px;line-height:26px;font-weight:600">10</span><span class="sub">5 OK · 5 need you</span></div></div><div class="card" style="flex:1;padding:11px 14px"><div class="sub">Sites</div><div class="row g8" style="margin-top:3px"><span class="mono" style="font-size:20px;line-height:26px;font-weight:600">5</span><span class="sub">Kantor Pusat has 33 cams</span></div></div><div class="card" style="flex:1;padding:11px 14px"><div class="sub">Alarm watch</div><div class="row g8" style="margin-top:3px"><span class="mono" style="font-size:20px;line-height:26px;font-weight:600">2 / 3</span><span class="sub">recorders · Gudang Patrol locked</span></div></div></div><div class="row g8"><div class="seg"><div class="on">All <em>10</em></div><div class="">Needs attention <em>5</em></div><div class="">Healthy <em>5</em></div></div><div class="srch" style="width:240px"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>Filter by name, address, serial</div><span class="sp"></span><div class="btn "><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/> <path d="M21 3v5h-5"/> <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/> <path d="M8 16H3v5"/></svg>Check all (10)</div><div class="btn "><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg>Import SmartPSS XML</div><div class="btn p"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/> <path d="M12 5v14"/></svg>Add device</div></div><div class="card tbl" style="flex:1;min-height:0;overflow:hidden"><div class="tr h" style="display:grid;grid-template-columns:28px 1.6fr 1.1fr 1.2fr 0.6fr 1.3fr 1.5fr 112px;gap:10px;align-items:center"><div class="ck"></div><span>Device</span><span>Connection</span><span>Address</span><span>Cams</span><span>Capabilities</span><span>Status</span><span></span></div><div class="tr grp"><svg class="ic mu" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/><path d="M10 6h4"/><path d="M10 10h4"/><path d="M10 14h4"/><path d="M10 18h4"/></svg>Kantor Pusat<span class="sub" style="font-weight:400">33 cameras · 3 devices</span></div><div class="tr" style="display:grid;grid-template-columns:28px 1.6fr 1.1fr 1.2fr 0.6fr 1.3fr 1.5fr 112px;gap:10px;align-items:center"><div class="ck"></div><div class="col"><b class="el">NVR Gedung A</b><span class="sub el">DS-7632NXI-K2 · V4.62.210</span></div><span class="t2 el">Hikvision Local</span><span class="mono sm t2 el">192.168.1.64</span><span class="mono">20</span><div class="row g4"><span class="chip">Rec</span><span class="chip">PTZ</span><span class="chip">Talk</span><span class="chip">Alarms</span></div><span class="row g6"><span class="dot dok s"></span><span class="t2">Online · 4 ms</span></span><div class="row" style="justify-content:flex-end"><div class="btn s g">Open</div></div></div><div class="tr" style="display:grid;grid-template-columns:28px 1.6fr 1.1fr 1.2fr 0.6fr 1.3fr 1.5fr 112px;gap:10px;align-items:center"><div class="ck"></div><div class="col"><b class="el">NVR Parkir Timur</b><span class="sub el">DHI-NVR4216-4KS2 · V4.002.10</span></div><span class="t2 el">Dahua Local</span><span class="mono sm t2 el">192.168.1.108</span><span class="mono">12</span><div class="row g4"><span class="chip">Rec</span><span class="chip">PTZ</span><span class="chip">Talk</span><span class="chip">Alarms</span></div><span class="row g6"><span class="dot dok s"></span><span class="t2">Online · 6 ms</span></span><div class="row" style="justify-content:flex-end"><div class="btn s g">Open</div></div></div><div class="tr" style="display:grid;grid-template-columns:28px 1.6fr 1.1fr 1.2fr 0.6fr 1.3fr 1.5fr 112px;gap:10px;align-items:center"><div class="ck"></div><div class="col"><b class="el">Hik-Connect Gerbang Barat</b><span class="sub el">DS-2CD2143G2-I · V5.7.12</span></div><span class="t2 el">Hik-Connect</span><span class="mono sm t2 el">Hik-Connect cloud</span><span class="mono">1</span><div class="row g4"><span class="chip off">Rec</span><span class="chip off">PTZ</span><span class="chip off">Talk</span><span class="chip off">Alarms</span></div><span class="row g6"><span class="dot dok s"></span><span class="t2">Online · 210 ms</span></span><div class="row" style="justify-content:flex-end"><div class="btn s g">Open</div></div></div><div class="tr grp"><svg class="ic mu" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/><path d="M10 6h4"/><path d="M10 10h4"/><path d="M10 14h4"/><path d="M10 18h4"/></svg>Cabang Kroya<span class="sub" style="font-weight:400">8 cameras · 1 device</span></div><div class="tr" style="display:grid;grid-template-columns:28px 1.6fr 1.1fr 1.2fr 0.6fr 1.3fr 1.5fr 112px;gap:10px;align-items:center"><div class="ck"></div><div class="col"><b class="el">CS KROYA</b><span class="sub el">DH-XVR1A08 · V4.001.13</span></div><span class="t2 el">Dahua P2P</span><span class="mono sm t2 el">P2P Direct</span><span class="mono">8</span><div class="row g4"><span class="chip">Rec</span><span class="chip">PTZ</span><span class="chip off">Talk</span><span class="chip off">Alarms</span></div><span class="row g6"><span class="dot dok s"></span><span class="t2">Online · 46 ms</span></span><div class="row" style="justify-content:flex-end"><div class="btn s g">Open</div></div></div><div class="tr grp"><svg class="ic mu" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/><path d="M10 6h4"/><path d="M10 10h4"/><path d="M10 14h4"/><path d="M10 18h4"/></svg>Cabang Babakan<span class="sub" style="font-weight:400">6 cameras · 1 device</span></div><div class="tr" style="display:grid;grid-template-columns:28px 1.6fr 1.1fr 1.2fr 0.6fr 1.3fr 1.5fr 112px;gap:10px;align-items:center"><div class="ck"></div><div class="col"><b class="el">CS BABAKAN</b><span class="sub el">DH-XVR1B10 · V4.001.11</span></div><span class="t2 el">Dahua P2P</span><span class="mono sm t2 el">P2P</span><span class="mono">6</span><div class="row g4"><span class="chip">Rec</span><span class="chip">PTZ</span><span class="chip off">Talk</span><span class="chip off">Alarms</span></div><span class="row g6"><span class="dot dda s"></span><span class="da">Offline</span></span><div class="row" style="justify-content:flex-end"><div class="btn s">Check</div></div></div><div class="tr grp"><svg class="ic mu" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/><path d="M10 6h4"/><path d="M10 10h4"/><path d="M10 14h4"/><path d="M10 18h4"/></svg>Cabang Patrol<span class="sub" style="font-weight:400">12 cameras · 2 devices</span></div><div class="tr" style="display:grid;grid-template-columns:28px 1.6fr 1.1fr 1.2fr 0.6fr 1.3fr 1.5fr 112px;gap:10px;align-items:center"><div class="ck"></div><div class="col"><b class="el">CS PATROL</b><span class="sub el">DH-XVR1A08 · V4.001.13</span></div><span class="t2 el">Dahua P2P</span><span class="mono sm t2 el">P2P Relay</span><span class="mono">8</span><div class="row g4"><span class="chip">Rec</span><span class="chip">PTZ</span><span class="chip off">Talk</span><span class="chip off">Alarms</span></div><span class="row g6"><span class="dot dwa s"></span><span class="wa">Relay · slow</span></span><div class="row" style="justify-content:flex-end"><div class="btn s">Retry direct</div></div></div><div class="tr" style="display:grid;grid-template-columns:28px 1.6fr 1.1fr 1.2fr 0.6fr 1.3fr 1.5fr 112px;gap:10px;align-items:center"><div class="ck"></div><div class="col"><b class="el">NVR Gudang Patrol</b><span class="sub el">DS-7608NXI-K1 · V4.61.025</span></div><span class="t2 el">Hikvision Local</span><span class="mono sm t2 el">10.20.4.15</span><span class="mono">4</span><div class="row g4"><span class="chip">Rec</span><span class="chip">PTZ</span><span class="chip">Talk</span><span class="chip">Alarms</span></div><span class="row g6"><span class="dot dda s"></span><span class="da">Locked 18m</span></span><div class="row" style="justify-content:flex-end"><div class="btn s off"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2h4"/><path d="M12 14l3-3"/><circle cx="12" cy="14" r="8"/></svg>17:46</div></div></div><div class="tr grp"><svg class="ic mu" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/><path d="M10 6h4"/><path d="M10 10h4"/><path d="M10 14h4"/><path d="M10 18h4"/></svg>Gudang Tuparev<span class="sub" style="font-weight:400">3 cameras · 3 devices</span></div><div class="tr" style="display:grid;grid-template-columns:28px 1.6fr 1.1fr 1.2fr 0.6fr 1.3fr 1.5fr 112px;gap:10px;align-items:center"><div class="ck"></div><div class="col"><b class="el">Imou Gang Belakang</b><span class="sub el">IPC-S42FP (Ranger) · V2.840.0</span></div><span class="t2 el">Imou</span><span class="mono sm t2 el">P2P Direct</span><span class="mono">1</span><div class="row g4"><span class="chip off">Rec</span><span class="chip">PTZ</span><span class="chip">Talk</span><span class="chip off">Alarms</span></div><span class="row g6"><span class="dot dok s"></span><span class="t2">Online · 62 ms</span></span><div class="row" style="justify-content:flex-end"><div class="btn s g">Open</div></div></div><div class="tr" style="display:grid;grid-template-columns:28px 1.6fr 1.1fr 1.2fr 0.6fr 1.3fr 1.5fr 112px;gap:10px;align-items:center"><div class="ck"></div><div class="col"><b class="el">Imou Gang Depan</b><span class="sub el">IPC-S42FP (Ranger) · V2.840.0</span></div><span class="t2 el">Imou</span><span class="mono sm t2 el">P2P</span><span class="mono">1</span><div class="row g4"><span class="chip off">Rec</span><span class="chip">PTZ</span><span class="chip">Talk</span><span class="chip off">Alarms</span></div><span class="row g6"><span class="dot dda s"></span><span class="da">No password</span></span><div class="row" style="justify-content:flex-end"><div class="btn s p">Add password</div></div></div><div class="tr" style="display:grid;grid-template-columns:28px 1.6fr 1.1fr 1.2fr 0.6fr 1.3fr 1.5fr 112px;gap:10px;align-items:center"><div class="ck"></div><div class="col"><b class="el">EZVIZ Pintu Gudang</b><span class="sub el">CS-C3TN · V5.3.8</span></div><span class="t2 el">EZVIZ Local</span><span class="mono sm t2 el">192.168.88.42</span><span class="mono">1</span><div class="row g4"><span class="chip off">Rec</span><span class="chip off">PTZ</span><span class="chip off">Talk</span><span class="chip off">Alarms</span></div><span class="row g6"><span class="dot dda s"></span><span class="da">Wrong code</span></span><div class="row" style="justify-content:flex-end"><div class="btn s p">Fix code</div></div></div></div></div><div class="scrim"></div><div class="dlg" style="left:74px;top:178px;width:816px;height:496px"><div class="mh"><svg class="ic mu" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/> <rect width="20" height="8" x="2" y="14" rx="2" ry="2"/> <line x1="6" x2="6.01" y1="6" y2="6"/> <line x1="6" x2="6.01" y1="18" y2="18"/></svg><h2>Add device · Hikvision Local</h2><div class="steps"><span class="dn"><i><svg class="ic" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg></i>Brand</span><svg class="ic" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg><span class="on"><i>2</i>Connect</span><svg class="ic" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg><span class=""><i>3</i>Review</span></div><div class="ib"><svg class="ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/> <path d="m6 6 12 12"/></svg></div></div><div class="row" style="flex:1;min-height:0;align-items:stretch"><div class="col g12" style="flex:1;padding:18px 20px"><div><div class="lbl">Address</div><div class="row g6"><div class="inp fx "><span class="mono fx el">192.168.1.71</span></div></div></div><div class="frm"><div><div class="lbl">Username</div><div class="row g6"><div class="inp fx "><span class="fx el">admin</span></div></div></div><div><div class="lbl">Password</div><div class="row g6"><div class="inp fx "><span class="fx el">••••••••••</span><svg class="ic mu" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/> <circle cx="12" cy="12" r="3"/></svg></div></div></div></div><div class="row g8" style="align-items:flex-start;opacity:.5"><div class="ck" style="margin-top:1px"></div><div class="col"><div>Save the password on this computer</div><div class="sub" style="margin-top:2px">Unavailable: no OS keyring daemon is running</div></div></div><div class="sp"></div><div class="note wa"><svg class="ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/> <path d="M12 9v4"/> <path d="M12 17h.01"/></svg><div class="fx"><b>Stays connected while running</b><br>Live connects now using session memory only.</div></div></div><div class="col g10" style="width:312px;background:var(--bg);border-left:1px solid var(--bd2);padding:16px 18px"><div class="fk">SESSION IMPACT · NO KEYRING</div><div style="padding:9px 10px;border:1px solid var(--bd2);background:var(--card)"><div class="row g6"><span class="fk">01 · THIS SESSION</span><span class="sp"></span><span class="mono xs ok">RAM ONLY</span></div><div class="xs t2" style="margin-top:4px;line-height:15px">Live view, PTZ and playback work normally until you quit Unified VMS.</div></div><div style="padding:9px 10px;border:1px solid var(--bd2);background:var(--card)"><div class="row g6"><span class="fk">02 · AFTER RESTART</span><span class="sp"></span><span class="mono xs wa">PROMPTED</span></div><div class="xs t2" style="margin-top:4px;line-height:15px">Tile shows No password saved and asks you to sign the device back in.</div></div><div style="padding:9px 10px;border:1px solid var(--bd2);background:var(--card)"><div class="row g6"><span class="fk">03 · ONCE UNLOCKED</span><span class="sp"></span><span class="mono xs ink">PERSISTS</span></div><div class="xs t2" style="margin-top:4px;line-height:15px">Future saves write straight to your OS keychain with no manual export.</div></div></div></div><div class="mf"><div class="btn g">Back</div><span class="sp"></span><div class="btn p"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/> <path d="m12 5 7 7-7 7"/></svg>Connect without saving</div></div></div><div class="pop" style="left:930px;top:56px;width:440px;"><div class="poph"><svg class="ic wa" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/> <circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg>OS keyring is locked<span class="sp"></span><span class="pl wa">Secret Service</span></div><div class="col g12" style="padding:14px 16px"><div class="t2 sm">Unified VMS never stores camera passwords in plaintext config files. Unlock your keyring daemon to persist credentials.</div><div class="row g8 sm" style="padding:7px 9px;background:var(--bg);border:1px solid var(--bd2)"><span class="slot">1</span><span class="fx">Install GNOME Keyring or KWallet</span></div><div class="row g8 sm" style="padding:7px 9px;background:var(--bg);border:1px solid var(--bd2)"><span class="slot">2</span><span class="fx">Unlock it at sign-in (or set an empty login keyring)</span></div><div class="row g8 sm" style="padding:7px 9px;background:var(--bg);border:1px solid var(--bd2)"><span class="slot">3</span><span class="fx">Press Retry below · no app restart needed</span></div><div class="row g8"><div class="btn s p fx"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/> <path d="M21 3v5h-5"/> <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/> <path d="M8 16H3v5"/></svg>Retry keyring</div><div class="btn s"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/> <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>Copy diagnostics</div></div></div></div></div></body></html>

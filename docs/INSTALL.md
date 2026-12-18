@@ -2,7 +2,7 @@
 
 | Platform | Download | Setup |
 | --- | --- | --- |
-| Windows 10/11 x86_64 | `unified-vms-*-windows-x86_64.zip` | Unzip, run `bin\unified-vms.exe`. GStreamer is included. |
+| Windows 10/11 x86_64 | `unified-vms-*-windows-x86_64-setup.exe` | Run the installer (installs to `%LOCALAPPDATA%\Programs\Unified VMS` with Start Menu shortcut, bundled GStreamer, and 1-click **Update & Restart**; a portable `unified-vms-*-windows-x86_64.zip` is also published). |
 | macOS 11+ (Apple Silicon and Intel) | `unified-vms-*-macos-universal.dmg` | Open the .dmg and drag Unified VMS onto Applications. GStreamer is included. |
 | Linux x86_64 (glibc 2.35+) | `unified-vms-*-linux-x86_64.tar.gz` | Install GStreamer base/good/bad/libav plugins, `libxkbcommon-x11`, a Vulkan driver and GNOME Keyring or KWallet (see `README.txt`), then run `./unified-vms`. |
 

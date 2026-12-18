@@ -13,7 +13,7 @@ use vms_storage::AuditEvent;
 
 use crate::device_rules::Refusals;
 use crate::dialog::Dialog;
-use crate::location_rules::{ActiveView, SidebarTab};
+use crate::location_rules::{ActiveView, DrawerTab};
 use crate::login::LoginForm;
 use crate::organize::ChannelEditor;
 use crate::setup_transfer::SetupChecks;
@@ -21,18 +21,20 @@ use crate::text_input::TextInput;
 use crate::theme::*;
 use crate::tile::Tile;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Login,
     Main,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Live,
+    Events,
+    Fleet,
     Users,
     Audit,
-    Events,
+    Settings,
 }
 
 /// A sidebar row that shows its actions without hover.
@@ -116,7 +118,14 @@ impl RecState {
         self.spans.clear();
         self.note = None;
         self.busy = false;
+        self.again = false;
         self.search = 0;
+        self.channel = None;
+        self.range = None;
+        self.mark = None;
+        self.position = None;
+        self.ticked = None;
+        self.picking = false;
         self.drop_thumbs();
     }
 
@@ -136,8 +145,12 @@ pub struct Perms {
     pub manage_device: bool,
     pub manage_users: bool,
     pub view_audit: bool,
+    /// Cameras whose recordings the user may search or play.
+    pub view_recording: HashSet<ChannelId>,
     /// Cameras whose recordings the user may export.
     pub export: HashSet<ChannelId>,
+    /// Cameras the user may take snapshots on.
+    pub snapshot: HashSet<ChannelId>,
     /// Cameras the user may move (PTZ).
     pub ptz: HashSet<ChannelId>,
 }
@@ -167,7 +180,12 @@ pub struct Root {
     pub active_view: ActiveView,
     /// Remembers the ad-hoc Free grid while viewing a Location or Saved Layout tab.
     pub free_view: Option<(GridSize, Vec<Option<ChannelId>>)>,
-    pub sidebar_tab: SidebarTab,
+    pub drawer_open: bool,
+    pub drawer_tab: DrawerTab,
+    pub inspector_open: bool,
+    pub attention_open: bool,
+    pub maximized_tile: Option<usize>,
+    pub account_menu_open: bool,
     pub collapsed_devices: HashSet<DeviceId>,
     pub collapsed_groups: HashSet<GroupId>,
     pub selected_row: Option<SidebarRow>,
@@ -187,6 +205,8 @@ pub struct Root {
     pub pending_restore: bool,
     /// The open dialog, drawn over everything else.
     pub dialog: Option<Dialog>,
+    /// Focus of the main workspace container so `⌘K`, `?`, and `Esc` dispatch reliably.
+    pub workspace_focus: FocusHandle,
     /// Focus of the dialog card itself, for dialogs (or steps) without fields.
     pub dialog_focus: FocusHandle,
     /// Where focus was before the dialog opened; restored when it closes.
@@ -229,6 +249,9 @@ pub struct Root {
     pub talk: Option<(vms_domain::ChannelId, Arc<std::sync::atomic::AtomicBool>)>,
     /// The tile whose PTZ pad is open.
     pub ptz_tile: Option<usize>,
+    pub palette: crate::palette::PaletteState,
+    pub fleet_ui: crate::fleet::FleetState,
+    pub audit_ui: crate::audit_ui::AuditState,
     pub update: crate::update_ui::UpdateManager,
 }
 
@@ -334,23 +357,19 @@ impl Root {
             selected: 0,
             active_view: ActiveView::Free,
             free_view: None,
-            sidebar_tab: SidebarTab::Devices,
+            drawer_open: true,
+            drawer_tab: DrawerTab::Sites,
+            inspector_open: false,
+            attention_open: false,
+            maximized_tile: None,
+            account_menu_open: false,
             collapsed_devices: HashSet::new(),
             collapsed_groups: HashSet::new(),
             selected_row: None,
             rec: RecState::new(),
             page: Page::Live,
             show_recordings: false,
-            admin: crate::users::UserAdmin {
-                users: Vec::new(),
-                edit: None,
-                new_name: input(cx, "username", false, ""),
-                new_display: input(cx, "display name", false, ""),
-                new_pass: input(cx, "password", true, ""),
-                new_role: vms_domain::Role::Operator,
-                new_grants: Vec::new(),
-                creating: false,
-            },
+            admin: crate::users::UserAdmin::new(cx),
             audit: Vec::new(),
             groups: Vec::new(),
             layouts: Vec::new(),
@@ -361,6 +380,7 @@ impl Root {
             editor: None,
             pending_restore: false,
             dialog: None,
+            workspace_focus: cx.focus_handle(),
             dialog_focus: cx.focus_handle(),
             dialog_prev_focus: None,
             secrets_ok: true,
@@ -379,6 +399,9 @@ impl Root {
             found: crate::device_tools::FoundDevices::default(),
             events: crate::events::EventsState::new(),
             alarms: crate::alarms::LiveAlarms::new(),
+            palette: crate::palette::PaletteState::new(cx),
+            fleet_ui: crate::fleet::FleetState::new(cx),
+            audit_ui: crate::audit_ui::AuditState::new(cx),
             update: crate::update_ui::UpdateManager::new(),
             app,
         };
@@ -441,10 +464,38 @@ impl Root {
                     }
                 }
                 self.reload_organize();
+                if self
+                    .events
+                    .site
+                    .as_ref()
+                    .is_some_and(|sid| !self.sites.iter().any(|s| &s.id == sid))
+                {
+                    self.events.site = None;
+                }
+                if self
+                    .fleet_ui
+                    .site
+                    .as_ref()
+                    .is_some_and(|sid| !self.sites.iter().any(|s| &s.id == sid))
+                {
+                    self.fleet_ui.site = None;
+                }
             }
             Err(e) => self.set_status(format!("Failed to load catalog: {e}"), true),
         }
         self.refresh_perms();
+        self.sync_alarm_watchers();
+        if self.page == Page::Audit
+            && self.perms.view_audit
+            && let Ok(events) = self.app.audit_events(300)
+        {
+            let prev_seq = self.audit.first().map(|e| e.seq);
+            let next_seq = events.first().map(|e| e.seq);
+            self.audit = events;
+            if prev_seq != next_seq {
+                self.audit_ui.chain = crate::audit_ui::ChainStatus::Unchecked;
+            }
+        }
     }
 
     /// Reads the permission flags the controls depend on (see [`Perms`]).
@@ -454,11 +505,25 @@ impl Root {
             manage_device: app.can(Action::ManageDevice),
             manage_users: app.can(Action::ManageUsers),
             view_audit: app.can(Action::ViewAudit),
+            view_recording: self
+                .channels
+                .values()
+                .flatten()
+                .filter(|c| app.can_on_channel(&c.id, Action::ViewRecording))
+                .map(|c| c.id.clone())
+                .collect(),
             export: self
                 .channels
                 .values()
                 .flatten()
                 .filter(|c| app.can_on_channel(&c.id, Action::Export))
+                .map(|c| c.id.clone())
+                .collect(),
+            snapshot: self
+                .channels
+                .values()
+                .flatten()
+                .filter(|c| app.can_on_channel(&c.id, Action::Snapshot))
                 .map(|c| c.id.clone())
                 .collect(),
             ptz: self
@@ -496,8 +561,11 @@ impl Root {
     }
 
     /// Checks this computer's password store off the UI thread (it may show an OS
-    /// prompt). Runs after an administrator signs in.
-    pub fn check_secrets(&mut self, cx: &mut Context<Self>) {
+    /// prompt). Runs after an administrator signs in or explicitly re-checks in Settings.
+    pub fn check_secrets(&mut self, verbose: bool, cx: &mut Context<Self>) {
+        if !self.perms.manage_device {
+            return;
+        }
         let app = self.app.clone();
         let session = self.session_gen;
         cx.spawn(async move |this, cx| {
@@ -511,6 +579,13 @@ impl Root {
             let _ = this.update(cx, |root, cx| {
                 if root.session_gen == session {
                     root.secrets_ok = result.is_ok();
+                    if verbose {
+                        if root.secrets_ok {
+                            root.set_status("OS keyring verified", false);
+                        } else {
+                            root.set_status(SECRETS_TITLE, true);
+                        }
+                    }
                     cx.notify();
                 }
             });
@@ -543,11 +618,68 @@ impl Root {
             }))
     }
 
+    /// Clears active transient live tools (PTZ pad, tile audio, tour, two-way talk, digital zoom).
+    pub fn reset_live_tools(&mut self) {
+        self.ptz_tile = None;
+        self.audio_tile = None;
+        self.tour = None;
+        self.stop_talk();
+        for t in &mut self.tiles {
+            t.zoom = 1;
+            t.pan = (0.5, 0.5);
+        }
+    }
+
+    /// Switches workspace pages consistently, enforcing RBAC and cleaning up live/page transients.
+    pub fn switch_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if (page == Page::Users && !self.perms.manage_users)
+            || (page == Page::Audit && !self.perms.view_audit)
+            || (page == Page::Fleet && !self.perms.manage_device)
+        {
+            return;
+        }
+        self.account_menu_open = false;
+        self.palette.open = false;
+        if self.page == Page::Users && page != Page::Users {
+            self.forget_new_password(cx);
+        }
+        if self.page == Page::Live && page != Page::Live {
+            self.mute_active_audio(window, cx);
+            if self.sync_playback {
+                self.all_back_to_live(window, cx);
+            }
+            self.reset_live_tools();
+            self.maximized_tile = None;
+            self.attention_open = false;
+            self.close_recordings(window, cx);
+        }
+        match page {
+            Page::Users => self.open_users(cx),
+            Page::Audit => match self.app.audit_events(300) {
+                Ok(events) => {
+                    self.audit = events;
+                    self.page = Page::Audit;
+                }
+                Err(e) => {
+                    self.set_status(e.to_string(), true);
+                    return;
+                }
+            },
+            Page::Events => {
+                self.alarms.unseen = 0;
+                self.page = Page::Events;
+            }
+            _ => self.page = page,
+        }
+        cx.notify();
+    }
+
     fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (msg, err) = self
             .status
             .clone()
             .unwrap_or_else(|| ("Ready".into(), false));
+        let can_manage_update = self.screen == Screen::Main && self.perms.manage_device;
         let version_btn = match &self.update.status {
             crate::update_ui::UpdateStatus::Available(rel)
             | crate::update_ui::UpdateStatus::DownloadedManual { release: rel, .. } => div()
@@ -558,12 +690,16 @@ impl Root {
                 .px(px(6.))
                 .py(px(2.))
                 .rounded(px(RADIUS_S))
-                .cursor_pointer()
                 .bg(rgba((colors().accent << 8) | 0x24))
                 .text_color(rgb(colors().accent_ink))
-                .hover(|s| s.bg(rgba((colors().accent << 8) | 0x38)))
-                .tooltip(tooltip("Open software update"))
-                .on_click(cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)))
+                .when(can_manage_update, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(rgba((colors().accent << 8) | 0x38)))
+                        .tooltip(tooltip("Open software update"))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)),
+                        )
+                })
                 .child(dot(colors().accent_ink))
                 .child(format!("Update {} available", rel.tag))
                 .into_any_element(),
@@ -579,37 +715,48 @@ impl Root {
                 };
                 div()
                     .id("status-update")
-                    .cursor_pointer()
                     .text_color(rgb(colors().accent_ink))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)),
-                    )
+                    .when(can_manage_update, |d| {
+                        d.cursor_pointer().on_click(
+                            cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)),
+                        )
+                    })
                     .child(text)
                     .into_any_element()
             }
             crate::update_ui::UpdateStatus::Verifying { .. }
             | crate::update_ui::UpdateStatus::Installing { .. } => div()
                 .id("status-update")
-                .cursor_pointer()
                 .text_color(rgb(colors().accent_ink))
-                .on_click(cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)))
+                .when(can_manage_update, |d| {
+                    d.cursor_pointer().on_click(
+                        cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)),
+                    )
+                })
                 .child("Updating…")
                 .into_any_element(),
             crate::update_ui::UpdateStatus::Checking => div()
                 .id("status-update")
-                .cursor_pointer()
                 .text_color(rgb(colors().text_2))
-                .on_click(cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)))
+                .when(can_manage_update, |d| {
+                    d.cursor_pointer().on_click(
+                        cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)),
+                    )
+                })
                 .child("Checking updates…")
                 .into_any_element(),
             _ => div()
                 .id("status-update")
                 .font_family(MONO)
-                .cursor_pointer()
                 .text_color(rgb(colors().muted))
-                .hover(|s| s.text_color(rgb(colors().text)))
-                .tooltip(tooltip("Check for updates"))
-                .on_click(cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)))
+                .when(can_manage_update, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.text_color(rgb(colors().text)))
+                        .tooltip(tooltip("Check for updates"))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)),
+                        )
+                })
                 .child(self.update.current.display.clone())
                 .into_any_element(),
         };
@@ -682,6 +829,25 @@ impl Render for Root {
             .size_full()
             .flex()
             .flex_col()
+            .when(self.screen == Screen::Main, |d| {
+                d.track_focus(&self.workspace_focus)
+                    .key_context("Workspace")
+                    .on_action(
+                        cx.listener(|this, _: &crate::palette::OpenPalette, window, cx| {
+                            this.open_palette(window, cx)
+                        }),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &crate::palette::CloseOverlay, window, cx| {
+                            this.handle_escape(window, cx)
+                        }),
+                    )
+                    .on_action(cx.listener(
+                        |this, _: &crate::palette::OpenShortcuts, window, cx| {
+                            this.open_shortcuts_dialog(window, cx)
+                        },
+                    ))
+            })
             .bg(rgb(colors().bg))
             .text_color(rgb(colors().text))
             .text_size(px(13.))
@@ -691,7 +857,7 @@ impl Render for Root {
                     .flex_1()
                     .min_h_0()
                     .when(self.screen == Screen::Login, |d| {
-                        d.child(self.render_login(cx))
+                        d.child(self.render_login(window, cx))
                     })
                     .when(self.screen == Screen::Main, |d| {
                         d.child(self.render_main(window, cx))
@@ -699,7 +865,9 @@ impl Render for Root {
             )
             .child(self.render_status(cx))
             .when(self.screen == Screen::Main, |d| {
-                d.children(self.render_alarm_banner(cx))
+                d.children(self.render_alarm_toasts(cx))
+                    .children(self.render_account_menu(cx))
+                    .children(self.render_palette(cx))
             })
             .children(self.render_dialog(cx))
     }

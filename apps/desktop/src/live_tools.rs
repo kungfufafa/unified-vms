@@ -36,7 +36,7 @@ fn snapshot_name(camera: &str, at: DateTime<Utc>, tz: Tz) -> String {
     let name = if name.is_empty() { "camera" } else { name };
     format!(
         "{name}_{}.jpg",
-        at.with_timezone(&tz).format("%Y%m%d_%H%M%S")
+        at.with_timezone(&tz).format("%Y%m%d_%H%M%S_%3f")
     )
 }
 
@@ -154,25 +154,27 @@ impl Root {
             );
             return cx.notify();
         }
+        let cid_err = cid.clone();
         let app = self.app.clone();
         let session = self.session_gen;
         cx.spawn(async move |this, cx| {
-            let (app2, cid2) = (app.clone(), cid.clone());
-            let started = cx
+            let result = cx
                 .background_executor()
-                .spawn(async move { app2.ptz(&cid2, mv, true) })
+                .spawn(async move { app.ptz_nudge(&cid, mv, PTZ_NUDGE) })
                 .await;
-            let result = match started {
-                Ok(()) => {
-                    cx.background_executor().timer(PTZ_NUDGE).await;
-                    cx.background_executor()
-                        .spawn(async move { app.ptz(&cid, mv, false) })
-                        .await
-                }
-                Err(e) => Err(e),
-            };
             if let Err(e) = result {
                 let _ = this.update(cx, |root, cx| {
+                    let problem = e.device_problem();
+                    let detail = e.to_string();
+                    if crate::device_rules::refused_sign_in(&problem)
+                        && let Some(dev) = root.device_of(&cid_err).cloned()
+                    {
+                        let user = root.tile_user(&dev.id);
+                        root.hold_refused((&dev, user), &problem, &detail, false, 1, cx);
+                        if root.session_gen == session {
+                            root.mark_refused(&dev, &problem, &detail);
+                        }
+                    }
                     if root.session_gen == session {
                         root.set_status(format!("The camera didn't move: {e}"), true);
                         cx.notify();
@@ -201,7 +203,10 @@ impl Root {
     pub fn cycle_zoom(&mut self, idx: usize, cx: &mut Context<Self>) {
         let tile = &mut self.tiles[idx];
         tile.zoom = match tile.zoom.max(1) {
-            1 => 2,
+            1 => {
+                tile.pan = (0.5, 0.5);
+                2
+            }
             2 => 4,
             _ => {
                 tile.pan = (0.5, 0.5);
@@ -246,6 +251,8 @@ impl Root {
             return;
         }
         self.sync_playback = true;
+        self.maximized_tile = None;
+        self.stop_talk();
         self.show_recordings = false;
         let opens = targets
             .into_iter()
@@ -318,6 +325,13 @@ impl Root {
         }
     }
 
+    /// Mutes the active audio tile if one is enabled so audio never leaks off the wall.
+    pub fn mute_active_audio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(idx) = self.audio_tile {
+            self.toggle_sound(idx, window, cx);
+        }
+    }
+
     /// Starts talking to the camera of tile `idx` through this computer's microphone, or
     /// stops when it is being talked to. One camera at a time.
     pub fn toggle_talk(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -338,6 +352,7 @@ impl Root {
         }
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.talk = Some((cid.clone(), stop.clone()));
+        let cid_err = cid.clone();
         let app = self.app.clone();
         let session = self.session_gen;
         cx.spawn(async move |this, cx| {
@@ -347,6 +362,19 @@ impl Root {
                 .spawn(async move { app.talk(&cid, &flag) })
                 .await;
             let _ = this.update(cx, |root, cx| {
+                if let Err(e) = &result {
+                    let problem = e.device_problem();
+                    let detail = e.to_string();
+                    if crate::device_rules::refused_sign_in(&problem)
+                        && let Some(dev) = root.device_of(&cid_err).cloned()
+                    {
+                        let user = root.tile_user(&dev.id);
+                        root.hold_refused((&dev, user), &problem, &detail, false, 1, cx);
+                        if root.session_gen == session {
+                            root.mark_refused(&dev, &problem, &detail);
+                        }
+                    }
+                }
                 if root.session_gen != session {
                     return;
                 }
@@ -426,9 +454,12 @@ mod tests {
         let tz: chrono_tz::Tz = "Asia/Jakarta".parse().unwrap();
         assert_eq!(
             snapshot_name("Gudang / Pintu: 1", at, tz),
-            "Gudang_Pintu_1_20261208_132853.jpg"
+            "Gudang_Pintu_1_20261208_132853_000.jpg"
         );
-        assert_eq!(snapshot_name("///", at, tz), "camera_20261208_132853.jpg");
+        assert_eq!(
+            snapshot_name("///", at, tz),
+            "camera_20261208_132853_000.jpg"
+        );
     }
 
     #[test]

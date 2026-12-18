@@ -2,7 +2,7 @@
 
 Usage: python scripts/package.py --version v0.1.0 [--target-dir target] [--out dist]
 
-Windows: a portable zip with the GStreamer runtime and the plugins the client uses.
+Windows: an Inno Setup installer (*-windows-x86_64-setup.exe) plus portable .zip with GStreamer.
 macOS:   a .dmg with a universal `Unified VMS.app` that bundles the official GStreamer framework.
 Linux:   a tar.gz with the binary; GStreamer comes from the distribution.
 """
@@ -10,6 +10,7 @@ Linux:   a tar.gz with the binary; GStreamer comes from the distribution.
 import argparse
 import os
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -81,7 +82,44 @@ def pe_imports(path):
     return names
 
 
-def package_windows(version, target, out):
+def windows_numeric_version(version: str) -> str:
+    """Return a Windows 4-part numeric version X.Y.Z.0 (each field 0..65535)."""
+    cleaned = version.strip().lstrip("vV")
+    core = re.split(r"[-+]", cleaned, maxsplit=1)[0]
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", core)
+    if not m:
+        cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        m = re.search(r'^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"', cargo, re.MULTILINE)
+    if not m:
+        return "0.1.0.0"
+    major, minor, patch = (min(max(int(p), 0), 65535) for p in m.groups())
+    return f"{major}.{minor}.{patch}.0"
+
+
+def find_iscc():
+    """Locate Inno Setup 6 command-line compiler (ISCC.exe)."""
+    env_iscc = os.environ.get("ISCC")
+    if env_iscc and Path(env_iscc).is_file():
+        return Path(env_iscc)
+    for name in ("ISCC", "iscc"):
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+    candidates = []
+    for var in ("ProgramFiles(x86)", "ProgramFiles"):
+        base = os.environ.get(var)
+        if base:
+            candidates.append(Path(base) / "Inno Setup 6" / "ISCC.exe")
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(Path(local_app) / "Programs" / "Inno Setup 6" / "ISCC.exe")
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
+def package_windows(version, target, out, skip_installer=False):
     gst = Path(os.environ.get("GSTREAMER_1_0_ROOT_MSVC_X86_64", r"C:\Program Files\gstreamer\1.0\msvc_x86_64"))
     gst_bin = gst / "bin"
     stage = out / f"{APP}-{version}-windows-x86_64"
@@ -117,7 +155,30 @@ def package_windows(version, target, out):
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
         for f in sorted(stage.rglob("*")):
             z.write(f, Path(stage.name) / f.relative_to(stage))
-    return archive
+    if skip_installer:
+        return [archive]
+
+    iscc = find_iscc()
+    if iscc is None:
+        raise SystemExit("Inno Setup 6 (ISCC.exe) not found; install Inno Setup 6 or pass --skip-installer")
+    display_ver = version[1:] if version.startswith("v") and version[1:2].isdigit() else version
+    num_ver = windows_numeric_version(version)
+    setup_base = f"{stage.name}-setup"
+    run(
+        iscc,
+        "/Q",
+        f"/DMyAppVersion={display_ver}",
+        f"/DMyNumericVersion={num_ver}",
+        f"/DMyStageDir={stage.resolve()}",
+        f"/DMyRepoRoot={ROOT.resolve()}",
+        f"/DMyOutDir={out.resolve()}",
+        f"/DMyOutputBase={setup_base}",
+        ROOT / "packaging" / "windows-installer.iss",
+    )
+    installer = out / f"{setup_base}.exe"
+    if not installer.is_file():
+        raise SystemExit(f"expected Windows installer was not created: {installer}")
+    return [installer, archive]
 
 
 def run(*cmd):
@@ -244,12 +305,19 @@ def main():
     ap.add_argument("--version", required=True)
     ap.add_argument("--target-dir", default=str(ROOT / "target"))
     ap.add_argument("--out", default=str(ROOT / "dist"))
+    ap.add_argument("--skip-installer", action="store_true", help="Windows only: skip building the Inno Setup installer")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     target = Path(a.target_dir)
-    pack = {"win32": package_windows, "darwin": package_macos}.get(sys.platform, package_linux)
-    print(pack(a.version, target, out))
+    if sys.platform == "win32":
+        artifacts = package_windows(a.version, target, out, skip_installer=a.skip_installer)
+    elif sys.platform == "darwin":
+        artifacts = [package_macos(a.version, target, out)]
+    else:
+        artifacts = [package_linux(a.version, target, out)]
+    for path in artifacts:
+        print(path)
 
 
 if __name__ == "__main__":

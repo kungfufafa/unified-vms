@@ -122,10 +122,55 @@ fn bootstrap_field(msg: &str) -> Option<Field> {
     }
 }
 
+pub struct PasswordCheck {
+    pub len_ok: bool,
+    pub lower: bool,
+    pub upper: bool,
+    pub digit: bool,
+    pub symbol: bool,
+    pub ready: bool,
+    /// Number of filled strength bars (0..=4).
+    pub bars: usize,
+}
+
+/// Evaluates local password policy rules live as the user types on first-run setup.
+pub fn inspect_password_rules(password: &str) -> PasswordCheck {
+    let len = password.chars().count();
+    let len_ok = (10..=256).contains(&len);
+    let lower = password.chars().any(|c| c.is_ascii_lowercase());
+    let upper = password.chars().any(|c| c.is_ascii_uppercase());
+    let digit = password.chars().any(|c| c.is_ascii_digit());
+    let symbol = password.chars().any(|c| !c.is_ascii_alphanumeric());
+    let classes = [lower, upper, digit, symbol]
+        .into_iter()
+        .filter(|x| *x)
+        .count();
+    let ready = len_ok && classes >= 3;
+    let bars = if len == 0 {
+        0
+    } else if ready {
+        4
+    } else {
+        (usize::from(len >= 6) + usize::from(len_ok) + classes.min(2)).clamp(1, 3)
+    };
+    PasswordCheck {
+        len_ok,
+        lower,
+        upper,
+        digit,
+        symbol,
+        ready,
+        bars,
+    }
+}
+
 impl Root {
-    pub fn render_login(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_login(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bootstrap = self.bootstrap;
         let f = &self.login;
+        let pw_text = f.pass.read(cx).text();
+        let pw_check = inspect_password_rules(&pw_text);
+        let wide = window.viewport_size().width >= px(920.);
         let field_with = |label_text: &'static str,
                           entity: &Entity<TextInput>,
                           error: &Option<SharedString>,
@@ -134,140 +179,332 @@ impl Root {
                 .when_some(error.clone(), |d, e| d.child(field_error(e)))
                 .when_some(hint_text, |d, h| d.child(hint(h)))
         };
-        let label = match (bootstrap, f.busy) {
-            (true, false) => "Create administrator",
-            (true, true) => "Creating administrator…",
-            (false, false) => "Sign in",
+        let label_txt = match (bootstrap, f.busy) {
+            (true, false) => "Create system owner",
+            (true, true) => "Creating system owner…",
+            (false, false) => "Sign in to workspace",
             (false, true) => "Signing in…",
         };
         let submit = if f.busy {
-            primary_busy("login", label)
+            primary_busy("login", label_txt)
         } else {
-            primary("login", label)
+            primary("login", label_txt)
                 .on_click(cx.listener(|this, _, window, cx| this.submit_login(window, cx)))
         };
-        div()
-            .size_full()
-            .relative()
+
+        let top_bar = div()
+            .flex_none()
+            .h(px(44.))
+            .px(px(20.))
             .flex()
             .items_center()
-            .justify_center()
+            .justify_between()
+            .gap(px(12.))
+            .bg(rgb(colors().bg_deep))
+            .border_b_1()
+            .border_color(hairline())
             .child(
                 div()
-                    .absolute()
-                    .top(px(20.))
-                    .right(px(20.))
-                    .child(self.render_theme_toggle(cx)),
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(img(crate::assets::LOGO).size(px(22.)).flex_none())
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(colors().text))
+                            .child("Unified VMS"),
+                    )
+                    .child(meta(env!("CARGO_PKG_VERSION")))
+                    .child(vrule())
+                    .child(section_label(if bootstrap {
+                        "FIRST-TIME WORKSTATION SETUP"
+                    } else {
+                        "AUTHENTICATION · SHIFT SIGN IN"
+                    })),
             )
             .child(
                 div()
-                    .key_context("Login")
-                    .on_action(cx.listener(|this, _: &Confirm, window, cx| {
-                        this.submit_login(window, cx)
-                    }))
-                    .w(px(400.))
-                    .p(px(32.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(meta("LOCAL ARGON2ID"))
+                    .child(vrule())
+                    .child(meta("12H SESSION"))
+                    .child(self.render_theme_toggle(cx)),
+            );
+
+        let strength_gauge = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(div().h(px(4.)).flex().gap(px(4.)).children((0..4).map(|i| {
+                let filled = i < pw_check.bars;
+                let col = if !filled {
+                    colors().border
+                } else if pw_check.ready {
+                    colors().ok
+                } else {
+                    colors().accent
+                };
+                div().flex_1().h_full().bg(rgb(col))
+            })))
+            .child(
+                div().flex().flex_wrap().gap(px(8.)).children(
+                    [
+                        ("10+ chars", pw_check.len_ok),
+                        ("a-z", pw_check.lower),
+                        ("A-Z", pw_check.upper),
+                        ("0-9 / symbol", pw_check.digit || pw_check.symbol),
+                    ]
+                    .map(|(txt, ok)| {
+                        div()
+                            .font_family(MONO)
+                            .text_size(px(11.))
+                            .text_color(rgb(if ok { colors().ok } else { colors().muted }))
+                            .child(format!("{} {txt}", if ok { "✓" } else { "·" }))
+                    }),
+                ),
+            );
+
+        let left_form = div()
+            .id("login-form-col")
+            .key_context("Login")
+            .on_action(cx.listener(|this, _: &Confirm, window, cx| {
+                this.submit_login(window, cx)
+            }))
+            .when(wide, |d| d.w(px(500.)).flex_none())
+            .when(!wide, |d| d.w_full())
+            .h_full()
+            .overflow_y_scroll()
+            .px(px(36.))
+            .py(px(28.))
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .bg(rgb(colors().bg))
+            .when(wide, |d| d.border_r_1().border_color(hairline()))
+            .child(
+                div()
                     .flex()
                     .flex_col()
-                    .gap(px(24.))
-                    .bg(rgb(colors().card))
-                    .rounded(px(RADIUS_L))
-                    .border_1()
-                    .border_color(hairline())
+                    .gap(px(6.))
+                    .child(
+                        section_label(if bootstrap {
+                            "FIRST RUN · WORKSTATION CLAIM"
+                        } else {
+                            "SHIFT HANDOFF · LOCAL OPERATOR"
+                        })
+                        .text_color(rgb(colors().accent_ink)),
+                    )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .child(img(crate::assets::LOGO).size(px(40.)).flex_none())
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_size(px(18.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child("Unified VMS"),
-                                    )
-                                    .child(hint(if bootstrap {
-                                        "First account, for IT or the system owner"
-                                    } else {
-                                        "Sign in to view your sites and cameras"
-                                    })),
-                            ),
+                            .text_size(px(24.))
+                            .line_height(px(30.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors().text))
+                            .child(if bootstrap {
+                                "Set up your control room"
+                            } else {
+                                "Sign in"
+                            }),
                     )
-                    .when_some(f.notice.clone(), |d, n| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .text_size(px(12.))
-                                .text_color(rgb(colors().text_2))
-                                .child(dot(colors().warn))
-                                .child(n),
-                        )
+                    .child(hint(if bootstrap {
+                        "Create the local IT / System owner account for this workstation."
+                    } else {
+                        "Enter your local username and password to unlock workspace controls."
+                    })),
+            )
+            .when_some(f.notice.clone(), |d, n| {
+                d.child(notice(NoticeKind::Warn, "Session ended", n))
+            })
+            .when_some(self.secrets_notice(), |d, n| d.child(n))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(field_with("Username", &f.user, &f.errors.user, None))
+                    .when(bootstrap, |d| {
+                        d.child(field_with(
+                            "Display name",
+                            &f.display,
+                            &f.errors.display,
+                            None,
+                        ))
                     })
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(16.))
-                            .child(field_with("Username", &f.user, &f.errors.user, None))
-                            .when(bootstrap, |d| {
-                                d.child(field_with(
-                                    "Display name",
-                                    &f.display,
-                                    &f.errors.display,
-                                    None,
-                                ))
-                            })
-                            .child(field_with(
-                                "Password",
-                                &f.pass,
-                                &f.errors.pass,
-                                bootstrap.then_some(
-                                    "At least 10 characters with 3 of: lowercase, uppercase, digit, symbol",
-                                ),
-                            ))
-                            .when(bootstrap, |d| {
-                                d.child(field_with(
-                                    "Repeat password",
-                                    &f.repeat,
-                                    &f.errors.repeat,
-                                    None,
-                                ))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.))
-                            .when_some(f.errors.form.clone(), |d, e| d.child(field_error(e)))
-                            .child(submit.h(px(40.))),
+                            .gap(px(6.))
+                            .child(field_with("Password", &f.pass, &f.errors.pass, None))
+                            .when(bootstrap, |d| d.child(strength_gauge)),
                     )
                     .when(bootstrap, |d| {
-                        d.child(
+                        d.child(field_with(
+                            "Repeat password",
+                            &f.repeat,
+                            &f.errors.repeat,
+                            None,
+                        ))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .when_some(f.errors.form.clone(), |d, e| d.child(field_error(e)))
+                    .child(submit.w_full().h(px(38.))),
+            )
+            .when(bootstrap, |d| {
+                d.child(
+                    div()
+                        .mt(px(4.))
+                        .p(px(12.))
+                        .bg(rgb(colors().card))
+                        .border_1()
+                        .border_color(hairline())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
                             div()
                                 .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(4.))
-                                .child(hint("Moving from another computer?"))
-                                .child(
-                                    text_button("first-run-import", "Import a setup file")
-                                        .text_size(px(12.))
-                                        .when(f.busy, |b| b.opacity(0.5).cursor_default())
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_import_setup(window, cx)
-                                        })),
-                                ),
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(heading("Moving from another computer?"))
+                                .child(hint("Restore sites, devices, and accounts from a .uvms file")),
                         )
-                    }),
+                        .child(
+                            icon_label_button(
+                                "first-run-import",
+                                crate::assets::ICON_HARD_DRIVE,
+                                "Import .uvms…",
+                            )
+                            .when(f.busy, |b| b.opacity(0.5).cursor_default())
+                            .when(!f.busy, |b| {
+                                b.on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_import_setup(window, cx)
+                                }))
+                            }),
+                        ),
+                )
+            })
+            .when(!bootstrap, |d| {
+                d.child(
+                    div()
+                        .mt_auto()
+                        .pt(px(12.))
+                        .border_t_1()
+                        .border_color(hairline())
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon(crate::assets::ICON_INFO))
+                        .child(hint(
+                            "Sessions unlock controls for 12 hours. Forgotten passwords can be reset by an IT / System owner.",
+                        )),
+                )
+            });
+
+        let right_stage = wide.then(|| {
+            let art = if bootstrap {
+                crate::assets::AUTH_ART_CONTROL_ROOM
+            } else {
+                crate::assets::AUTH_ART_VAULT
+            };
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .p(px(28.))
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .bg(rgb(colors().bg_deep))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(section_label(if bootstrap {
+                            "LOCAL WORKSTATION NODE"
+                        } else {
+                            "PRE-AUTH SECURITY ISOLATION"
+                        }))
+                        .child(status_pill(
+                            if bootstrap {
+                                "62-ch Engine Ready"
+                            } else {
+                                "Catalog Sealed Until Sign-In"
+                            },
+                            colors().ok,
+                            true,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .border_1()
+                        .border_color(hairline())
+                        .bg(rgb(VIDEO_WALL))
+                        .p(px(12.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(img(art).size_full().object_fit(ObjectFit::Contain)),
+                )
+                .child(
+                    div()
+                        .p(px(12.))
+                        .bg(rgb(colors().card))
+                        .border_1()
+                        .border_color(hairline())
+                        .border_l_2()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    section_label(if bootstrap {
+                                        "FIG 01 // LOCAL MULTI-VENDOR CONTROL NODE"
+                                    } else {
+                                        "FIG 02 // ZERO DATA EXPOSURE BEFORE AUTH"
+                                    })
+                                    .text_color(rgb(colors().accent_ink)),
+                                )
+                                .child(hint(if bootstrap {
+                                    "7 vendor protocols · AES-256-GCM keyring · SHA-256 hash-chained SQLite audit"
+                                } else {
+                                    "Site names, camera labels, and RBAC rights load strictly after Argon2id sign-in"
+                                })),
+                        )
+                        .child(status_pill("Zero Cloud", colors().text_2, false)),
+                )
+        });
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(colors().bg))
+            .child(top_bar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(left_form)
+                    .children(right_stage),
             )
     }
 
@@ -368,7 +605,7 @@ impl Root {
         self.login.clear_passwords(cx);
         self.screen = Screen::Main;
         self.bootstrap = false;
-        window.blur();
+        window.focus(&self.workspace_focus);
         self.set_status(
             format!("Signed in as {} ({})", user.display_name, user.role.label()),
             false,
@@ -376,7 +613,7 @@ impl Root {
         self.reload();
         self.pending_restore = true;
         if self.app.can(Action::ManageDevice) {
-            self.check_secrets(cx);
+            self.check_secrets(false, cx);
         }
     }
 
@@ -452,7 +689,19 @@ impl Root {
         self.selected_row = None;
         self.active_view = crate::location_rules::ActiveView::Free;
         self.free_view = None;
-        self.sidebar_tab = crate::location_rules::SidebarTab::Devices;
+        self.drawer_open = true;
+        self.drawer_tab = crate::location_rules::DrawerTab::Sites;
+        self.inspector_open = false;
+        self.attention_open = false;
+        self.maximized_tile = None;
+        self.account_menu_open = false;
+        self.palette.open = false;
+        self.fleet_ui.health = crate::fleet::HealthFilter::All;
+        self.fleet_ui.site = None;
+        self.audit_ui.category = crate::audit_ui::AuditCategory::All;
+        self.audit_ui.failed_only = false;
+        self.audit_ui.selected_seq = None;
+        self.audit_ui.chain = crate::audit_ui::ChainStatus::Unchecked;
         self.collapsed_devices.clear();
         self.collapsed_groups.clear();
         self.audit.clear();
@@ -462,36 +711,61 @@ impl Root {
         self.pending_restore = false;
         self.page = crate::root::Page::Live;
         self.show_recordings = false;
-        self.admin.users.clear();
-        self.admin.edit = None;
-        self.admin.new_role = vms_domain::Role::Operator;
-        self.admin.new_grants.clear();
-        self.admin.creating = false;
+        self.admin.reset_logout(cx);
         if let Some(c) = self.rec.export_cancel.take() {
             c.store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        if let Some(p) = self.update.progress.take() {
+            p.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.update.task_gen += 1;
         // Stops the connection checks after an import. An open file panel stays marked
         // until it closes, so no second one opens meanwhile.
         self.setup_checks = None;
+        self.rec.drop_thumbs();
+        for img in self.rec.stale_thumbs.drain(..) {
+            let _ = window.drop_image(img);
+        }
         self.rec = crate::root::RecState::new();
+        self.selected = 0;
+        self.grid = vms_domain::GridSize::Four;
+        self.tiles.resize_with(4, crate::tile::Tile::default);
         self.layout_shared = false;
         self.login.busy = false;
         self.login.errors = LoginErrors::default();
         self.login.notice = None;
         self.login.clear_passwords(cx);
         for i in [
+            &self.login.user,
             &self.login.display,
-            &self.admin.new_name,
-            &self.admin.new_display,
-            &self.admin.new_pass,
             &self.search,
             &self.group_name,
             &self.layout_name,
+            &self.palette.query,
+            &self.fleet_ui.search,
+            &self.audit_ui.search,
         ] {
             i.update(cx, |t, cx| t.set_text("", cx));
         }
         window.focus(&self.login.user.focus_handle(cx));
         self.set_status("Signed out", false);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inspect_password_rules;
+
+    #[test]
+    fn password_gauge_tracks_policy_classes_live() {
+        let empty = inspect_password_rules("");
+        assert_eq!((empty.bars, empty.ready), (0, false));
+        let weak = inspect_password_rules("short");
+        assert!(!weak.ready && !weak.len_ok);
+        let strong = inspect_password_rules("VmsOwner#2026");
+        assert!(strong.ready);
+        assert_eq!(strong.bars, 4);
+        assert!(strong.len_ok && strong.lower && strong.upper && (strong.digit || strong.symbol));
     }
 }

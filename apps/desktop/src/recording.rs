@@ -44,17 +44,25 @@ const THUMBS: i32 = 8;
 /// How long one picture may take to arrive before its place stays empty.
 const THUMB_WAIT: std::time::Duration = std::time::Duration::from_secs(9);
 
+enum GrabError {
+    Aborted,
+    Refused(vms_media::AuthRefusal, u32),
+}
+
 /// One frame of `channel`'s recording at `at`: the playback stream is opened there, small,
 /// and closed at its first picture. `Ok(None)` when no picture came in time; `Err` when the
-/// stream can't be asked for at all (no password, no permission), so the rest isn't tried.
+/// stream can't be asked for at all (no password, no permission, auth refusal), so the rest isn't tried.
 fn grab_frame(
     app: &vms_application::AppService,
     channel: &ChannelId,
     at: chrono::DateTime<Utc>,
     end: chrono::DateTime<Utc>,
-) -> Result<Option<vms_media::Frame>, ()> {
-    let range = TimeRange::new(at, (at + Duration::seconds(30)).min(end)).map_err(drop)?;
-    let stream = app.preview_stream(channel, range).map_err(drop)?;
+) -> Result<Option<vms_media::Frame>, GrabError> {
+    let range = TimeRange::new(at, (at + Duration::seconds(30)).min(end))
+        .map_err(|_| GrabError::Aborted)?;
+    let stream = app
+        .preview_stream(channel, range)
+        .map_err(|_| GrabError::Aborted)?;
     let session = vms_media::LiveSession::start(
         crate::tile::media_source(stream),
         vms_media::LiveConfig {
@@ -77,7 +85,12 @@ fn grab_frame(
         }
         std::thread::sleep(std::time::Duration::from_millis(60));
     };
+    let refusal = session.refusal();
+    let wrong_pw = session.stats().wrong_passwords;
     session.stop();
+    if let Some(r) = refusal {
+        return Err(GrabError::Refused(r, wrong_pw));
+    }
     Ok(frame)
 }
 
@@ -211,7 +224,7 @@ pub(crate) fn save_dir(data_dir: &Path, fallback: &str) -> PathBuf {
         .unwrap_or_else(|| data_dir.join(fallback))
 }
 
-fn export_dir(data_dir: &Path) -> PathBuf {
+pub(crate) fn export_dir(data_dir: &Path) -> PathBuf {
     save_dir(data_dir, "exports")
 }
 
@@ -260,6 +273,9 @@ impl Root {
     /// capabilities tell. EZVIZ cameras keep them on the memory card or in the cloud, and
     /// plain RTSP devices have no search at all.
     pub(crate) fn can_search_recordings(&self, cid: &ChannelId) -> bool {
+        if !self.perms.view_recording.contains(cid) {
+            return false;
+        }
         let Some(ch) = self.find_channel(cid) else {
             return true;
         };
@@ -324,7 +340,7 @@ impl Root {
     /// Searches the selected camera's recordings in the background. One search runs at a
     /// time; results of a search the panel no longer waits for (another camera, a sign-out)
     /// are dropped. Nothing is sent while the device's saved password is held back.
-    fn search(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn search(&mut self, cx: &mut Context<Self>) {
         if self.rec.busy {
             // One search per recorder at a time; the newest request runs next.
             self.rec.again = true;
@@ -491,21 +507,60 @@ impl Root {
             return;
         }
         let generation = self.next_gen();
+        let sess_gen = self.session_gen;
         self.rec.thumbs_gen = generation;
         self.rec.thumbs = slots.into_iter().map(|at| (at, None)).collect();
         let app = self.app.clone();
         cx.spawn(async move |this, cx| {
             for (i, at, end) in wanted {
-                let (app, channel) = (app.clone(), channel.clone());
+                let allowed = this
+                    .read_with(cx, |root, _| {
+                        root.session_gen == sess_gen
+                            && root.rec.thumbs_gen == generation
+                            && root.show_recordings
+                            && root.held_back(&channel).is_none()
+                    })
+                    .unwrap_or(false);
+                if !allowed {
+                    return;
+                }
+                let (app, channel_id) = (app.clone(), channel.clone());
                 let frame = cx
                     .background_executor()
-                    .spawn(async move { grab_frame(&app, &channel, at, end) })
+                    .spawn(async move { grab_frame(&app, &channel_id, at, end) })
                     .await;
-                let Ok(frame) = frame else {
-                    return;
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(GrabError::Refused(refusal, wrong_pw)) => {
+                        let _ = this.update(cx, |root, cx| {
+                            if let Some(dev) = root.device_of(&channel).cloned() {
+                                let user = root.tile_user(&dev.id);
+                                let problem = refusal.problem();
+                                let detail = refusal.detail();
+                                root.hold_refused(
+                                    (&dev, user),
+                                    &problem,
+                                    detail,
+                                    true,
+                                    wrong_pw,
+                                    cx,
+                                );
+                                if root.session_gen == sess_gen {
+                                    root.mark_refused(&dev, &problem, detail);
+                                    root.rec.note = Some(root.held_back_text(&dev, &problem));
+                                }
+                                cx.notify();
+                            }
+                        });
+                        return;
+                    }
+                    Err(GrabError::Aborted) => return,
                 };
                 let wanted = this.update(cx, |root, cx| {
-                    if root.rec.thumbs_gen != generation || !root.show_recordings {
+                    if root.session_gen != sess_gen
+                        || root.rec.thumbs_gen != generation
+                        || !root.show_recordings
+                    {
                         return false;
                     }
                     if let Some(slot) = root.rec.thumbs.get_mut(i) {
@@ -566,6 +621,9 @@ impl Root {
         if !self.results_match(&cid) {
             return;
         }
+        if self.talk.as_ref().is_some_and(|(tc, _)| *tc == cid) {
+            self.stop_talk();
+        }
         self.sync_playback = false;
         let open = self.wait_for_playback(idx, cid, Want::Play(range));
         self.run_lookups(vec![open], window, cx);
@@ -617,6 +675,8 @@ impl Root {
     pub fn close_recordings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.show_recordings {
             self.show_recordings = false;
+            self.rec.picking = false;
+            self.rec.drop_thumbs();
             self.back_to_live(window, cx);
             cx.notify();
         }
@@ -681,7 +741,8 @@ impl Root {
             self.set_status("An export is already running. Cancel it or wait", true);
             return cx.notify();
         }
-        let Some(range) = clip_range(span.range, self.rec.mark, self.rec.clip_secs) else {
+        let origin = self.rec.position.or(self.rec.mark);
+        let Some(range) = clip_range(span.range, origin, self.rec.clip_secs) else {
             return;
         };
         let dir = export_dir(&crate::data_dir());
@@ -766,20 +827,53 @@ impl Root {
     }
 
     pub fn select_tile(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index != self.selected {
-            self.close_recordings(window, cx);
+        if index >= self.tiles.len() {
+            return;
         }
-        let channel = self.tiles[index].channel.as_ref().map(|(id, _)| id);
-        if self.rec.channel.as_ref() != channel {
-            self.rec.clear_results();
+        let channel = self.tiles[index].channel.as_ref().map(|(id, _)| id.clone());
+        if self.show_recordings {
+            if index != self.selected {
+                if !self.sync_playback {
+                    self.back_to_live(window, cx);
+                }
+                let searchable = channel
+                    .as_ref()
+                    .is_some_and(|id| self.can_search_recordings(id));
+                if searchable {
+                    self.selected = index;
+                    self.rec.clear_results();
+                    self.search(cx);
+                    cx.notify();
+                    return;
+                }
+                self.close_recordings(window, cx);
+            }
+            self.selected = index;
+            cx.notify();
+        } else {
+            if self.rec.channel.as_ref() != channel.as_ref() {
+                self.rec.clear_results();
+            }
+            self.selected = index;
+            cx.notify();
         }
-        self.selected = index;
-        cx.notify();
     }
 
     pub fn open_recordings(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_tile(index, window, cx);
+        if index >= self.tiles.len() {
+            return;
+        }
+        if index != self.selected && !self.sync_playback {
+            self.back_to_live(window, cx);
+        }
         let channel = self.tiles[index].channel.as_ref().map(|(id, _)| id.clone());
+        if self.rec.channel.as_ref() != channel.as_ref() {
+            self.rec.clear_results();
+        }
+        self.selected = index;
+        if self.maximized_tile.is_some() && self.tiles[index].channel.is_some() {
+            self.maximized_tile = Some(index);
+        }
         self.show_recordings = channel
             .as_ref()
             .is_some_and(|id| self.can_search_recordings(id));
@@ -791,6 +885,7 @@ impl Root {
         {
             self.search(cx);
         }
+        cx.notify();
     }
 
     /// The arrows move through searchable cameras in live grid order.
@@ -975,13 +1070,14 @@ impl Root {
         let (cid, name) = tile.channel.clone()?;
         let content = div()
             .id("recordings-content")
+            .debug_selector(|| "recordings-content".into())
             .flex_1()
             .min_h_0()
             .flex()
-            .flex_col()
             .gap(px(16.))
             .p(px(16.))
-            .overflow_y_scroll();
+            .when(!compact, |d| d.flex_row().overflow_hidden())
+            .when(compact, |d| d.flex_col().overflow_y_scroll());
         let searchable = self.can_search_recordings(&cid);
         // The device refused its saved password (or video found Basic sign-in): it isn't sent
         // until a connection check passes or it changes, and the panel says why.
@@ -1178,8 +1274,9 @@ impl Root {
             });
         // The dock under the video: what plays and when on the left, the list on the right.
         let left = div()
-            .flex_1()
-            .min_w_0()
+            .id("rec-left")
+            .when(!compact, |d| d.flex_1().min_w_0().h_full().overflow_y_scroll())
+            .when(compact, |d| d.w_full().flex_none())
             .flex()
             .flex_col()
             .gap(px(12.))
@@ -1230,8 +1327,9 @@ impl Root {
                                     ))
                                 }))
                                 .child(
-                                    toggle(
+                                    icon_toggle(
                                         "by-day",
+                                        crate::assets::ICON_CALENDAR,
                                         match self.rec.day {
                                             Some(day) => day.format("%-d %b").to_string(),
                                             None => "Date".to_string(),
@@ -1378,7 +1476,7 @@ impl Root {
                             d.child(
                                 text_button("play-on-all", "Play this time on all cameras").on_click(
                                     cx.listener(move |this, _, window, cx| {
-                                        let start = this.rec.mark.unwrap_or(range.start);
+                                        let start = this.rec.position.or(this.rec.mark).unwrap_or(range.start);
                                         if let Ok(range) = TimeRange::new(start, range.end) {
                                             this.play_on_all(range, window, cx);
                                         }
@@ -1390,7 +1488,11 @@ impl Root {
             })
             .when_some(timeline, |d, t| d.child(t));
         let right = div()
-            .when(!compact, |d| d.w(px(340.)).flex_none())
+            .id("rec-right")
+            .when(!compact, |d| {
+                d.w(px(320.)).flex_none().h_full().overflow_y_scroll()
+            })
+            .when(compact, |d| d.w_full().flex_none())
             .flex()
             .flex_col()
             .gap(px(12.))
@@ -1422,7 +1524,7 @@ impl Root {
                                         },
                                     ))
                                 })))
-                                .child(meta(match self.rec.mark {
+                                .child(meta(match self.rec.position.or(self.rec.mark) {
                                     Some(m) => format!("from {}", hms(m)),
                                     None => "from start".to_string(),
                                 })),
@@ -1532,10 +1634,7 @@ impl Root {
                         })),
                 )
             });
-        let content = content
-            .when(!compact, |d| d.flex_row())
-            .child(left)
-            .child(right);
+        let content = content.child(left).child(right);
         Some(
             div()
                 .w_full()

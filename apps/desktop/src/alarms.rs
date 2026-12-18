@@ -6,19 +6,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use vms_application::{AlarmWatch, alarms_supported};
-use vms_domain::{AlarmKind, ChannelId, DeviceId};
+use vms_domain::{AlarmKind, ChannelId, DeviceId, TimeRange};
 
 use crate::root::{Page, Root};
 use crate::theme::*;
 
 /// Alarms kept in the list.
 const MAX_ALARMS: usize = 100;
-/// How long the banner of a new alarm stays.
-const BANNER_TIME: Duration = Duration::from_secs(12);
+/// Maximum stacked non-blocking alarm toasts over the top-right corner.
+const MAX_TOASTS: usize = 3;
+/// How long an alarm toast remains visible before expiring.
+const TOAST_TIME: Duration = Duration::from_secs(12);
 /// A device repeats a lasting alarm; repeats this close together are one alarm.
 const SAME_ALARM_S: i64 = 60;
 /// How long a recorder that couldn't be watched is left alone before the next try.
@@ -48,11 +50,12 @@ pub struct LiveAlarms {
     pub rows: VecDeque<AlarmRow>,
     /// Alarms that came in while the Events page wasn't open.
     pub unseen: usize,
-    banner: Option<(AlarmRow, Instant)>,
+    pub toasts: VecDeque<(AlarmRow, Instant)>,
     /// Recorders that can't be watched right now, by name, and why.
     pub down: Vec<(DeviceId, String, String)>,
     /// Recorders being watched.
     pub watched: usize,
+    pub watched_ids: Vec<DeviceId>,
 }
 
 impl LiveAlarms {
@@ -62,9 +65,10 @@ impl LiveAlarms {
             rx: None,
             rows: VecDeque::new(),
             unseen: 0,
-            banner: None,
+            toasts: VecDeque::new(),
             down: Vec::new(),
             watched: 0,
+            watched_ids: Vec::new(),
         }
     }
 
@@ -79,8 +83,21 @@ impl LiveAlarms {
         self.rx = None;
         self.down.clear();
         self.watched = 0;
-        self.banner = None;
+        self.watched_ids.clear();
+        self.toasts.clear();
     }
+}
+
+/// Inserts or refreshes a toast in a bounded newest-first stack (`max` entries).
+pub fn push_alarm_toast(
+    toasts: &mut VecDeque<(AlarmRow, Instant)>,
+    row: AlarmRow,
+    until: Instant,
+    max: usize,
+) {
+    toasts.retain(|(existing, _)| !(existing.channel == row.channel && existing.kind == row.kind));
+    toasts.push_front((row, until));
+    toasts.truncate(max);
 }
 
 impl Drop for LiveAlarms {
@@ -137,6 +154,83 @@ fn watch_device(
 }
 
 impl Root {
+    fn start_alarm_watchers(&mut self, devices: Vec<DeviceId>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        self.alarms.watched = devices.len();
+        self.alarms.watched_ids = devices.clone();
+        for id in devices {
+            let (app, stop, tx) = (self.app.clone(), stop.clone(), tx.clone());
+            let spawned = std::thread::Builder::new()
+                .name("alarm-watch".into())
+                .spawn(move || watch_device(app, id, stop, tx));
+            if spawned.is_err() {
+                self.alarms.watched = self.alarms.watched.saturating_sub(1);
+            }
+        }
+        self.alarms.stop = Some(stop);
+        self.alarms.rx = Some(rx);
+    }
+
+    /// Reconciles active alarm rows, toasts, down notices, and watcher threads after `reload()`.
+    pub fn sync_alarm_watchers(&mut self) {
+        let channels = &self.channels;
+        let devices = &self.devices;
+        let find_names = |cid: &ChannelId| -> Option<(String, String)> {
+            let ch = channels.values().flatten().find(|c| &c.id == cid)?;
+            let dev = devices
+                .iter()
+                .find(|d| d.id == ch.device_id)
+                .map(|d| d.name.clone())
+                .unwrap_or_default();
+            Some((ch.name.clone(), dev))
+        };
+        self.alarms.rows.retain_mut(|r| {
+            let Some((cam, dev)) = find_names(&r.channel) else {
+                return false;
+            };
+            r.camera = cam;
+            r.device = dev;
+            true
+        });
+        self.alarms.toasts.retain_mut(|(r, _)| {
+            let Some((cam, dev)) = find_names(&r.channel) else {
+                return false;
+            };
+            r.camera = cam;
+            r.device = dev;
+            true
+        });
+        self.alarms.down.retain_mut(|(id, name, _)| {
+            if let Some(d) = devices
+                .iter()
+                .find(|d| &d.id == id && alarms_supported(d.vendor))
+            {
+                *name = d.name.clone();
+                true
+            } else {
+                false
+            }
+        });
+        if !self.alarms.on() {
+            return;
+        }
+        let eligible: Vec<DeviceId> = self
+            .devices
+            .iter()
+            .filter(|d| alarms_supported(d.vendor))
+            .map(|d| d.id.clone())
+            .collect();
+        if eligible.is_empty() {
+            self.alarms.stop();
+        } else if eligible != self.alarms.watched_ids {
+            let toasts = std::mem::take(&mut self.alarms.toasts);
+            self.alarms.stop();
+            self.alarms.toasts = toasts;
+            self.start_alarm_watchers(eligible);
+        }
+    }
+
     /// Starts or stops watching every Hikvision and Dahua recorder for alarms.
     pub fn toggle_alarms(&mut self, cx: &mut Context<Self>) {
         if self.alarms.on() {
@@ -156,36 +250,17 @@ impl Root {
             );
             return cx.notify();
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = channel();
-        self.alarms.watched = devices.len();
-        for id in devices {
-            let (app, stop, tx) = (self.app.clone(), stop.clone(), tx.clone());
-            let spawned = std::thread::Builder::new()
-                .name("alarm-watch".into())
-                .spawn(move || watch_device(app, id, stop, tx));
-            if spawned.is_err() {
-                self.alarms.watched -= 1;
-            }
-        }
-        self.alarms.stop = Some(stop);
-        self.alarms.rx = Some(rx);
+        self.start_alarm_watchers(devices);
         cx.notify();
     }
 
-    /// Takes in what the watching threads reported and ends a banner whose time is up.
+    /// Takes in what the watching threads reported and retires expired alarm toasts.
     /// Runs from the frame timer.
     pub fn drain_alarms(&mut self, cx: &mut Context<Self>) {
-        let mut changed = false;
-        if self
-            .alarms
-            .banner
-            .as_ref()
-            .is_some_and(|(_, until)| Instant::now() >= *until)
-        {
-            self.alarms.banner = None;
-            changed = true;
-        }
+        let now_inst = Instant::now();
+        let before = self.alarms.toasts.len();
+        self.alarms.toasts.retain(|(_, until)| now_inst < *until);
+        let mut changed = self.alarms.toasts.len() != before;
         let msgs: Vec<Msg> = match &self.alarms.rx {
             Some(rx) => rx.try_iter().take(200).collect(),
             None => Vec::new(),
@@ -219,7 +294,12 @@ impl Root {
                         if self.page != Page::Events {
                             self.alarms.unseen += 1;
                         }
-                        self.alarms.banner = Some((row, Instant::now() + BANNER_TIME));
+                        push_alarm_toast(
+                            &mut self.alarms.toasts,
+                            row,
+                            Instant::now() + TOAST_TIME,
+                            MAX_TOASTS,
+                        );
                     }
                 }
                 Msg::Down(device, why) => {
@@ -241,13 +321,12 @@ impl Root {
 
     /// Shows the camera of an alarm in the live view.
     fn view_alarm(&mut self, channel: &ChannelId, window: &mut Window, cx: &mut Context<Self>) {
-        self.alarms.banner = None;
+        self.alarms.toasts.retain(|(r, _)| &r.channel != channel);
         let Some(ch) = self.find_channel(channel) else {
             self.set_status("That camera isn't in the list any more", true);
             return cx.notify();
         };
-        self.close_recordings(window, cx);
-        self.page = Page::Live;
+        self.switch_page(Page::Live, window, cx);
         let shown = self
             .tiles
             .iter()
@@ -258,6 +337,51 @@ impl Root {
         cx.notify();
     }
 
+    /// Jumps directly into under-wall playback starting 10 seconds before the alarm fired.
+    pub fn play_alarm_pre_roll(
+        &mut self,
+        row: &AlarmRow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.perms.view_recording.contains(&row.channel)
+            || !self.can_search_recordings(&row.channel)
+        {
+            return;
+        }
+        self.alarms
+            .toasts
+            .retain(|(r, _)| !(r.channel == row.channel && r.kind == row.kind));
+        let Some(ch) = self.find_channel(&row.channel) else {
+            self.set_status("That camera isn't in the list any more", true);
+            return cx.notify();
+        };
+        self.switch_page(Page::Live, window, cx);
+        let find_idx = |root: &Self| {
+            root.tiles
+                .iter()
+                .position(|t| t.channel.as_ref().is_some_and(|(id, _)| *id == ch.id))
+        };
+        if find_idx(self).is_none() {
+            self.assign_channel(&ch, window, cx);
+        }
+        let Some(idx) = find_idx(self) else {
+            return cx.notify();
+        };
+        let start = row.first - ChronoDuration::seconds(10);
+        let end = (row.last + ChronoDuration::seconds(20)).max(start + ChronoDuration::seconds(30));
+        let Ok(range) = TimeRange::new(start, end) else {
+            return cx.notify();
+        };
+        self.open_recordings(idx, window, cx);
+        self.rec.clear_results();
+        self.rec.channel = Some(ch.id.clone());
+        self.rec.range = Some(range);
+        self.rec.hidden_kinds.clear();
+        self.play(range, window, cx);
+        cx.notify();
+    }
+
     fn alarm_time(&self, row: &AlarmRow) -> String {
         row.first
             .with_timezone(&self.site_tz(&row.channel))
@@ -265,63 +389,109 @@ impl Root {
             .to_string()
     }
 
-    /// The banner of the newest alarm, over the top right corner of the window.
-    pub fn render_alarm_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let (row, _) = self.alarms.banner.as_ref()?;
-        let channel = row.channel.clone();
+    /// Stacked non-blocking alarm toasts (max 3) over the top-right corner of the workspace.
+    pub fn render_alarm_toasts(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.alarms.toasts.is_empty() {
+            return None;
+        }
         Some(
-            div().absolute().top(px(52.)).right(px(12.)).child(
-                div()
-                    .id("alarm-banner")
-                    .occlude()
-                    .w(px(320.))
-                    .p(px(12.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .bg(rgb(colors().raised))
-                    .border_1()
-                    .border_color(rgb(colors().danger))
-                    .rounded(px(RADIUS))
-                    .shadow_md()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(icon(crate::assets::ICON_BELL).text_color(rgb(colors().danger)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(one_line(format!(
-                                        "{} · {}",
-                                        row.kind.label(),
-                                        row.camera
-                                    ))),
-                            )
-                            .child(meta(self.alarm_time(row))),
-                    )
-                    .when(!row.device.is_empty(), |d| {
-                        d.child(hint(row.device.clone()).truncate())
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(primary("alarm-view", "View camera").on_click(cx.listener(
-                                move |this, _, window, cx| this.view_alarm(&channel, window, cx),
-                            )))
-                            .child(button("alarm-dismiss", "Dismiss").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.alarms.banner = None;
-                                    cx.notify();
-                                },
-                            ))),
-                    ),
-            ),
+            div()
+                .absolute()
+                .top(px(56.))
+                .right(px(12.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(self.alarms.toasts.iter().enumerate().map(|(i, (row, _))| {
+                    let row_play = row.clone();
+                    let ch_view = row.channel.clone();
+                    let ch_dismiss = row.channel.clone();
+                    let kind_dismiss = row.kind;
+                    div()
+                        .id(("alarm-toast", i))
+                        .occlude()
+                        .w(px(340.))
+                        .p(px(12.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .bg(rgb(colors().raised))
+                        .border_1()
+                        .border_color(rgb(colors().danger))
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    icon(crate::assets::ICON_BELL)
+                                        .size(px(15.))
+                                        .text_color(rgb(colors().danger)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(one_line(format!(
+                                            "{} · {}",
+                                            row.kind.label(),
+                                            row.camera
+                                        ))),
+                                )
+                                .child(meta(self.alarm_time(row)))
+                                .child(
+                                    icon_button(
+                                        ("alarm-dismiss", i),
+                                        crate::assets::ICON_X,
+                                        "Dismiss alarm",
+                                    )
+                                    .size(px(22.))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.alarms.toasts.retain(|(r, _)| {
+                                                !(r.channel == ch_dismiss && r.kind == kind_dismiss)
+                                            });
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        )
+                        .when(!row.device.is_empty(), |d| {
+                            d.child(hint(row.device.clone()).truncate())
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(primary(("alarm-view", i), "View live").h(px(26.)).on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.view_alarm(&ch_view, window, cx)
+                                    }),
+                                ))
+                                .when(
+                                    self.perms.view_recording.contains(&row.channel)
+                                        && self.can_search_recordings(&row.channel),
+                                    |d| {
+                                        d.child(
+                                            icon_label_button(
+                                                ("alarm-preroll", i),
+                                                crate::assets::ICON_HISTORY,
+                                                "Play 10s before",
+                                            )
+                                            .h(px(26.))
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.play_alarm_pre_roll(&row_play, window, cx)
+                                                }),
+                                            ),
+                                        )
+                                    },
+                                ),
+                        )
+                })),
         )
     }
 
@@ -483,5 +653,24 @@ mod tests {
         }
         assert_eq!(rows.len(), 3);
         assert!(rows[0].first > rows[2].first);
+    }
+
+    #[test]
+    fn toast_stack_caps_at_three_and_dedups_camera_kind() {
+        let mut toasts = VecDeque::new();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        let c1 = ChannelId::new();
+        let c2 = ChannelId::new();
+        let c3 = ChannelId::new();
+        let c4 = ChannelId::new();
+        super::push_alarm_toast(&mut toasts, row(&c1, AlarmKind::Motion, 1), until, 3);
+        super::push_alarm_toast(&mut toasts, row(&c2, AlarmKind::Motion, 2), until, 3);
+        super::push_alarm_toast(&mut toasts, row(&c1, AlarmKind::Motion, 3), until, 3);
+        assert_eq!(toasts.len(), 2);
+        assert_eq!(toasts[0].0.channel, c1);
+        super::push_alarm_toast(&mut toasts, row(&c3, AlarmKind::AlarmInput, 4), until, 3);
+        super::push_alarm_toast(&mut toasts, row(&c4, AlarmKind::Tamper, 5), until, 3);
+        assert_eq!(toasts.len(), 3);
+        assert_eq!(toasts[0].0.channel, c4);
     }
 }

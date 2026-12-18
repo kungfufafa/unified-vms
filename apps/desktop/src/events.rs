@@ -4,7 +4,7 @@
 use chrono::{DateTime, Duration, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use vms_domain::{ChannelId, DeviceId, RecordingKind, RecordingSpan, TimeRange};
+use vms_domain::{ChannelId, DeviceId, RecordingKind, RecordingSpan, SiteId, TimeRange};
 
 use crate::device_rules::search_refusal;
 use crate::recording::{kind_color, kind_label};
@@ -35,6 +35,8 @@ pub struct EventsState {
     /// Cameras whose recorder didn't answer the search.
     pub failed: Vec<String>,
     pub searched: bool,
+    pub site: Option<SiteId>,
+    pub kind: Option<RecordingKind>,
 }
 
 impl EventsState {
@@ -47,6 +49,8 @@ impl EventsState {
             search: 0,
             failed: Vec::new(),
             searched: false,
+            site: None,
+            kind: None,
         }
     }
 }
@@ -97,15 +101,24 @@ impl Root {
     /// events of the last hours. A recorder that fails once isn't asked for its other
     /// cameras, and one whose saved password is held back isn't asked at all.
     pub fn search_events(&mut self, cx: &mut Context<Self>) {
-        if self.events.progress.is_some() {
-            return;
-        }
         let cameras: Vec<_> = self
             .channels_in_sidebar_order()
             .into_iter()
-            .filter(|c| self.can_search_recordings(&c.id) && self.held_back(&c.id).is_none())
+            .filter(|c| {
+                self.perms.view_recording.contains(&c.id)
+                    && self.can_search_recordings(&c.id)
+                    && self.held_back(&c.id).is_none()
+            })
             .filter_map(|c| {
                 let device = self.devices.iter().find(|d| d.id == c.device_id)?.clone();
+                if self
+                    .events
+                    .site
+                    .as_ref()
+                    .is_some_and(|s| *s != device.site_id)
+                {
+                    return None;
+                }
                 Some((c, device))
             })
             .collect();
@@ -145,8 +158,17 @@ impl Root {
                             .await,
                     )
                 };
-                let failed = matches!(found, Some((Err(_), _)));
-                if failed {
+                let device_wide_err = match &found {
+                    Some((Err(e), _)) => {
+                        !matches!(
+                            e,
+                            vms_domain::VmsError::PermissionDenied { .. }
+                                | vms_domain::VmsError::UnsupportedCapability { .. }
+                        ) && e.device_problem() != vms_domain::DeviceProblem::AccessDenied
+                    }
+                    _ => false,
+                };
+                if device_wide_err {
                     failed_devices.push(device.id.clone());
                 }
                 let applied = this.update(cx, |root, cx| {
@@ -198,14 +220,30 @@ impl Root {
         cx.notify();
     }
 
+    pub fn cancel_events_search(&mut self, cx: &mut Context<Self>) {
+        self.events.search = self.next_gen();
+        self.events.progress = None;
+        cx.notify();
+    }
+
     /// Shows the camera of `row` in the live view and plays the event there, with the
     /// recordings panel open on it.
-    fn play_event(&mut self, row: &EventRow, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn play_event(
+        &mut self,
+        row: &EventRow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.perms.view_recording.contains(&row.channel)
+            || !self.can_search_recordings(&row.channel)
+        {
+            return;
+        }
         let Some(ch) = self.find_channel(&row.channel) else {
             self.set_status("That camera isn't in the list any more", true);
             return cx.notify();
         };
-        self.page = Page::Live;
+        self.switch_page(Page::Live, window, cx);
         let shows = |root: &Self| {
             root.tiles
                 .iter()
@@ -236,15 +274,26 @@ impl Root {
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string()
         };
+        let shown_rows: Vec<&EventRow> = state
+            .rows
+            .iter()
+            .filter(|r| state.kind.is_none_or(|k| r.span.kind == k))
+            .filter(|r| {
+                state.site.as_ref().is_none_or(|sid| {
+                    self.device_of(&r.channel)
+                        .is_some_and(|d| d.site_id == *sid)
+                })
+            })
+            .collect();
         let summary = match state.progress {
             Some((done, total)) => Some(format!("Searching… {done}/{total} cameras")),
             None if !state.searched => None,
-            None if state.rows.is_empty() => Some("No events in this range".to_string()),
-            None if state.more => Some(format!("Newest {} events", state.rows.len())),
+            None if shown_rows.is_empty() => Some("No events match this filter".to_string()),
+            None if state.more => Some(format!("Newest {} events", shown_rows.len())),
             None => Some(format!(
                 "{} {}",
-                state.rows.len(),
-                if state.rows.len() == 1 {
+                shown_rows.len(),
+                if shown_rows.len() == 1 {
                     "event"
                 } else {
                     "events"
@@ -277,6 +326,7 @@ impl Root {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.))
                             .child(segmented().children([1i64, 6, 24].map(|h| {
@@ -286,25 +336,84 @@ impl Root {
                                     state.hours == h,
                                 )
                                 .h(px(26.))
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.events.hours = h;
-                                        cx.notify();
-                                    },
-                                ))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.events.hours = h;
+                                    this.search_events(cx);
+                                }))
                             })))
-                            .child(if busy {
-                                primary_busy("events-search", "Searching…")
-                            } else {
-                                primary("events-search", "Search")
-                                    .on_click(cx.listener(|this, _, _, cx| this.search_events(cx)))
+                            .when(!busy, |d| {
+                                d.child(
+                                    primary("events-search", "Search")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.search_events(cx)
+                                        })),
+                                )
+                            })
+                            .when(busy, |d| {
+                                d.child(primary_busy("events-search", "Searching…")).child(
+                                    button("events-cancel", "Cancel").on_click(cx.listener(
+                                        |this, _, _, cx| this.cancel_events_search(cx),
+                                    )),
+                                )
                             }),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(segmented().children(
+                        [
+                            (None, "All kinds"),
+                            (Some(RecordingKind::Motion), "Motion"),
+                            (Some(RecordingKind::Alarm), "Alarm"),
+                            (Some(RecordingKind::Event), "Event"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (k, lbl))| {
+                            toggle(("event-kind", i), lbl, state.kind == k)
+                                .h(px(26.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.events.kind = k;
+                                    cx.notify();
+                                }))
+                        }),
+                    ))
+                    .when(!self.sites.is_empty(), |d| {
+                        d.child(vrule())
+                            .child(chip("ev-site-all", "All sites", state.site.is_none()).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.events.site = None;
+                                    if this.events.searched || this.events.progress.is_some() {
+                                        this.search_events(cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .children(self.sites.iter().enumerate().map(|(i, s)| {
+                                let sid = s.id.clone();
+                                let on = state.site.as_ref() == Some(&sid);
+                                chip(("ev-site", i), s.name.clone(), on).on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.events.site = Some(sid.clone());
+                                        if this.events.searched || this.events.progress.is_some() {
+                                            this.search_events(cx);
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                            }))
+                    }),
             )
             .when_some(summary, |d, s| d.child(meta(s)))
             .when(!state.searched, |d| {
                 d.child(hint(
-                    "Press Search to ask each recorder for its motion and alarm recordings",
+                    "Press Search or pick a time window to query recorders for motion and alarm clips",
                 ))
             })
             .when(!state.failed.is_empty(), |d| {
@@ -324,9 +433,11 @@ impl Root {
             })
             .child(
                 div()
+                    .id("events-list")
+                    .debug_selector(|| "events-list".into())
                     .flex()
                     .flex_col()
-                    .children(state.rows.iter().enumerate().map(|(i, row)| {
+                    .children(shown_rows.into_iter().enumerate().map(|(i, row)| {
                         let play = row.clone();
                         div()
                             .id(("event", i))

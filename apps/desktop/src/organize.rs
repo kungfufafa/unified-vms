@@ -682,6 +682,17 @@ impl Root {
         let mut any_loc = false;
         for (i, g) in self.groups.iter().enumerate() {
             let group_hit = hit(&g.name);
+            // The brand only tells cameras apart where a location mixes brands.
+            let mixed = {
+                let mut vendors = g
+                    .members
+                    .iter()
+                    .filter_map(|cid| self.device_of(cid))
+                    .map(|d| d.vendor);
+                vendors
+                    .next()
+                    .is_some_and(|first| vendors.any(|v| v != first))
+            };
             let members: Vec<(Channel, Option<String>)> = g
                 .members
                 .iter()
@@ -694,7 +705,7 @@ impl Root {
                         || hit(dev_name)
                         || brand.as_deref().is_some_and(hit)
                     {
-                        Some((ch, brand))
+                        Some((ch, brand.filter(|_| mixed)))
                     } else {
                         None
                     }
@@ -710,6 +721,7 @@ impl Root {
             let gid_open = g.id.clone();
             let gid_del = g.id.clone();
             let g_edit = g.clone();
+            let hover_group = SharedString::from(format!("loc-{}", g.id));
             out = out.child(
                 div()
                     .flex()
@@ -735,39 +747,59 @@ impl Root {
                     )
                     .child(
                         row(("group", i))
+                            .group(hover_group.clone())
+                            .relative()
                             .flex_1()
                             .min_w_0()
-                            .when(active, |r| r.bg(rgb(colors().raised)))
-                            .child(icon(crate::assets::ICON_GROUP).text_color(rgb(if active {
-                                colors().accent_ink
-                            } else {
-                                colors().muted
-                            })))
+                            .pr(px(2.))
+                            .when(active, |r| r.bg(rgb(colors().selected)))
                             .child(div().flex_1().min_w_0().truncate().child(g.name.clone()))
-                            .child(meta(g.members.len().to_string()))
+                            .child(hint(g.members.len().to_string()).pr(px(6.)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_group(gid_open.clone(), window, cx)
-                            })),
-                    )
-                    .when(admin, |d| {
-                        d.child(
-                            icon_button(("gedit", i), crate::assets::ICON_PENCIL, "Edit location")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_location_dialog(
-                                        Some(g_edit.clone()),
-                                        false,
-                                        window,
-                                        cx,
-                                    )
-                                })),
-                        )
-                        .child(
-                            icon_button(("gdel", i), crate::assets::ICON_X, "Delete location")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.delete_location_group(&gid_del, window, cx)
-                                })),
-                        )
-                    }),
+                            }))
+                            // Edit and Delete show while the row is hovered, over the count.
+                            .when(admin, |r| {
+                                r.child(Self::action_overlay(
+                                    hover_group,
+                                    false,
+                                    colors().raised,
+                                    2.,
+                                    Self::row_actions(colors().raised)
+                                        .child(
+                                            icon_button(
+                                                ("gedit", i),
+                                                crate::assets::ICON_PENCIL,
+                                                "Edit location",
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_location_dialog(
+                                                        Some(g_edit.clone()),
+                                                        false,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            icon_button(
+                                                ("gdel", i),
+                                                crate::assets::ICON_TRASH,
+                                                "Delete location",
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.delete_location_group(&gid_del, window, cx)
+                                                }),
+                                            ),
+                                        ),
+                                ))
+                            }),
+                    ),
             );
             if !collapsed {
                 for (ci, (ch, brand)) in members.into_iter().enumerate() {

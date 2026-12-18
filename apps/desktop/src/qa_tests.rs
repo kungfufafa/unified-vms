@@ -1,0 +1,686 @@
+//! End-to-end headless GPUI window + synthetic recorder QA suite.
+//!
+//! Exercises real `Root` windows (`VisualTestContext`), keyboard shortcuts, focus restoration,
+//! modal/menu occlusion, Taffy flex bounds at 1440x900 and 1280x800, live GStreamer RTSP
+//! decoding against `SimServer`, ISAPI playback search against `IsapiServer`, audit hash
+//! verification/CSV export, user RBAC boundaries, and clean sign-out isolation.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::fs;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{
+    AppContext, Entity, Keystroke, Modifiers, Pixels, Point, Size, TestAppContext, VisualContext,
+    VisualTestContext, px, size,
+};
+use vms_application::AppService;
+use vms_domain::{
+    Action, AlarmKind, CameraGroup, ChannelId, Device, GridSize, RecordingKind, RecordingSpan,
+    Role, Site, TimeRange, Vendor,
+};
+use vms_security::{DeviceCredential, MemorySecretStore};
+use vms_simulator::isapi::{IsapiConfig, IsapiServer};
+use vms_simulator::{SimConfig, SimServer};
+use vms_storage::{AuditOutcome, Database, NewAuditEvent};
+
+use crate::alarms::AlarmRow;
+use crate::audit_ui::ChainStatus;
+use crate::dialog::Dialog;
+use crate::events::EventRow;
+use crate::root::{Page, Root, Screen};
+
+struct TestDataGuard {
+    _dir: tempfile::TempDir,
+}
+
+impl TestDataGuard {
+    fn new() -> (Self, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("temp data dir");
+        let path = dir.path().to_path_buf();
+        crate::set_test_data_dir(Some(path.clone()));
+        (Self { _dir: dir }, path)
+    }
+}
+
+impl Drop for TestDataGuard {
+    fn drop(&mut self) {
+        crate::set_test_data_dir(None);
+    }
+}
+
+fn init_app_context(cx: &mut TestAppContext) {
+    let _ = vms_media::init();
+    cx.update(|cx| {
+        crate::theme::init();
+        crate::text_input::bind_keys(cx);
+        crate::dialog::bind_keys(cx);
+        crate::palette::bind_keys(cx);
+    });
+}
+
+fn open_root_window(
+    cx: &mut TestAppContext,
+    app: Arc<AppService>,
+    win_size: Size<Pixels>,
+) -> (Entity<Root>, &mut VisualTestContext) {
+    let (view, vcx) = cx.add_window_view(|window, cx| Root::new(app, window, cx));
+    vcx.simulate_resize(win_size);
+    let _ = vcx.refresh();
+    vcx.run_until_parked();
+    (view, vcx)
+}
+
+fn redraw(vcx: &mut VisualTestContext) {
+    let _ = vcx.refresh();
+    vcx.run_until_parked();
+}
+
+fn assert_bounds_within(
+    vcx: &mut VisualTestContext,
+    selector: &'static str,
+    win_size: Size<Pixels>,
+    min_h: f32,
+) -> gpui::Bounds<Pixels> {
+    let bounds = vcx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing debug bounds for '{selector}' at {win_size:?}"));
+    assert!(
+        bounds.size.width > px(10.) && bounds.size.height >= px(min_h),
+        "unexpected size for '{selector}': {bounds:?} in {win_size:?}"
+    );
+    assert!(
+        bounds.bottom() <= win_size.height + px(1.),
+        "bottom overflow for '{selector}': {bounds:?} exceeds {win_size:?}"
+    );
+    assert!(
+        bounds.right() <= win_size.width + px(1.),
+        "right overflow for '{selector}': {bounds:?} exceeds {win_size:?}"
+    );
+    bounds
+}
+
+fn dispatch_palette_shortcut(vcx: &mut VisualTestContext) {
+    #[cfg(target_os = "macos")]
+    let key = "cmd-k";
+    #[cfg(not(target_os = "macos"))]
+    let key = "ctrl-k";
+    vcx.simulate_keystrokes(key);
+}
+
+#[gpui::test]
+async fn qa_onboarding_focus_hotkeys_palette_and_account_menu(cx: &mut TestAppContext) {
+    let (_guard, _data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+
+    let db = Database::open_in_memory().unwrap();
+    let app = Arc::new(AppService::new(
+        db,
+        Arc::new(MemorySecretStore::persistent_for_tests()),
+    ));
+    let win_size = size(px(1440.), px(900.));
+    let (view, vcx) = open_root_window(cx, app.clone(), win_size);
+
+    view.read_with(vcx, |root, _| {
+        assert_eq!(root.screen, Screen::Login);
+        assert!(root.bootstrap);
+    });
+
+    // Bootstrap first System Owner and sign in cleanly into Main workspace.
+    let owner = app
+        .bootstrap_admin("dimas.p", "Dimas Pratama", "Correct-horse-9")
+        .unwrap();
+    app.login("dimas.p", "Correct-horse-9").unwrap();
+    let win_handle = vcx.window_handle();
+    vcx.update_window(win_handle, |_, window, cx| {
+        view.update(cx, |root, cx| {
+            root.show_main(&owner, window, cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+
+    let focused_after_show = vcx
+        .update_window(win_handle, |_, window, cx| {
+            view.read(cx).workspace_focus.is_focused(window)
+        })
+        .unwrap();
+    view.read_with(vcx, |root, _| {
+        assert_eq!(root.screen, Screen::Main);
+        assert_eq!(root.page, Page::Live);
+    });
+    assert!(
+        focused_after_show,
+        "workspace_focus must hold focus after show_main"
+    );
+
+    let rail = assert_bounds_within(vcx, "left-rail", win_size, 500.);
+    let topbar = assert_bounds_within(vcx, "topbar", win_size, 40.);
+    assert!((rail.size.width - px(52.)).abs() < px(1.5));
+    assert!((topbar.size.height - px(48.)).abs() < px(1.5));
+    assert!(topbar.origin.x >= rail.right() - px(1.));
+    assert_bounds_within(vcx, "sidebar", win_size, 400.);
+    assert_bounds_within(vcx, "live-empty", win_size, 300.);
+
+    // `?` opens Shortcuts modal when workspace has focus; Escape closes & returns focus.
+    vcx.dispatch_keystroke(
+        win_handle,
+        Keystroke::parse("?").unwrap_or_else(|_| Keystroke {
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::none()
+            },
+            key: "?".into(),
+            key_char: Some("?".into()),
+        }),
+    );
+    redraw(vcx);
+    view.read_with(vcx, |root, _| {
+        assert!(matches!(root.dialog, Some(Dialog::Shortcuts)));
+    });
+    vcx.simulate_keystrokes("escape");
+    redraw(vcx);
+    let focused_after_esc = vcx
+        .update_window(win_handle, |_, window, cx| {
+            view.read(cx).workspace_focus.is_focused(window)
+        })
+        .unwrap();
+    view.read_with(vcx, |root, _| {
+        assert!(root.dialog.is_none());
+    });
+    assert!(focused_after_esc);
+
+    // Cmd/Ctrl+K palette keyboard navigation: down / up / filter / enter.
+    dispatch_palette_shortcut(vcx);
+    redraw(vcx);
+    view.read_with(vcx, |root, _| {
+        assert!(root.palette.open);
+        assert_eq!(root.palette.selected, 0);
+    });
+    assert_bounds_within(vcx, "palette-card", win_size, 150.);
+    vcx.simulate_keystrokes("down");
+    redraw(vcx);
+    view.read_with(vcx, |root, _| assert_eq!(root.palette.selected, 1));
+    vcx.simulate_keystrokes("up");
+    redraw(vcx);
+    view.read_with(vcx, |root, _| assert_eq!(root.palette.selected, 0));
+
+    vcx.simulate_keystrokes("a u d i t");
+    redraw(vcx);
+    vcx.simulate_keystrokes("enter");
+    redraw(vcx);
+    let focused_after_palette = vcx
+        .update_window(win_handle, |_, window, cx| {
+            view.read(cx).workspace_focus.is_focused(window)
+        })
+        .unwrap();
+    view.read_with(vcx, |root, _| {
+        assert!(!root.palette.open);
+        assert_eq!(root.page, Page::Audit);
+    });
+    assert!(focused_after_palette);
+
+    // Account menu backdrop occludes clicks beneath it without clicking left-rail buttons.
+    vcx.update_window(win_handle, |_, _window, cx| {
+        view.update(cx, |root, cx| {
+            root.account_menu_open = true;
+            cx.notify();
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+    assert_bounds_within(vcx, "account-menu-pop", win_size, 100.);
+    vcx.simulate_click(Point::new(px(26.), px(120.)), Modifiers::none());
+    redraw(vcx);
+    view.read_with(vcx, |root, _| {
+        assert!(!root.account_menu_open);
+        assert_eq!(
+            root.page,
+            Page::Audit,
+            "backdrop click must not leak to rail"
+        );
+    });
+}
+
+#[gpui::test]
+async fn qa_live_simulator_streaming_maximize_tour_inspector_and_playback(cx: &mut TestAppContext) {
+    let (_guard, _data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+
+    let rtsp = SimServer::start(&SimConfig {
+        port: 0,
+        cameras: 3,
+        width: 320,
+        height: 240,
+        fps: 15,
+        credentials: Some(("viewer".into(), "Sim-pass-123".into())),
+        replay_secs: Some(3),
+        ..SimConfig::default()
+    })
+    .unwrap();
+    let isapi = IsapiServer::start(IsapiConfig {
+        port: 0,
+        cameras: 3,
+        username: "viewer".into(),
+        password: "Sim-pass-123".into(),
+    })
+    .unwrap();
+
+    let db = Database::open_in_memory().unwrap();
+    let app = Arc::new(AppService::new(
+        db,
+        Arc::new(MemorySecretStore::persistent_for_tests()),
+    ));
+    let owner = app
+        .bootstrap_admin("dimas.p", "Dimas Pratama", "Correct-horse-9")
+        .unwrap();
+    app.login("dimas.p", "Correct-horse-9").unwrap();
+
+    let site = Site::new("HQ Jakarta", "Asia/Jakarta").unwrap();
+    let mut dev = Device::new(
+        site.id.clone(),
+        "Sim Hik NVR",
+        Vendor::Hikvision,
+        "127.0.0.1",
+    );
+    dev.http_port = isapi.port;
+    dev.rtsp_port = rtsp.port;
+    let cred = DeviceCredential::new("viewer", "Sim-pass-123");
+    let probe = app.test_device(&dev, Some(&cred), None).unwrap();
+    let channels = app
+        .add_device(Some(&site), &mut dev, Some(&cred), &probe)
+        .unwrap();
+    assert_eq!(channels.len(), 3);
+
+    let mut group = CameraGroup::new("Floor 1", Some(site.id.clone())).unwrap();
+    group.members = channels.iter().map(|c| c.id.clone()).collect();
+    app.save_group(&group).unwrap();
+
+    let win_size = size(px(1440.), px(900.));
+    let (view, vcx) = open_root_window(cx, app.clone(), win_size);
+    let win_handle = vcx.window_handle();
+
+    vcx.update_window(win_handle, |_, window, cx| {
+        view.update(cx, |root, cx| {
+            root.show_main(&owner, window, cx);
+        });
+    })
+    .unwrap();
+
+    // Let GStreamer pipeline connect to SimServer RTSP Digest stream & produce a decoded frame.
+    let mut got_live_frame = false;
+    for _ in 0..150 {
+        std::thread::sleep(Duration::from_millis(40));
+        vcx.executor().advance_clock(Duration::from_millis(40));
+        redraw(vcx);
+        if view.read_with(vcx, |root, _| {
+            root.tiles[0].state() == vms_domain::SessionState::Playing
+                && root.tiles[0].image.is_some()
+        }) {
+            got_live_frame = true;
+            break;
+        }
+    }
+    assert!(
+        got_live_frame,
+        "expected tile 0 to stream real H.264 frames from SimServer"
+    );
+
+    // Double-click focus maximize + channel assignment updates maximized slot instead of hiding it.
+    vcx.update_window(win_handle, |_, window, cx| {
+        view.update(cx, |root, cx| {
+            root.toggle_maximize(0, window, cx);
+            assert_eq!(root.maximized_tile, Some(0));
+            root.assign_channel(&channels[1], window, cx);
+            assert_eq!(root.maximized_tile, Some(1));
+            root.toggle_maximize(1, window, cx);
+            assert_eq!(root.maximized_tile, None);
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+
+    // Location view + 1x1 Tour survives set_group_page().
+    vcx.update_window(win_handle, |_, window, cx| {
+        view.update(cx, |root, cx| {
+            root.open_group(group.id.clone(), window, cx);
+            root.set_grid(GridSize::One, window, cx);
+            root.toggle_tour(cx);
+            assert!(root.tour.is_some());
+            root.set_group_page(1, window, cx);
+            assert!(
+                root.tour.is_some(),
+                "tour timer must survive set_group_page"
+            );
+            root.toggle_tour(cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+
+    // Right inspector & Attention drawer fit cleanly at 1440x900 and 1280x800.
+    vcx.update_window(win_handle, |_, window, cx| {
+        view.update(cx, |root, cx| {
+            root.open_free_view(window, cx);
+            root.inspector_open = true;
+            cx.notify();
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+    assert_bounds_within(vcx, "camera-inspector", win_size, 300.);
+    assert_bounds_within(vcx, "insp-scroll", win_size, 150.);
+
+    let compact_size = size(px(1280.), px(800.));
+    vcx.simulate_resize(compact_size);
+    redraw(vcx);
+    assert_bounds_within(vcx, "camera-inspector", compact_size, 300.);
+    assert_bounds_within(vcx, "insp-scroll", compact_size, 150.);
+
+    vcx.update_window(win_handle, |_, _window, cx| {
+        view.update(cx, |root, cx| {
+            root.inspector_open = false;
+            root.attention_open = true;
+            cx.notify();
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+    assert_bounds_within(vcx, "attention-drawer", compact_size, 250.);
+
+    vcx.simulate_resize(win_size);
+    vcx.update_window(win_handle, |_, window, cx| {
+        view.update(cx, |root, cx| {
+            root.attention_open = false;
+            root.open_recordings(0, window, cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+
+    // Recordings search against IsapiServer returns spans & starts under-wall playback while keeping live grid visible.
+    vcx.update_window(win_handle, |_, window, cx| {
+        view.update(cx, |root, cx| {
+            assert!(!root.rec.spans.is_empty(), "ISAPI search must return spans");
+            let range = root.rec.spans[0].range;
+            root.play(range, window, cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+
+    let grid_b = assert_bounds_within(vcx, "live-grid", win_size, 150.);
+    let rec_b = assert_bounds_within(vcx, "recordings-content", win_size, 150.);
+    assert!(
+        rec_b.origin.y >= grid_b.bottom() - px(2.),
+        "recordings tray ({rec_b:?}) must sit below live-grid ({grid_b:?})"
+    );
+}
+
+#[gpui::test]
+async fn qa_all_pages_layout_audit_verify_csv_users_and_operator_rbac(cx: &mut TestAppContext) {
+    let (_guard, data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+
+    let isapi = IsapiServer::start(IsapiConfig {
+        port: 0,
+        cameras: 2,
+        username: "viewer".into(),
+        password: "Sim-pass-123".into(),
+    })
+    .unwrap();
+
+    let mut db = Database::open_in_memory().unwrap();
+    // Seed 60 audit entries so Audit table & Fleet/Users layouts exercise real overflow behavior.
+    for i in 0..60 {
+        db.append_audit(&NewAuditEvent {
+            user_id: None,
+            username: Some("dimas.p".into()),
+            action: "device.probe".into(),
+            target: format!("cam-{i:02}"),
+            outcome: AuditOutcome::Success,
+            detail: format!("synthetic seed row #{i}"),
+        })
+        .unwrap();
+    }
+
+    let app = Arc::new(AppService::new(
+        db,
+        Arc::new(MemorySecretStore::persistent_for_tests()),
+    ));
+    let owner = app
+        .bootstrap_admin("dimas.p", "Dimas Pratama", "Correct-horse-9")
+        .unwrap();
+    app.login("dimas.p", "Correct-horse-9").unwrap();
+
+    let site = Site::new("HQ Jakarta", "Asia/Jakarta").unwrap();
+    let mut dev = Device::new(site.id.clone(), "Sim NVR", Vendor::Hikvision, "127.0.0.1");
+    dev.http_port = isapi.port;
+    dev.rtsp_port = 8554;
+    let cred = DeviceCredential::new("viewer", "Sim-pass-123");
+    let probe = app.test_device(&dev, Some(&cred), None).unwrap();
+    let channels = app
+        .add_device(Some(&site), &mut dev, Some(&cred), &probe)
+        .unwrap();
+
+    let win_large = size(px(1440.), px(900.));
+    let win_small = size(px(1280.), px(800.));
+    let (view, vcx) = open_root_window(cx, app.clone(), win_large);
+    let win_handle = vcx.window_handle();
+
+    vcx.update_window(win_handle, |_, window, cx| {
+        view.update(cx, |root, cx| {
+            root.show_main(&owner, window, cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+
+    // Check Fleet, Audit, Users, Events, Settings layout bounds at BOTH 1440x900 and 1280x800.
+    for win_size in [win_large, win_small] {
+        vcx.simulate_resize(win_size);
+
+        for (page, selectors) in [
+            (
+                Page::Fleet,
+                vec![("page-fleet", 300.), ("fleet-rows", 200.)],
+            ),
+            (
+                Page::Audit,
+                vec![
+                    ("page-audit", 300.),
+                    ("audit-rows", 200.),
+                    ("audit-detail", 200.),
+                ],
+            ),
+            (
+                Page::Users,
+                vec![("page-users", 300.), ("users-roster", 56.)],
+            ),
+            (Page::Events, vec![("page-events", 300.)]),
+            (Page::Settings, vec![("page-settings", 300.)]),
+        ] {
+            vcx.update_window(win_handle, |_, window, cx| {
+                view.update(cx, |root, cx| {
+                    root.switch_page(page, window, cx);
+                });
+            })
+            .unwrap();
+            redraw(vcx);
+            for (sel, min_h) in selectors {
+                assert_bounds_within(vcx, sel, win_size, min_h);
+            }
+        }
+    }
+
+    // Verify audit chain & CSV export on Audit page.
+    vcx.simulate_resize(win_large);
+    vcx.update_window(win_handle, |_, window, cx| {
+        view.update(cx, |root, cx| {
+            root.switch_page(Page::Audit, window, cx);
+            root.verify_audit_chain_async(cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+
+    view.read_with(vcx, |root, _| {
+        assert!(
+            matches!(root.audit_ui.chain, ChainStatus::Verified(n) if n >= 60),
+            "expected verified chain, got {:?}",
+            root.audit_ui.chain
+        );
+        assert_eq!(
+            root.audit.first().map(|e| e.action.as_str()),
+            Some("audit.verify")
+        );
+    });
+
+    vcx.update_window(win_handle, |_, _window, cx| {
+        view.update(cx, |root, cx| {
+            root.export_audit_csv(cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+
+    let export_dir = data_dir.join("exports");
+    let csv_files: Vec<_> = fs::read_dir(&export_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "csv"))
+        .collect();
+    assert_eq!(csv_files.len(), 1, "expected CSV file in {export_dir:?}");
+    let csv_body = fs::read_to_string(&csv_files[0]).unwrap();
+    assert!(csv_body.contains("audit.verify"));
+
+    // Create a ViewLive-only Operator via Users UI & verify password reset clears transient input.
+    vcx.update_window(win_handle, |_, window, cx| {
+        view.update(cx, |root, cx| {
+            root.switch_page(Page::Users, window, cx);
+            root.admin
+                .new_name
+                .update(cx, |t, cx| t.set_text("budi.op", cx));
+            root.admin
+                .new_display
+                .update(cx, |t, cx| t.set_text("Budi Operator", cx));
+            root.admin
+                .new_pass
+                .update(cx, |t, cx| t.set_text("Operator-pass-9", cx));
+            root.admin.new_role = Role::Operator;
+            root.admin.new_grants = vec![(site.id.clone(), Action::ViewLive)];
+            root.create_user(cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+
+    vcx.update_window(win_handle, |_, _window, cx| {
+        view.update(cx, |root, cx| {
+            root.admin
+                .reset_pass
+                .update(cx, |t, cx| t.set_text("Updated-pass-99", cx));
+            root.reset_selected_password(cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+
+    view.read_with(vcx, |root, cx| {
+        assert!(!root.admin.reset_open);
+        assert!(root.admin.reset_pass.read(cx).text().is_empty());
+    });
+
+    // Sign out clears transient state & returns to Login screen.
+    vcx.update_window(win_handle, |_, window, cx| {
+        view.update(cx, |root, cx| {
+            root.logout(window, cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+
+    view.read_with(vcx, |root, cx| {
+        assert_eq!(root.screen, Screen::Login);
+        assert_eq!(root.grid, GridSize::Four);
+        assert_eq!(root.tiles.len(), 4);
+        assert!(root.login.user.read(cx).text().is_empty());
+        assert!(root.login.pass.read(cx).text().is_empty());
+    });
+
+    // Sign in via UI login form as ViewLive-only Operator ("budi.op" / "Updated-pass-99").
+    vcx.update_window(win_handle, |_, window, cx| {
+        view.update(cx, |root, cx| {
+            root.login
+                .user
+                .update(cx, |t, cx| t.set_text("budi.op", cx));
+            root.login
+                .pass
+                .update(cx, |t, cx| t.set_text("Updated-pass-99", cx));
+            root.submit_login(window, cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+
+    // Operator RBAC boundaries: no ManageDevice, ManageUsers, ViewAudit, Update, or Recording access.
+    vcx.update_window(win_handle, |_, window, cx| {
+        view.update(cx, |root, cx| {
+            assert_eq!(root.screen, Screen::Main);
+            assert!(!root.perms.manage_device);
+            assert!(!root.perms.manage_users);
+            assert!(!root.perms.view_audit);
+            assert!(root.perms.view_recording.is_empty());
+
+            root.switch_page(Page::Fleet, window, cx);
+            assert_eq!(root.page, Page::Live);
+
+            root.open_update_dialog(window, cx);
+            assert!(root.dialog.is_none());
+
+            let cid: ChannelId = channels[0].id.clone();
+            assert!(!root.can_search_recordings(&cid));
+            root.open_recordings(0, window, cx);
+            assert!(!root.show_recordings);
+
+            let now = chrono::Utc::now();
+            let range = TimeRange::new(now - chrono::Duration::seconds(30), now).unwrap();
+            let fake_row = AlarmRow {
+                channel: cid.clone(),
+                camera: "Cam 1".into(),
+                device: "Sim NVR".into(),
+                kind: AlarmKind::Motion,
+                first: now,
+                last: now,
+            };
+            root.play_alarm_pre_roll(&fake_row, window, cx);
+            assert!(!root.show_recordings);
+
+            let fake_event = EventRow {
+                channel: cid,
+                camera: "Cam 1".into(),
+                device: "Sim NVR".into(),
+                span: RecordingSpan {
+                    range,
+                    kind: RecordingKind::Motion,
+                },
+            };
+            root.play_event(&fake_event, window, cx);
+            assert!(!root.show_recordings);
+
+            root.logout(window, cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+
+    // Verify zero `denied` audit rows were spammed during Operator navigation/blocking checks.
+    app.login("dimas.p", "Correct-horse-9").unwrap();
+    let recent = app.audit_events(50).unwrap();
+    assert!(
+        recent
+            .iter()
+            .all(|e| !(e.username.as_deref() == Some("budi.op") && e.outcome == "denied")),
+        "Operator UI guards must block actions cleanly without backend Denied audit spam"
+    );
+}

@@ -43,6 +43,8 @@ pub enum Dialog {
     Setup(Box<SetupTransfer>),
     /// Software update check, download, and install.
     Update,
+    /// Keyboard shortcuts reference modal.
+    Shortcuts,
 }
 
 /// "Edit site": the site's name and time zone.
@@ -72,17 +74,22 @@ impl Dialog {
             Dialog::Device(w) => w.focus_order(cx),
             Dialog::Location(d) => vec![d.name.focus_handle(cx), d.filter.focus_handle(cx)],
             Dialog::Setup(s) => s.focus_order(cx),
-            Dialog::RemoveSite(_) | Dialog::RemoveDevice(_) | Dialog::Update => Vec::new(),
+            Dialog::RemoveSite(_)
+            | Dialog::RemoveDevice(_)
+            | Dialog::Update
+            | Dialog::Shortcuts => Vec::new(),
         }
     }
 
     /// Whether the dialog waits for a task. A busy dialog can't be dismissed.
     pub fn busy(&self) -> bool {
         match self {
-            Dialog::EditSite(_) | Dialog::RemoveSite(_) | Dialog::Location(_) | Dialog::Update => {
-                false
-            }
-            Dialog::Device(w) => w.saving.is_some(),
+            Dialog::EditSite(_)
+            | Dialog::RemoveSite(_)
+            | Dialog::Location(_)
+            | Dialog::Update
+            | Dialog::Shortcuts => false,
+            Dialog::Device(w) => w.saving.is_some() || w.photo_scan.is_some(),
             Dialog::RemoveDevice(d) => d.removing.is_some(),
             Dialog::Setup(s) => s.busy(),
         }
@@ -97,7 +104,8 @@ impl Dialog {
             | Dialog::RemoveSite(_)
             | Dialog::RemoveDevice(_)
             | Dialog::Location(_)
-            | Dialog::Update => {}
+            | Dialog::Update
+            | Dialog::Shortcuts => {}
         }
     }
 }
@@ -339,6 +347,7 @@ impl Root {
         dialog.forget_secrets(cx);
         match self.dialog_prev_focus.take() {
             Some(prev) => window.focus(&prev),
+            None if self.screen == crate::root::Screen::Main => window.focus(&self.workspace_focus),
             None => window.blur(),
         }
         cx.notify();
@@ -358,6 +367,9 @@ impl Root {
     /// closes as "Done" does; on the export's "Replace …?" it goes back to the form, as that
     /// step's Cancel does.
     pub fn cancel_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker_open {
+            return;
+        }
         match &self.dialog {
             Some(dialog) if dialog.busy() => {}
             Some(Dialog::Update) if self.update.is_busy() || self.update.is_downloading() => {}
@@ -379,7 +391,13 @@ impl Root {
             }
             Some(Dialog::Setup(_)) => self.confirm_setup(window, cx),
             // Removing takes a click on the button.
-            Some(Dialog::RemoveSite(_) | Dialog::RemoveDevice(_) | Dialog::Update) | None => {}
+            Some(
+                Dialog::RemoveSite(_)
+                | Dialog::RemoveDevice(_)
+                | Dialog::Update
+                | Dialog::Shortcuts,
+            )
+            | None => {}
         }
     }
 
@@ -394,6 +412,7 @@ impl Root {
             Dialog::Location(d) => self.location_dialog_frame(d, cx),
             Dialog::Setup(s) => self.setup_frame(s, cx),
             Dialog::Update => self.update_dialog_frame(cx),
+            Dialog::Shortcuts => self.shortcuts_dialog_frame(cx),
         };
         Some(
             frame

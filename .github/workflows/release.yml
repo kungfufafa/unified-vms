@@ -133,6 +133,17 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -s -k "$pw" "$kc" > /dev/null
           security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
           echo "MACOS_SIGN_IDENTITY=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
+      - name: Ensure Inno Setup 6 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          )
+          if (-not ($candidates | Where-Object { Test-Path $_ })) {
+            choco install innosetup --no-progress -y
+          }
       - name: Package
         shell: bash
         run: |
@@ -181,7 +192,7 @@ jobs:
             xcrun stapler validate "$dmg"
             spctl --assess --type open --context context:primary-signature -v "$dmg"
           done
-      - name: Smoke-test bundled GStreamer (Windows)
+      - name: Smoke-test bundled GStreamer and installer (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -195,10 +206,23 @@ jobs:
             & "$($stage.FullName)\bin\gst-inspect-1.0.exe" --exists $e
             if ($LASTEXITCODE -ne 0) { throw "bundled GStreamer is missing $e" }
           }
+          $setup = Get-ChildItem dist -Filter '*-windows-x86_64-setup.exe' | Select-Object -First 1
+          if (-not $setup) { throw 'Windows installer *-setup.exe missing from dist' }
+          $installed = Join-Path $env:RUNNER_TEMP 'vms-installed-smoke'
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=""$installed""" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installer smoke install failed with exit code $($p.ExitCode)" }
+          if (-not (Test-Path "$installed\bin\unified-vms.exe")) { throw 'Installed binary missing' }
+          if (-not (Test-Path "$installed\unins000.exe")) { throw 'Installed uninstaller missing' }
+          $env:PATH = "$installed\bin;C:\Windows\System32;C:\Windows"
+          $env:GST_PLUGIN_SYSTEM_PATH_1_0 = "$installed\lib\gstreamer-1.0"
+          $env:GST_PLUGIN_SCANNER_1_0 = "$installed\libexec\gstreamer-1.0\gst-plugin-scanner.exe"
+          & "$installed\bin\gst-inspect-1.0.exe" --exists rtspsrc
+          if ($LASTEXITCODE -ne 0) { throw 'Installed GStreamer plugin inspect failed' }
       - uses: actions/upload-artifact@v4
         with:
           name: unified-vms-${{ matrix.name }}
           path: |
+            dist/*-setup.exe
             dist/*.zip
             dist/*.dmg
             dist/*.tar.gz

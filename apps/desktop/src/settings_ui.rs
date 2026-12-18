@@ -1,0 +1,578 @@
+//! System Settings Hub (`Page::Settings`, `07.3`) and Top-Right Account Popover Menu (`03.8`).
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+
+use crate::root::{Page, Root, SECRETS_TITLE, secrets_help};
+use crate::theme::*;
+use crate::update_ui::UpdateStatus;
+
+const VENDOR_INTEGRATIONS: [(&str, bool); 8] = [
+    ("Hikvision Local", true),
+    ("Hik-Connect Cloud", true),
+    ("Dahua Local", true),
+    ("Dahua P2P", true),
+    ("EZVIZ Local", true),
+    ("EZVIZ Cloud", true),
+    ("Imou P2P", true),
+    ("Generic RTSP (legacy)", false),
+];
+
+impl Root {
+    /// Clean 2-column System Settings workspace reached via the left-rail Settings gear or Account menu.
+    pub fn render_settings_page(&self, cx: &mut Context<Self>) -> Div {
+        let admin = self.perms.manage_device;
+        let export_running = self.rec.export_cancel.is_some();
+        let scard = |icon_path: &'static str, title: &'static str, sub: &'static str, body: Div| {
+            card()
+                .flex_1()
+                .min_w(px(420.))
+                .gap(px(0.))
+                .p(px(0.))
+                .child(
+                    div()
+                        .px(px(14.))
+                        .py(px(12.))
+                        .border_b_1()
+                        .border_color(hairline())
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(icon(icon_path).text_color(rgb(colors().accent_ink)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .child(heading(title))
+                                .child(hint(sub)),
+                        ),
+                )
+                .child(div().p(px(14.)).flex().flex_col().gap(px(10.)).child(body))
+        };
+
+        let uvms_card = scard(
+            crate::assets::ICON_HARD_DRIVE,
+            "Setup file (.uvms)",
+            "Encrypted AES-256-GCM workstation backup & migration",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .pb(px(10.))
+                        .border_b_1()
+                        .border_color(hairline())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(heading("Export setup file"))
+                                .child(hint(
+                                    "Sites, devices, layouts + optional System-owner accounts",
+                                )),
+                        )
+                        .child(
+                            icon_label_button(
+                                "set-uvms-export",
+                                crate::assets::ICON_SETUP,
+                                "Export…",
+                            )
+                            .when(!admin || self.devices.is_empty(), |b| {
+                                b.opacity(0.5).cursor_default()
+                            })
+                            .when(
+                                admin && !self.devices.is_empty(),
+                                |b| {
+                                    b.on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_export_setup(window, cx)
+                                    }))
+                                },
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(heading("Import setup file"))
+                                .child(hint(
+                                    "Dry-run collision preview + safe 64-host connection check",
+                                )),
+                        )
+                        .child(
+                            icon_label_button(
+                                "set-uvms-import",
+                                crate::assets::ICON_DOWNLOAD,
+                                "Import…",
+                            )
+                            .when(!admin, |b| b.opacity(0.5).cursor_default())
+                            .when(admin, |b| {
+                                b.on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_import_setup(window, cx)
+                                }))
+                            }),
+                        ),
+                ),
+        );
+
+        let update_state_line = match &self.update.status {
+            UpdateStatus::Available(rel) => {
+                format!("Version {} available (SHA-256 verified release)", rel.tag)
+            }
+            UpdateStatus::Checking => "Checking GitHub releases…".into(),
+            UpdateStatus::Downloading { .. } => "Downloading signed installer…".into(),
+            UpdateStatus::Verifying { .. } => "Verifying SHA-256 checksum…".into(),
+            UpdateStatus::DownloadedManual { release, .. } => {
+                format!("{} downloaded and verified", release.tag)
+            }
+            UpdateStatus::UpToDate { .. } => {
+                format!("Up to date ({})", self.update.current.display)
+            }
+            _ => format!("Current version: {}", self.update.current.display),
+        };
+        let update_card = scard(
+            crate::assets::ICON_PROBE,
+            "Software update",
+            "Signed desktop releases & active MP4 export guard",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(heading(update_state_line))
+                                .child(hint("Checks SHA-256 digest before prompting to restart")),
+                        )
+                        .child(
+                            button("set-open-update", "Check & manage…")
+                                .when(!admin, |b| b.opacity(0.5).cursor_default())
+                                .when(admin, |b| {
+                                    b.on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_update_dialog(window, cx)
+                                    }))
+                                }),
+                        ),
+                )
+                .when(export_running, |d| {
+                    d.child(notice(
+                        NoticeKind::Warn,
+                        "Active MP4 export running",
+                        "Restarts for software updates are guarded until the running export finishes or is cancelled.",
+                    ))
+                }),
+        );
+
+        let keyring_card = scard(
+            crate::assets::ICON_KEY,
+            "Device passwords & OS keyring",
+            "Platform credential storage backend",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(if !admin {
+                                    status_pill("Managed by administrators", colors().muted, false)
+                                } else {
+                                    status_pill(
+                                        if self.secrets_ok {
+                                            "OS Keyring Ready"
+                                        } else {
+                                            SECRETS_TITLE
+                                        },
+                                        if self.secrets_ok {
+                                            colors().ok
+                                        } else {
+                                            colors().warn
+                                        },
+                                        true,
+                                    )
+                                })
+                                .child(hint(format!("Backend: {}", self.app.secret_backend()))),
+                        )
+                        .when(admin, |d| {
+                            d.child(button("set-recheck-keyring", "Re-check keyring").on_click(
+                                cx.listener(|this, _, _, cx| this.check_secrets(true, cx)),
+                            ))
+                        }),
+                )
+                .when(!self.secrets_ok, |d| {
+                    d.child(notice(NoticeKind::Warn, SECRETS_TITLE, secrets_help()))
+                }),
+        );
+
+        let user = self.app.current_user();
+        let appearance_card = scard(
+            crate::assets::ICON_SLIDERS,
+            "Appearance & operator session",
+            "Theme parity with #090908 dark video surface",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(heading("Interface theme"))
+                        .child(
+                            segmented().children(
+                                [
+                                    (ThemeMode::Dark, "Dark · Carbon"),
+                                    (ThemeMode::Light, "Light · Paper"),
+                                ]
+                                .into_iter()
+                                .map(|(m, lbl)| {
+                                    toggle(("set-theme", m as usize), lbl, mode() == m)
+                                        .h(px(26.))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if mode() != m && toggle_mode().is_err() {
+                                                this.set_status(
+                                                    "Theme changed, could not persist",
+                                                    true,
+                                                );
+                                            }
+                                            cx.refresh_windows();
+                                        }))
+                                }),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .pt(px(10.))
+                        .border_t_1()
+                        .border_color(hairline())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(heading(
+                                    user.as_ref()
+                                        .map(|u| format!("{} ({})", u.display_name, u.role.label()))
+                                        .unwrap_or_else(|| "Active session".into()),
+                                ))
+                                .child(hint("12-hour workstation session token")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    icon_label_button(
+                                        "set-shortcuts",
+                                        crate::assets::ICON_KEYBOARD,
+                                        "Shortcuts",
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.open_shortcuts_dialog(window, cx)
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    icon_label_button(
+                                        "set-signout",
+                                        crate::assets::ICON_LOG_OUT,
+                                        "Sign out",
+                                    )
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.logout(window, cx)),
+                                    ),
+                                ),
+                        ),
+                ),
+        );
+
+        let integrations_card = scard(
+            crate::assets::ICON_DEVICE,
+            "Supported connection modes",
+            "7 active vendor adapters + read-only legacy RTSP catalog",
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .children(VENDOR_INTEGRATIONS.into_iter().map(|(label_txt, active)| {
+                    div()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .border_1()
+                        .border_color(if active {
+                            rgba((colors().accent << 8) | 0x66)
+                        } else {
+                            hairline()
+                        })
+                        .bg(if active {
+                            rgba((colors().accent << 8) | 0x1a)
+                        } else {
+                            rgb(colors().bg)
+                        })
+                        .font_family(MONO)
+                        .text_size(px(11.))
+                        .when(!active, |d| d.opacity(0.5))
+                        .text_color(rgb(if active {
+                            colors().accent_ink
+                        } else {
+                            colors().muted
+                        }))
+                        .child(label_txt)
+                })),
+        );
+
+        div()
+            .max_w(px(1160.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(14.))
+                    .child(uvms_card)
+                    .child(update_card),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(14.))
+                    .child(keyring_card)
+                    .child(appearance_card),
+            )
+            .child(integrations_card)
+    }
+
+    /// Top-right Account & System quick menu (`03.8`).
+    pub fn render_account_menu(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if !self.account_menu_open {
+            return None;
+        }
+        let user = self.app.current_user()?;
+        let admin = self.perms.manage_device;
+        let menu_item = |id: &'static str,
+                         icon_path: &'static str,
+                         label_txt: &'static str,
+                         right_hint: &'static str| {
+            row(id)
+                .h(px(32.))
+                .px(px(10.))
+                .child(icon(icon_path))
+                .child(div().flex_1().min_w_0().truncate().child(label_txt))
+                .when(!right_hint.is_empty(), |d| d.child(meta(right_hint)))
+        };
+        Some(
+            div()
+                .id("account-menu-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.account_menu_open = false;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("account-menu-pop")
+                        .debug_selector(|| "account-menu-pop".into())
+                        .occlude()
+                        .absolute()
+                        .top(px(52.))
+                        .right(px(12.))
+                        .w(px(276.))
+                        .bg(rgb(colors().card))
+                        .border_1()
+                        .border_color(hairline())
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .p(px(12.))
+                                .border_b_1()
+                                .border_color(hairline())
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(avatar_box(
+                                    crate::users::user_initials(&user.display_name),
+                                    30.,
+                                    user.role == vms_domain::Role::SystemOwner,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(user.display_name),
+                                        )
+                                        .child(
+                                            hint(format!(
+                                                "{} · {}",
+                                                user.username,
+                                                user.role.label()
+                                            ))
+                                            .truncate(),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .p(px(6.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    menu_item(
+                                        "acct-theme",
+                                        if mode() == ThemeMode::Dark {
+                                            crate::assets::ICON_SUN
+                                        } else {
+                                            crate::assets::ICON_MOON
+                                        },
+                                        "Switch Dark / Light",
+                                        if mode() == ThemeMode::Dark {
+                                            "Dark"
+                                        } else {
+                                            "Light"
+                                        },
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.account_menu_open = false;
+                                            if toggle_mode().is_err() {
+                                                this.set_status(
+                                                    "Theme changed, could not persist",
+                                                    true,
+                                                );
+                                            }
+                                            cx.refresh_windows();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    menu_item(
+                                        "acct-shortcuts",
+                                        crate::assets::ICON_KEYBOARD,
+                                        "Keyboard shortcuts",
+                                        "?",
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.open_shortcuts_dialog(window, cx)
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    menu_item(
+                                        "acct-settings",
+                                        crate::assets::ICON_SETTINGS,
+                                        "System settings & .uvms",
+                                        "",
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.account_menu_open = false;
+                                            this.switch_page(Page::Settings, window, cx);
+                                        },
+                                    )),
+                                )
+                                .when(admin, |d| {
+                                    d.child(
+                                        menu_item(
+                                            "acct-setup",
+                                            crate::assets::ICON_SETUP,
+                                            "Export / import .uvms…",
+                                            "",
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.account_menu_open = false;
+                                                this.open_setup_chooser(window, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        menu_item(
+                                            "acct-update",
+                                            crate::assets::ICON_PROBE,
+                                            "Software update…",
+                                            "",
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.account_menu_open = false;
+                                                this.open_update_dialog(window, cx);
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .child(div().h(px(1.)).my(px(4.)).bg(hairline()))
+                                .child(
+                                    menu_item(
+                                        "acct-signout",
+                                        crate::assets::ICON_LOG_OUT,
+                                        "Sign out",
+                                        "",
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.account_menu_open = false;
+                                            this.logout(window, cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                ),
+        )
+    }
+}

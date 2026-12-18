@@ -277,13 +277,26 @@ impl TargetPlatform {
         }
     }
 
+    #[allow(dead_code)]
     pub fn asset_suffix(self) -> Option<&'static str> {
-        match self {
-            Self::MacosUniversal => Some("-macos-universal.dmg"),
-            Self::WindowsX86_64 => Some("-windows-x86_64.zip"),
-            Self::LinuxX86_64 => Some("-linux-x86_64.tar.gz"),
-            Self::Unsupported => None,
-        }
+        preferred_asset_suffixes(self, None).first().copied()
+    }
+}
+
+pub fn preferred_asset_suffixes(
+    platform: TargetPlatform,
+    target: Option<&InstallTarget>,
+) -> &'static [&'static str] {
+    match platform {
+        TargetPlatform::MacosUniversal => &["-macos-universal.dmg"],
+        TargetPlatform::WindowsX86_64 => match target {
+            Some(InstallTarget::WindowsPortable { .. }) => {
+                &["-windows-x86_64.zip", "-windows-x86_64-setup.exe"]
+            }
+            _ => &["-windows-x86_64-setup.exe", "-windows-x86_64.zip"],
+        },
+        TargetPlatform::LinuxX86_64 => &["-linux-x86_64.tar.gz"],
+        TargetPlatform::Unsupported => &[],
     }
 }
 
@@ -316,9 +329,19 @@ impl ManualReason {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallTarget {
-    MacosApp { app_bundle: PathBuf },
-    WindowsPortable { install_dir: PathBuf },
-    LinuxBinary { exe_path: PathBuf },
+    MacosApp {
+        app_bundle: PathBuf,
+    },
+    WindowsInstaller {
+        install_dir: PathBuf,
+        writable: bool,
+    },
+    WindowsPortable {
+        install_dir: PathBuf,
+    },
+    LinuxBinary {
+        exe_path: PathBuf,
+    },
     ManualOnly(ManualReason),
 }
 
@@ -371,6 +394,7 @@ pub fn classify_install_target(
     platform: TargetPlatform,
     exe_path: &Path,
     has_windows_gst: impl Fn(&Path) -> bool,
+    has_windows_uninstaller: impl Fn(&Path) -> bool,
     is_writable: impl Fn(&Path) -> bool,
 ) -> InstallTarget {
     match platform {
@@ -409,7 +433,12 @@ pub fn classify_install_target(
             if !has_windows_gst(install_dir) {
                 return InstallTarget::ManualOnly(ManualReason::DevBuild);
             }
-            if is_writable(install_dir) {
+            if has_windows_uninstaller(install_dir) {
+                InstallTarget::WindowsInstaller {
+                    install_dir: install_dir.to_path_buf(),
+                    writable: is_writable(install_dir),
+                }
+            } else if is_writable(install_dir) {
                 InstallTarget::WindowsPortable {
                     install_dir: install_dir.to_path_buf(),
                 }
@@ -445,6 +474,7 @@ pub fn detect_install_target() -> InstallTarget {
         TargetPlatform::current(),
         &exe_path,
         |dir| dir.join("lib").join("gstreamer-1.0").is_dir(),
+        |dir| dir.join("unins000.exe").is_file(),
         is_dir_writable,
     )
 }
@@ -523,14 +553,14 @@ impl fmt::Display for UpdateError {
 
 impl std::error::Error for UpdateError {}
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct GhAsset {
     name: String,
     browser_download_url: String,
     size: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct GhRelease {
     tag_name: String,
     draft: bool,
@@ -678,6 +708,61 @@ pub fn validate_archive_entry(entry: &str) -> Result<(), UpdateError> {
     Ok(())
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn validate_pe_executable(bytes: &[u8]) -> Result<(), UpdateError> {
+    let err = || {
+        UpdateError::VerificationFailed(
+            "downloaded installer is not a valid Windows x86_64 executable".to_string(),
+        )
+    };
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return Err(err());
+    }
+    let pe_off = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    if pe_off.checked_add(6).is_none_or(|end| end > bytes.len()) {
+        return Err(err());
+    }
+    if &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
+        return Err(err());
+    }
+    let machine = u16::from_le_bytes([bytes[pe_off + 4], bytes[pe_off + 5]]);
+    if machine != 0x8664 {
+        return Err(err());
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn build_inno_setup_arg_line(
+    install_dir: &Path,
+    needs_elevation: bool,
+) -> Result<String, UpdateError> {
+    let raw = install_dir.to_string_lossy();
+    if raw.is_empty() || raw.contains('"') || raw.contains('\0') {
+        return Err(UpdateError::InstallFailed(
+            "install directory path contains unsupported characters".to_string(),
+        ));
+    }
+    if needs_elevation {
+        Ok(format!(
+            "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /DIR=\"{raw}\""
+        ))
+    } else {
+        Ok(format!(
+            "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /CURRENTUSER /DIR=\"{raw}\""
+        ))
+    }
+}
+
+pub fn is_direct_installer_package(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "exe" | "msi" | "dmg" | "pkg"
+        )
+    })
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn parse_team_identifier(codesign_stderr: &str) -> Option<String> {
     for line in codesign_stderr.lines() {
@@ -759,9 +844,10 @@ fn select_release<'a>(
     releases: &'a [GhRelease],
     current: &Version,
     platform: TargetPlatform,
+    target: Option<&InstallTarget>,
     include_prereleases: bool,
 ) -> Option<SelectedRelease<'a>> {
-    let suffix = platform.asset_suffix();
+    let suffixes = preferred_asset_suffixes(platform, target);
     let mut best: Option<SelectedRelease<'a>> = None;
     for gh in releases {
         if gh.draft {
@@ -778,7 +864,7 @@ fn select_release<'a>(
         }
         let is_newer = best.as_ref().is_none_or(|b| version > b.version);
         if is_newer {
-            let platform_asset = suffix.and_then(|sfx| {
+            let platform_asset = suffixes.iter().find_map(|sfx| {
                 gh.assets
                     .iter()
                     .find(|a| a.name.ends_with(sfx) && is_safe_asset_filename(&a.name))
@@ -795,9 +881,19 @@ fn select_release<'a>(
     best
 }
 
+#[allow(dead_code)]
 pub fn check_for_update(
     current: &CurrentVersion,
     platform: TargetPlatform,
+    config: &UpdateConfig,
+) -> Result<CheckOutcome, UpdateError> {
+    check_for_update_for_target(current, platform, None, config)
+}
+
+pub fn check_for_update_for_target(
+    current: &CurrentVersion,
+    platform: TargetPlatform,
+    target: Option<&InstallTarget>,
     config: &UpdateConfig,
 ) -> Result<CheckOutcome, UpdateError> {
     validate_download_url(&config.releases_url, config)?;
@@ -829,6 +925,7 @@ pub fn check_for_update(
         &releases,
         &current.version,
         platform,
+        target,
         config.include_prereleases,
     ) else {
         return Ok(CheckOutcome::UpToDate);
@@ -1304,6 +1401,57 @@ Start-Process -FilePath (Join-Path $InstallDir 'bin\unified-vms.exe') -WorkingDi
 "#;
 
 #[cfg(target_os = "windows")]
+const WINDOWS_INSTALLER_SCRIPT: &str = r#"param(
+    [int]$AppPid,
+    [string]$InstallDir,
+    [string]$InstallerPath,
+    [string]$InstallerArgs,
+    [string]$NeedsElevation,
+    [string]$StagingRoot
+)
+$ErrorActionPreference = 'Stop'
+for ($i = 0; $i -lt 150; $i++) {
+    if (-not (Get-Process -Id $AppPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 200
+}
+Start-Sleep -Milliseconds 300
+$proc = if ($NeedsElevation -eq '1') {
+    Start-Process -FilePath $InstallerPath -ArgumentList $InstallerArgs -Verb RunAs -Wait -PassThru
+} else {
+    Start-Process -FilePath $InstallerPath -ArgumentList $InstallerArgs -Wait -PassThru
+}
+if ($proc.ExitCode -ne 0) { exit $proc.ExitCode }
+Remove-Item -Recurse -Force $StagingRoot -ErrorAction SilentlyContinue
+Start-Process -FilePath (Join-Path $InstallDir 'bin\unified-vms.exe') -WorkingDirectory $InstallDir
+"#;
+
+#[cfg(target_os = "windows")]
+fn read_authenticode_subject(path: &Path) -> Result<Option<String>, UpdateError> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "$s = Get-AuthenticodeSignature -LiteralPath $env:VMS_SIG_PATH; if ($s.Status -eq 'Valid' -and $s.SignerCertificate) { Write-Output $s.SignerCertificate.Subject }",
+        ])
+        .env("VMS_SIG_PATH", path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| UpdateError::VerificationFailed(e.to_string()))?;
+    if !out.status.success() {
+        return Err(UpdateError::VerificationFailed(
+            "could not inspect installer Authenticode signature".to_string(),
+        ));
+    }
+    let subject = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok((!subject.is_empty()).then_some(subject))
+}
+
+#[cfg(target_os = "windows")]
 fn launch_platform_update(
     target: &InstallTarget,
     archive: &Path,
@@ -1311,11 +1459,92 @@ fn launch_platform_update(
 ) -> Result<(), UpdateError> {
     use std::os::windows::process::CommandExt;
 
-    let InstallTarget::WindowsPortable { install_dir } = target else {
-        return Err(UpdateError::InstallFailed(
-            "this installation cannot update automatically".to_string(),
-        ));
+    let (install_dir, writable) = match target {
+        InstallTarget::WindowsInstaller {
+            install_dir,
+            writable,
+        } => (install_dir.clone(), *writable),
+        InstallTarget::WindowsPortable { install_dir } => (install_dir.clone(), true),
+        _ => {
+            return Err(UpdateError::InstallFailed(
+                "this installation cannot update automatically".to_string(),
+            ));
+        }
     };
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let pid = std::process::id().to_string();
+
+    let is_exe = archive
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+
+    if is_exe {
+        let mut head = Vec::new();
+        File::open(archive)
+            .map_err(|e| UpdateError::VerificationFailed(e.to_string()))?
+            .take(4096)
+            .read_to_end(&mut head)
+            .map_err(|e| UpdateError::VerificationFailed(e.to_string()))?;
+        validate_pe_executable(&head)?;
+
+        if let Ok(current_exe) = std::env::current_exe()
+            && let Some(running_subject) = read_authenticode_subject(&current_exe)?
+        {
+            let staged_subject = read_authenticode_subject(archive)?;
+            if staged_subject.as_deref() != Some(running_subject.as_str()) {
+                return Err(UpdateError::VerificationFailed(
+                    "downloaded installer signature does not match the running application"
+                        .to_string(),
+                ));
+            }
+        }
+
+        let installer_args = build_inno_setup_arg_line(&install_dir, !writable)?;
+        let script_path = staging.join("run-installer.ps1");
+        fs::write(&script_path, WINDOWS_INSTALLER_SCRIPT)
+            .map_err(|e| UpdateError::InstallFailed(e.to_string()))?;
+
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script_path)
+            .args(["-AppPid", &pid, "-InstallDir"])
+            .arg(&install_dir)
+            .arg("-InstallerPath")
+            .arg(archive)
+            .args([
+                "-InstallerArgs",
+                &installer_args,
+                "-NeedsElevation",
+                if writable { "0" } else { "1" },
+            ])
+            .arg("-StagingRoot")
+            .arg(staging)
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| UpdateError::InstallFailed(e.to_string()))?;
+
+        return Ok(());
+    }
+
+    if !writable {
+        return Err(UpdateError::InstallFailed(
+            "install directory is not writable for zip update".to_string(),
+        ));
+    }
 
     let list = Command::new("tar.exe")
         .arg("-tf")
@@ -1362,9 +1591,6 @@ fn launch_platform_update(
     fs::write(&script_path, WINDOWS_SWAP_SCRIPT)
         .map_err(|e| UpdateError::InstallFailed(e.to_string()))?;
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    let pid = std::process::id().to_string();
     Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -1610,6 +1836,7 @@ mod tests {
             &releases,
             &ver("0.1.0"),
             TargetPlatform::MacosUniversal,
+            None,
             false,
         )
         .unwrap();
@@ -1625,10 +1852,91 @@ mod tests {
             &releases,
             &ver("0.2.0-alpha"),
             TargetPlatform::MacosUniversal,
+            None,
             true,
         )
         .unwrap();
         assert_eq!(sel_pre.version, ver("0.2.0"));
+    }
+
+    #[test]
+    fn windows_release_selection_prefers_setup_exe_for_installer_and_zip_for_portable() {
+        let dual_assets = vec![
+            GhAsset {
+                name: "unified-vms-v0.2.0-windows-x86_64.zip".to_string(),
+                browser_download_url: "https://github.com/kungfufafa/unified-vms/releases/download/v0.2.0/unified-vms-v0.2.0-windows-x86_64.zip".to_string(),
+                size: 1000,
+            },
+            GhAsset {
+                name: "unified-vms-v0.2.0-windows-x86_64-setup.exe".to_string(),
+                browser_download_url: "https://github.com/kungfufafa/unified-vms/releases/download/v0.2.0/unified-vms-v0.2.0-windows-x86_64-setup.exe".to_string(),
+                size: 900,
+            },
+            GhAsset {
+                name: "SHA256SUMS.txt".to_string(),
+                browser_download_url: "https://github.com/kungfufafa/unified-vms/releases/download/v0.2.0/SHA256SUMS.txt".to_string(),
+                size: 120,
+            },
+        ];
+        let releases = vec![GhRelease {
+            tag_name: "v0.2.0".to_string(),
+            draft: false,
+            published_at: None,
+            html_url: "https://github.com/kungfufafa/unified-vms/releases/tag/v0.2.0".to_string(),
+            body: None,
+            assets: dual_assets.clone(),
+        }];
+
+        let installer_target = InstallTarget::WindowsInstaller {
+            install_dir: PathBuf::from("C:/Users/demo/AppData/Local/Programs/Unified VMS"),
+            writable: true,
+        };
+        let sel_inst = select_release(
+            &releases,
+            &ver("0.1.0"),
+            TargetPlatform::WindowsX86_64,
+            Some(&installer_target),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            sel_inst.platform_asset.unwrap().name,
+            "unified-vms-v0.2.0-windows-x86_64-setup.exe"
+        );
+
+        let portable_target = InstallTarget::WindowsPortable {
+            install_dir: PathBuf::from("D:/Portable/UnifiedVMS"),
+        };
+        let sel_port = select_release(
+            &releases,
+            &ver("0.1.0"),
+            TargetPlatform::WindowsX86_64,
+            Some(&portable_target),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            sel_port.platform_asset.unwrap().name,
+            "unified-vms-v0.2.0-windows-x86_64.zip"
+        );
+
+        // Fallback: if only portable .zip is published, installer builds still match it.
+        let zip_only = vec![GhRelease {
+            assets: vec![dual_assets[0].clone(), dual_assets[2].clone()],
+            ..releases[0].clone()
+        }];
+        let sel_fallback = select_release(
+            &zip_only,
+            &ver("0.1.0"),
+            TargetPlatform::WindowsX86_64,
+            Some(&installer_target),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            sel_fallback.platform_asset.unwrap().name,
+            "unified-vms-v0.2.0-windows-x86_64.zip"
+        );
     }
 
     #[test]
@@ -1729,6 +2037,7 @@ mod tests {
                 TargetPlatform::MacosUniversal,
                 Path::new("/Applications/Unified VMS.app/Contents/MacOS/unified-vms"),
                 |_| false,
+                |_| false,
                 |_| true
             ),
             InstallTarget::MacosApp {
@@ -1740,6 +2049,7 @@ mod tests {
                 TargetPlatform::MacosUniversal,
                 Path::new("/Volumes/Unified VMS/Unified VMS.app/Contents/MacOS/unified-vms"),
                 |_| false,
+                |_| false,
                 |_| true
             ),
             InstallTarget::ManualOnly(ManualReason::TranslocatedOrReadOnly)
@@ -1749,15 +2059,49 @@ mod tests {
                 TargetPlatform::MacosUniversal,
                 Path::new("/Users/dev/unified-vms/target/debug/unified-vms"),
                 |_| false,
+                |_| false,
                 |_| true
             ),
             InstallTarget::ManualOnly(ManualReason::DevBuild)
         );
+        let per_user_inst = classify_install_target(
+            TargetPlatform::WindowsX86_64,
+            Path::new("C:/Users/demo/AppData/Local/Programs/Unified VMS/bin/unified-vms.exe"),
+            |_| true,
+            |_| true,
+            |_| true,
+        );
+        assert_eq!(
+            per_user_inst,
+            InstallTarget::WindowsInstaller {
+                install_dir: PathBuf::from("C:/Users/demo/AppData/Local/Programs/Unified VMS"),
+                writable: true,
+            }
+        );
+        assert!(per_user_inst.can_auto_update());
+
+        let system_inst = classify_install_target(
+            TargetPlatform::WindowsX86_64,
+            Path::new("C:/Program Files/Unified VMS/bin/unified-vms.exe"),
+            |_| true,
+            |_| true,
+            |_| false,
+        );
+        assert_eq!(
+            system_inst,
+            InstallTarget::WindowsInstaller {
+                install_dir: PathBuf::from("C:/Program Files/Unified VMS"),
+                writable: false,
+            }
+        );
+        assert!(system_inst.can_auto_update());
+
         assert_eq!(
             classify_install_target(
                 TargetPlatform::WindowsX86_64,
                 Path::new("C:/UnifiedVMS/bin/unified-vms.exe"),
                 |_| true,
+                |_| false,
                 |_| true
             ),
             InstallTarget::WindowsPortable {
@@ -1766,8 +2110,19 @@ mod tests {
         );
         assert_eq!(
             classify_install_target(
+                TargetPlatform::WindowsX86_64,
+                Path::new("C:/ReadOnly/UnifiedVMS/bin/unified-vms.exe"),
+                |_| true,
+                |_| false,
+                |_| false
+            ),
+            InstallTarget::ManualOnly(ManualReason::NotWritable)
+        );
+        assert_eq!(
+            classify_install_target(
                 TargetPlatform::LinuxX86_64,
                 Path::new("/home/user/unified-vms/unified-vms"),
+                |_| false,
                 |_| false,
                 |_| false
             ),
@@ -1778,10 +2133,58 @@ mod tests {
                 TargetPlatform::Unsupported,
                 Path::new("/bin/unified-vms"),
                 |_| false,
+                |_| false,
                 |_| true
             ),
             InstallTarget::ManualOnly(ManualReason::UnsupportedPlatform)
         );
+    }
+
+    #[test]
+    fn validate_pe_executable_accepts_x64_pe_and_rejects_invalid_headers() {
+        let mut pe = vec![0u8; 0x90];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        assert!(validate_pe_executable(&pe).is_ok());
+
+        let mut wrong_arch = pe.clone();
+        wrong_arch[0x84..0x86].copy_from_slice(&0x014Cu16.to_le_bytes());
+        assert!(matches!(
+            validate_pe_executable(&wrong_arch),
+            Err(UpdateError::VerificationFailed(_))
+        ));
+        assert!(validate_pe_executable(b"not-a-pe").is_err());
+    }
+
+    #[test]
+    fn build_inno_setup_arg_line_quotes_spaces_and_handles_elevation() {
+        let p = Path::new(r"C:\Users\A B\AppData\Local\Programs\Unified VMS");
+        assert_eq!(
+            build_inno_setup_arg_line(p, false).unwrap(),
+            r#"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /CURRENTUSER /DIR="C:\Users\A B\AppData\Local\Programs\Unified VMS""#
+        );
+        assert_eq!(
+            build_inno_setup_arg_line(p, true).unwrap(),
+            r#"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /DIR="C:\Users\A B\AppData\Local\Programs\Unified VMS""#
+        );
+        assert!(build_inno_setup_arg_line(Path::new(r#"C:\bad"path"#), false).is_err());
+    }
+
+    #[test]
+    fn is_direct_installer_package_recognizes_setup_binaries() {
+        assert!(is_direct_installer_package(Path::new(
+            "unified-vms-setup.exe"
+        )));
+        assert!(is_direct_installer_package(Path::new("UNIFIED-VMS.MSI")));
+        assert!(is_direct_installer_package(Path::new("UnifiedVMS.dmg")));
+        assert!(!is_direct_installer_package(Path::new(
+            "unified-vms-windows.zip"
+        )));
+        assert!(!is_direct_installer_package(Path::new(
+            "unified-vms-linux.tar.gz"
+        )));
     }
 
     #[test]
