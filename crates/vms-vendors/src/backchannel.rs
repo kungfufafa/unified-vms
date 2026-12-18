@@ -406,10 +406,23 @@ impl Line {
         Ok(())
     }
 
-    /// Ends the talk.
+    /// Ends the talk: sends `TEARDOWN`, half-closes the write side, and drains queued camera
+    /// replies so Windows does not reset the connection before the camera reads `TEARDOWN`.
     pub(crate) fn close(mut self) {
         let _ = self.stream.write_all(self.teardown.as_bytes());
-        let _ = self.stream.shutdown(Shutdown::Both);
+        let _ = self.stream.flush();
+        let _ = self.stream.shutdown(Shutdown::Write);
+        let _ = self
+            .stream
+            .set_read_timeout(Some(Duration::from_millis(500)));
+        let mut scratch = [0u8; 1024];
+        let mut drained = 0usize;
+        while drained < MAX_BODY {
+            match self.stream.read(&mut scratch) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
     }
 }
 
