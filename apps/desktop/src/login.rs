@@ -220,7 +220,7 @@ impl Root {
                             .text_color(rgb(colors().text))
                             .child("Unified VMS"),
                     )
-                    .child(meta(env!("CARGO_PKG_VERSION")).flex_none())
+                    .child(meta(crate::updater::CurrentVersion::detect().display).flex_none())
                     .child(vrule())
                     .child(
                         section_label(if bootstrap {
