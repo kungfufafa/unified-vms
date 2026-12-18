@@ -75,6 +75,7 @@ impl Root {
                         badge: Option<(u32, Option<String>)>| {
             div()
                 .id(id)
+                .flex_none()
                 .relative()
                 .size(px(38.))
                 .flex()
@@ -147,6 +148,7 @@ impl Root {
                 .child(
                     div()
                         .id("rail-logo")
+                        .flex_none()
                         .w_full()
                         .h(px(48.))
                         .mb(px(4.))
@@ -182,7 +184,7 @@ impl Root {
                             } else {
                                 self.alarms.unseen.to_string()
                             };
-                            (colors().danger, Some(txt))
+                            (DESTRUCTIVE_BG, Some(txt))
                         }),
                     )
                     .on_click(
@@ -316,25 +318,27 @@ impl Root {
                 Page::Audit => ("Audit Trail", "Tamper-evident SHA-256 log and CSV export"),
                 Page::Settings => (
                     "System Settings",
-                    "Setup backups, updates, keyring, and session",
+                    "Setup backups, updates, password vault, and session",
                 ),
                 Page::Live => unreachable!(),
             };
             div()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap(px(10.))
                 .child(
                     div()
+                        .flex_none()
                         .text_size(px(14.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(colors().text))
                         .child(title),
                 )
                 .child(vrule())
-                .child(div().flex_1().min_w_0().truncate().child(hint(sub)))
+                .child(hint(sub).flex_1().clip_line())
         };
 
         let alarms_on = self.alarms.on();
@@ -389,7 +393,7 @@ impl Root {
                                 .text_size(px(11.5))
                                 .text_color(rgb(colors().warn))
                                 .cursor_pointer()
-                                .tooltip(tooltip("OS keyring locked — open Settings"))
+                                .tooltip(tooltip("Password vault unavailable — open Settings"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.switch_page(Page::Settings, window, cx)
                                 }))
@@ -398,7 +402,7 @@ impl Root {
                                         .size(px(13.))
                                         .text_color(rgb(colors().warn)),
                                 )
-                                .child("Keyring locked"),
+                                .child("Vault unavailable"),
                         )
                     })
                     .child(
@@ -624,16 +628,30 @@ impl Root {
             }
         };
 
-        div().size_full().flex().child(left_rail).child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(topbar)
-                .child(div().flex_1().min_h_0().overflow_hidden().child(content)),
-        )
+        div()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .child(left_rail)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(topbar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(content),
+                    ),
+            )
     }
 
     fn render_live(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -688,75 +706,82 @@ impl Root {
         let admin = self.perms.manage_device;
         let content = if admin {
             div()
-                .w(px(620.))
+                .w(px(600.))
                 .max_w_full()
-                .p(px(24.))
+                .p(px(28.))
                 .bg(rgb(colors().card))
                 .border_1()
                 .border_color(hairline())
                 .flex()
                 .flex_col()
-                .gap(px(16.))
+                .gap(px(20.))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(4.))
                         .child(
-                            section_label("CONTROL ROOM READY · 0 DEVICES")
-                                .text_color(rgb(colors().accent_ink)),
-                        )
-                        .child(
                             div()
                                 .text_size(px(20.))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .line_height(px(26.))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(colors().text))
                                 .child("Connect your first recorder or camera"),
                         )
-                        .child(hint(
-                            "Auto-scan your local network or pick a brand to connect cameras locally.",
-                        )),
+                        .child(hint("Choose a brand below or scan your local network.")),
                 )
                 .children(self.secrets_notice())
                 .child(
                     div()
+                        .w_full()
                         .grid()
                         .grid_cols(2)
-                        .gap(px(8.))
+                        .gap(px(10.))
                         .children(BRANDS.map(|(vendor, what)| {
+                            let tag = format!("empty-brand-{}", vendor.as_str());
                             brand_card(
                                 SharedString::from(format!("brand-{}", vendor.as_str())),
-                                vendor.label(),
+                                vendor,
                                 what,
                             )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_add_device(Some(vendor), window, cx)
-                            }))
+                            .debug_selector(move || tag.clone())
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.open_add_device(Some(vendor), window, cx)
+                                },
+                            ))
                         })),
                 )
                 .child(
                     div()
-                        .pt(px(4.))
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .gap(px(10.))
                         .child(
-                            primary("empty-scan-lan", "Scan local network").on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_add_device(None, window, cx)
-                                }),
-                            ),
+                            icon_primary(
+                                "empty-scan-lan",
+                                crate::assets::ICON_SEARCH,
+                                "Scan local network",
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.open_add_device(None, window, cx);
+                                    this.find_devices(cx);
+                                },
+                            )),
                         )
                         .child(
                             icon_label_button(
                                 "import-setup",
                                 crate::assets::ICON_HARD_DRIVE,
-                                "Import .uvms setup file",
+                                "Import .uvms",
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_import_setup(window, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_import_setup(window, cx)
+                                }),
+                            ),
                         ),
                 )
         } else {
@@ -775,7 +800,11 @@ impl Root {
                 .flex()
                 .flex_col()
                 .gap(px(10.))
-                .child(status_pill(role_lbl, colors().accent_ink, false))
+                .child(
+                    div()
+                        .flex()
+                        .child(status_pill(role_lbl, colors().accent_ink, false)),
+                )
                 .child(
                     div()
                         .text_size(px(16.))
@@ -902,7 +931,7 @@ impl Root {
             .iter()
             .filter_map(|t| t.channel.as_ref().map(|(id, _)| id.clone()))
             .collect();
-        let mut list = div().flex().flex_col().gap(px(2.));
+        let mut list = div().flex_none().flex().flex_col().gap(px(2.));
         let mut any = false;
         for site in &self.sites {
             let site_hit = hit(&site.name);
@@ -946,6 +975,7 @@ impl Root {
             list = list.child(
                 div()
                     .id(group.clone())
+                    .flex_none()
                     .group(group.clone())
                     .relative()
                     .h(px(24.))
@@ -959,9 +989,7 @@ impl Root {
                     .tooltip(tooltip(format!("{} · {}", site.name, site.timezone)))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
+                            .truncate_at(SIDEBAR_W - 26.)
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(colors().muted))
@@ -1043,9 +1071,7 @@ impl Root {
                             )
                             .child(
                                 div()
-                                    .flex_none()
-                                    .w(px(SIDEBAR_W - 16. - 34. - 24. - 4.))
-                                    .truncate()
+                                    .truncate_at(SIDEBAR_W - 16. - 34. - 24. - 4.)
                                     .text_color(rgb(if shown_now {
                                         colors().text
                                     } else {
@@ -1112,9 +1138,9 @@ impl Root {
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .px(px(4.))
+                .px(px(2.))
                 .h(px(26.))
-                .text_size(px(11.))
+                .text_size(px(10.5))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.drawer_tab = tab;
                     cx.notify();
@@ -1270,8 +1296,7 @@ impl Root {
         let second_line = if admin && self.device_needs_password(dev) {
             div()
                 .id(action("password"))
-                .w(px(name_w))
-                .truncate()
+                .truncate_at(name_w)
                 .text_size(px(12.))
                 .line_height(px(16.))
                 .text_color(rgb(colors().warn))
@@ -1295,12 +1320,12 @@ impl Root {
                 dev.kind.label(),
                 suffix
             ))
-            .w(px(name_w))
-            .truncate()
+            .truncate_at(name_w)
             .into_any_element()
         };
         div()
             .id(group.clone())
+            .flex_none()
             .group(group.clone())
             .relative()
             .h(px(40.))
@@ -1344,8 +1369,7 @@ impl Root {
                     .flex_col()
                     .child(
                         div()
-                            .w(px(name_w))
-                            .truncate()
+                            .truncate_at(name_w)
                             .font_weight(FontWeight::MEDIUM)
                             .child(dev.name.clone()),
                     )

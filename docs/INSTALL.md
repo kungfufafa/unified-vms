@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | Windows 10/11 x86_64 | `unified-vms-*-windows-x86_64-setup.exe` | Run the installer (installs to `%LOCALAPPDATA%\Programs\Unified VMS` with Start Menu shortcut, bundled GStreamer, and 1-click **Update & Restart**; a portable `unified-vms-*-windows-x86_64.zip` is also published). |
 | macOS 11+ (Apple Silicon and Intel) | `unified-vms-*-macos-universal.dmg` | Open the .dmg and drag Unified VMS onto Applications. GStreamer is included. |
-| Linux x86_64 (glibc 2.35+) | `unified-vms-*-linux-x86_64.tar.gz` | Install GStreamer base/good/bad/libav plugins, `libxkbcommon-x11`, a Vulkan driver and GNOME Keyring or KWallet (see `README.txt`), then run `./unified-vms`. |
+| Linux x86_64 (glibc 2.35+) | `unified-vms-*-linux-x86_64.tar.gz` | Install GStreamer base/good/bad/libav plugins, `libxkbcommon-x11`, and a Vulkan driver (see `README.txt`), then run `./unified-vms`. |
 
 `SHA256SUMS.txt` lists the checksum of every download.
 
@@ -86,9 +86,7 @@ set up.
 
 ## Device passwords
 
-Device passwords are kept in the OS password store (Credential Manager, Keychain or Secret Service),
-never in the database. On Linux, GNOME Keyring or KWallet must be installed, running and unlocked.
-Without it the app shows "This computer can't save device passwords" and can't add devices.
+Device passwords are kept out of the SQLite database: on macOS and Linux they are stored in a local AES-256-GCM encrypted vault (`credentials.vault` with `0600` owner-only permissions inside the app data directory), and on Windows in Windows Credential Manager. No OS keyring prompts are required. If the app data directory is unreadable or unwritable, the app shows "This computer can't save device passwords" and blocks adding devices.
 
 ## Status
 

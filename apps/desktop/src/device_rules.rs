@@ -12,15 +12,12 @@ use vms_media::AuthRefusal;
 use crate::organize::grid_for;
 use crate::root::DeviceHealth;
 
-/// Brands the wizard offers, with what each covers (welcome card and Brand step).
+/// Brands the wizard offers, with concise captions (welcome card and Brand step).
 pub const BRANDS: [(Vendor, &str); 4] = [
-    (
-        Vendor::Hikvision,
-        "Cameras, NVRs and DVRs · also HiLook and HiWatch",
-    ),
-    (Vendor::Dahua, "Cameras, NVRs and XVRs"),
-    (Vendor::Ezviz, "Wi-Fi cameras on this network"),
-    (Vendor::Imou, "Add a camera by serial number or label QR"),
+    (Vendor::Hikvision, "NVRs, DVRs & IP cameras · HiLook"),
+    (Vendor::Dahua, "NVRs, XVRs & IP cameras"),
+    (Vendor::Ezviz, "Wi-Fi cameras on local network"),
+    (Vendor::Imou, "Wi-Fi cameras · serial or QR"),
 ];
 
 /// The username every EZVIZ camera uses for local video.

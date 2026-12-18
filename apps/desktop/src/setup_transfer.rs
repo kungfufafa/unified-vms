@@ -2378,8 +2378,7 @@ impl Root {
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w_0()
-                                    .truncate()
+                                    .clip_line()
                                     .font_family(MONO)
                                     .text_size(px(13.))
                                     .text_color(rgb(colors().text))
@@ -2443,8 +2442,7 @@ impl Root {
                 r.child(
                     div()
                         .flex_1()
-                        .min_w_0()
-                        .truncate()
+                        .clip_line()
                         .font_family(MONO)
                         .text_size(px(12.))
                         .text_color(rgb(colors().text_2))
@@ -2661,7 +2659,11 @@ impl Root {
                 .items_center()
                 .gap(px(8.))
                 .child(icon(ICON_LOADER))
-                .child(body_line(check_progress(c.current.max(1), c.total))),
+                .child(
+                    body_line(check_progress(c.current.max(1), c.total))
+                        .flex_1()
+                        .min_w_0(),
+                ),
             (Some(c), true) => body_line(checks_summary(c.connected, c.failed)),
             (None, true) => div(),
         }
@@ -2713,13 +2715,13 @@ fn saved_frame(saved: &SavedSetup, cx: &mut Context<Root>) -> DialogFrame {
                 .gap(px(2.))
                 .child(
                     div()
-                        .truncate()
+                        .truncate_at(438.)
                         .font_family(MONO)
                         .text_size(px(13.))
                         .text_color(rgb(colors().text))
                         .child(file_name),
                 )
-                .child(meta(folder).truncate()),
+                .child(meta(folder).truncate_at(438.)),
         )
         .child(
             div()
@@ -2826,8 +2828,7 @@ fn accounts_section(
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
-                    .truncate()
+                    .clip_line()
                     .text_color(rgb(colors().text))
                     .child(who),
             )

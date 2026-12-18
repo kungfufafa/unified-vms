@@ -411,6 +411,7 @@ impl Root {
                         .id(("alarm-toast", i))
                         .occlude()
                         .w(px(340.))
+                        .overflow_hidden()
                         .p(px(12.))
                         .flex()
                         .flex_col()
@@ -440,7 +441,7 @@ impl Root {
                                             row.camera
                                         ))),
                                 )
-                                .child(meta(self.alarm_time(row)))
+                                .child(meta(self.alarm_time(row)).flex_none())
                                 .child(
                                     icon_button(
                                         ("alarm-dismiss", i),
@@ -459,7 +460,7 @@ impl Root {
                                 ),
                         )
                         .when(!row.device.is_empty(), |d| {
-                            d.child(hint(row.device.clone()).truncate())
+                            d.child(hint(row.device.clone()).truncate_at(314.))
                         })
                         .child(
                             div()
@@ -512,6 +513,8 @@ impl Root {
                     .gap(px(8.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(220.))
                             .flex()
                             .flex_col()
                             .gap(px(4.))
@@ -594,12 +597,13 @@ impl Root {
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .overflow_hidden()
                                     .flex()
                                     .flex_col()
                                     .child(one_line(row.camera.clone()))
-                                    .child(hint(row.device.clone()).truncate()),
+                                    .child(hint(row.device.clone()).clip_line()),
                             )
-                            .child(meta("View live"))
+                            .child(meta("View live").flex_none())
                     }),
                 ))
             })

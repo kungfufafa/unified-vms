@@ -235,8 +235,7 @@ mod tests {
     /// Moves a real Imou camera a little right and back, then opens its speaker and sends a
     /// second of silence: `VMS_P2P_SERIAL=.. VMS_P2P_PASSWORD=.. cargo test -p vms-vendors
     /// live_imou -- --ignored --nocapture`. With `VMS_P2P_SAVED=<credential ref>` instead of
-    /// the password, the one this app saved is read from the OS password store, which asks
-    /// the person first.
+    /// the password, the one this app saved is read from the platform password store.
     #[test]
     #[ignore = "needs the internet, an Imou camera and its password"]
     fn live_imou_is_moved_and_talked_to() {
@@ -246,7 +245,7 @@ mod tests {
             .try_init();
         let serial = std::env::var("VMS_P2P_SERIAL").unwrap();
         let credential = match std::env::var("VMS_P2P_SAVED") {
-            Ok(saved) => vms_security::platform_store()
+            Ok(saved) => vms_security::platform_store(&vms_security::default_data_dir())
                 .get(&CredentialRef::from_raw(saved))
                 .unwrap()
                 .expect("no saved password under that ref"),

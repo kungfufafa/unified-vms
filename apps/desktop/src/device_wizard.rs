@@ -705,6 +705,24 @@ fn cancel_button(busy: bool, cx: &mut Context<Root>) -> Stateful<Div> {
         .on_click(cx.listener(|this, _, window, cx| this.cancel_dialog(window, cx)))
 }
 
+fn vendor_identity_bar(vendor: Vendor, tag_text: impl Into<SharedString>) -> Div {
+    let mark = match brand_logo(vendor, BrandLogoSize::Inline) {
+        Some(logo) => logo.into_any_element(),
+        None => heading(vendor.label()).into_any_element(),
+    };
+    div()
+        .w_full()
+        .pb(px(10.))
+        .border_b_1()
+        .border_color(hairline())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .child(mark)
+        .child(meta(tag_text))
+}
+
 impl Root {
     /// Opens the device wizard at the Brand step or, with a brand, at Connect.
     pub fn open_add_device(
@@ -2107,36 +2125,42 @@ impl Root {
 
     fn brand_frame(&self, cx: &mut Context<Self>) -> DialogFrame {
         let brands = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
+            .w_full()
+            .grid()
+            .grid_cols(2)
+            .gap(px(10.))
             .children(BRANDS.map(|(vendor, what)| {
+                let tag = format!("wizard-brand-card-{}", vendor.as_str());
                 brand_card(
                     SharedString::from(format!("wizard-brand-{}", vendor.as_str())),
-                    vendor.label(),
+                    vendor,
                     what,
                 )
+                .debug_selector(move || tag.clone())
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.choose_brand(vendor, window, cx)),
                 )
             }));
         DialogFrame::new("Add device")
-            .width(480.)
+            .width(560.)
             .steps(&STEPS, 0)
             .body_id(("wizard-body", 0usize))
             .when_some(self.secrets_notice(), |f, n| f.child(n))
             .child(brands)
+            .child(self.render_found_devices(cx))
             .child(
                 div()
+                    .pt(px(12.))
+                    .border_t_1()
+                    .border_color(hairline())
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.))
-                    .pt(px(8.))
-                    .border_t_1()
-                    .border_color(hairline())
+                    .gap(px(12.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
@@ -2146,12 +2170,13 @@ impl Root {
                             )),
                     )
                     .child(
-                        button("import-smartpss", "Import file…").on_click(cx.listener(
-                            |this, _, window, cx| this.choose_smartpss_file(window, cx),
-                        )),
+                        button("import-smartpss", "Import file…")
+                            .debug_selector(|| "smartpss-import-btn".into())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.choose_smartpss_file(window, cx)
+                            })),
                     ),
             )
-            .child(self.render_found_devices(cx))
             .footer_right(cancel_button(false, cx))
     }
 
@@ -2195,6 +2220,16 @@ impl Root {
                         ))),
                 )
             })
+            .child(vendor_identity_bar(
+                vendor,
+                if vendor.uses_p2p() {
+                    "P2P · serial"
+                } else if vendor.uses_serial() {
+                    "Cloud · serial"
+                } else {
+                    "Local network"
+                },
+            ))
             .when_some(
                 match vendor {
                     Vendor::Hikvision => Some(Vendor::HikConnect),
@@ -2259,6 +2294,9 @@ impl Root {
             .bg(rgb(colors().raised))
             .border_1()
             .border_color(hairline())
+            .when_some(brand_logo(vendor, BrandLogoSize::Inline), |d, logo| {
+                d.child(div().pb(px(4.)).flex().items_center().child(logo))
+            })
             .child(
                 div()
                     .text_size(px(13.))
@@ -2326,7 +2364,7 @@ impl Root {
                     .gap(px(2.))
                     .children(shown.iter().map(|name| {
                         div()
-                            .truncate()
+                            .clip_line()
                             .text_size(px(13.))
                             .text_color(rgb(colors().text_2))
                             .child(name.clone())
@@ -2390,9 +2428,9 @@ impl Root {
     fn edit_frame(&self, w: &DeviceWizard, cx: &mut Context<Self>) -> DialogFrame {
         let busy = w.saving.is_some();
         let vendor = w.base.vendor;
-        let brand = match w.base.kind {
-            DeviceKind::Unknown => vendor.label().to_string(),
-            kind => format!("{} · {}", vendor.label(), kind.label()),
+        let kind_tag = match w.base.kind {
+            DeviceKind::Unknown => "Device",
+            kind => kind.label(),
         };
         let save_anyway = !busy
             && !w.running()
@@ -2410,10 +2448,10 @@ impl Root {
                 .on_click(cx.listener(|this, _, window, cx| this.save_edit(window, cx)))
         };
         DialogFrame::new(format!("Edit {}", w.base.name))
-            .width(480.)
+            .width(600.)
             .body_id("wizard-edit")
             .when_some(self.secrets_notice(), |f, n| f.child(n))
-            .child(hint(brand))
+            .child(vendor_identity_bar(vendor, kind_tag))
             .child(self.connection_fields(w, cx))
             .child(form_field(
                 "Device name",

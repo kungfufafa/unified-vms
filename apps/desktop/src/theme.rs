@@ -9,11 +9,12 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Animation, AnimationExt, AnyView, App, AppContext, Div, ElementId, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Svg, Transformation, Window, div, percentage, px, rgb,
-    rgba, svg,
+    Animation, AnimationExt, AnyView, App, AppContext, Div, ElementId, FontWeight, Img,
+    InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, StyledImage, Svg, Transformation, Window, div, img,
+    percentage, px, rgb, rgba, svg,
 };
+use vms_domain::Vendor;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -72,37 +73,37 @@ impl ThemeMode {
         match self {
             Self::Light => Palette {
                 bg_deep: 0xffffff,
-                bg: 0xf6f4f2,
+                bg: 0xf5f7fa,
                 card: 0xffffff,
-                raised: 0xf1eeeb,
-                hover: 0xe8e3df,
-                border: 0xc9c1ba,
-                selected: 0xf7eae2,
-                text: 0x1d1a18,
-                text_2: 0x524a45,
-                muted: 0x695f5a,
-                accent: 0xff5a00,
-                accent_hover: 0xe04f00,
-                accent_ink: 0xa63a00,
-                ok: 0x266e2c,
+                raised: 0xeef1f6,
+                hover: 0xe3e8f0,
+                border: 0xc2cbd6,
+                selected: 0xe4effd,
+                text: 0x141920,
+                text_2: 0x414b57,
+                muted: 0x586370,
+                accent: 0x1664d9,
+                accent_hover: 0x1152b5,
+                accent_ink: 0x0f4fb2,
+                ok: 0x1f6e32,
                 warn: 0x824f05,
                 danger: 0xad2215,
                 danger_hover: 0xb02418,
             },
             Self::Dark => Palette {
-                bg_deep: 0x0c0b0a,
-                bg: 0x121110,
-                card: 0x171514,
-                raised: 0x1e1b19,
-                hover: 0x262220,
-                border: 0x3d3734,
-                selected: 0x2a1c14,
-                text: 0xfdfcfb,
-                text_2: 0xc4bcb6,
-                muted: 0x9c938d,
-                accent: 0xff5a00,
-                accent_hover: 0xe04f00,
-                accent_ink: 0xff945c,
+                bg_deep: 0x0a0d12,
+                bg: 0x0f1319,
+                card: 0x141921,
+                raised: 0x1b212c,
+                hover: 0x232b38,
+                border: 0x333d4d,
+                selected: 0x13243b,
+                text: 0xf8fafc,
+                text_2: 0xbac3cf,
+                muted: 0x8f9aa8,
+                accent: 0x1664d9,
+                accent_hover: 0x1969df,
+                accent_ink: 0x5eb8ff,
                 ok: 0x5ec96f,
                 warn: 0xedaa3b,
                 danger: 0xff7a70,
@@ -155,17 +156,17 @@ pub fn toggle_mode() -> io::Result<()> {
     save_mode(&crate::data_dir().join("appearance"), next)
 }
 
-pub const VIDEO_WALL: u32 = 0x090908;
-pub const VIDEO_BG: u32 = 0x11100f;
-pub const VIDEO_TEXT: u32 = 0xf5f2ef;
-pub const VIDEO_MUTED: u32 = 0xbcb3ad;
+pub const VIDEO_WALL: u32 = 0x07090d;
+pub const VIDEO_BG: u32 = 0x0d1015;
+pub const VIDEO_TEXT: u32 = 0xf3f6fa;
+pub const VIDEO_MUTED: u32 = 0xaeb7c4;
 /// Hairline between camera tiles, on the video surface in both themes.
-pub const VIDEO_BORDER: u32 = 0x2e2926;
+pub const VIDEO_BORDER: u32 = 0x242c38;
 /// Selected text in an input (with alpha).
-pub const SELECTION: u32 = 0xff5a0040;
-/// High-contrast dark ink on Blaze Orange primary surfaces (6.49:1).
-pub const ON_ACCENT: u32 = 0x0a0500;
-const DESTRUCTIVE_BG: u32 = 0xc92a1d;
+pub const SELECTION: u32 = 0x1664d940;
+/// High-contrast white ink on Unified VMS Blue primary surfaces (5.44:1).
+pub const ON_ACCENT: u32 = 0xffffff;
+pub const DESTRUCTIVE_BG: u32 = 0xc92a1d;
 
 /// Interface family: the platform UI font (SF Pro on macOS, Segoe UI on Windows).
 pub const FONT: &str = ".SystemUIFont";
@@ -178,7 +179,7 @@ pub const MONO: &str = "Consolas";
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub const MONO: &str = "DejaVu Sans Mono";
 
-/// Sharp `0 px` geometry across every structural level.
+/// Sharp `0 px` geometry across every structural level (`DESIGN_SPEC.md` §6).
 pub const RADIUS_S: f32 = 0.;
 pub const RADIUS: f32 = 0.;
 pub const RADIUS_L: f32 = 0.;
@@ -201,7 +202,7 @@ pub fn icon(path: &'static str) -> Svg {
         .text_color(rgb(colors().muted))
 }
 
-/// Small sharp session-state mark.
+/// Small sharp status mark (`0 px` geometry).
 pub fn dot(color: u32) -> Div {
     div().flex_none().size(px(7.)).bg(rgb(color))
 }
@@ -272,6 +273,7 @@ pub fn notice_lines(
         NoticeKind::Info => (colors().text_2, crate::assets::ICON_INFO),
     };
     let panel = div()
+        .flex_none()
         .flex()
         .gap(px(10.))
         .p(px(12.))
@@ -428,37 +430,112 @@ pub fn text_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> 
         .child(label.into())
 }
 
-/// A choice shown as a card, like the brands on the welcome card.
+#[derive(Clone, Copy)]
+pub enum BrandLogoSize {
+    Card,
+    Inline,
+    Compact,
+}
+
+/// Official multi-color or theme-adapted vector/raster logo for a vendor family.
+pub fn brand_logo(vendor: Vendor, size: BrandLogoSize) -> Option<Img> {
+    let path = crate::assets::vendor_logo(vendor, mode() == ThemeMode::Light)?;
+    let (w, h) = match (vendor, size) {
+        (Vendor::Hikvision | Vendor::HikConnect, BrandLogoSize::Card) => (148., 20.5),
+        (Vendor::Dahua | Vendor::DahuaEasy4ip, BrandLogoSize::Card) => (106., 33.),
+        (Vendor::Ezviz | Vendor::EzvizCloud, BrandLogoSize::Card) => (110., 34.),
+        (Vendor::Imou, BrandLogoSize::Card) => (96., 24.),
+        (Vendor::Hikvision | Vendor::HikConnect, BrandLogoSize::Inline) => (112., 15.),
+        (Vendor::Dahua | Vendor::DahuaEasy4ip, BrandLogoSize::Inline) => (77., 24.),
+        (Vendor::Ezviz | Vendor::EzvizCloud, BrandLogoSize::Inline) => (78., 24.),
+        (Vendor::Imou, BrandLogoSize::Inline) => (72., 18.),
+        (Vendor::Hikvision | Vendor::HikConnect, BrandLogoSize::Compact) => (82., 11.),
+        (Vendor::Dahua | Vendor::DahuaEasy4ip, BrandLogoSize::Compact) => (58., 18.),
+        (Vendor::Ezviz | Vendor::EzvizCloud, BrandLogoSize::Compact) => (59., 18.),
+        (Vendor::Imou, BrandLogoSize::Compact) => (52., 13.),
+        (Vendor::GenericRtsp, _) => return None,
+    };
+    Some(
+        img(path)
+            .flex_none()
+            .w(px(w))
+            .h(px(h))
+            .object_fit(ObjectFit::Contain),
+    )
+}
+
+fn subtle_border() -> gpui::Rgba {
+    rgb(if mode() == ThemeMode::Light {
+        0xd8dfe8
+    } else {
+        0x232b37
+    })
+}
+
+/// Calm single-surface `0px` logo tile for brand selection.
 pub fn brand_card(
     id: impl Into<ElementId>,
-    title: impl Into<SharedString>,
+    vendor: Vendor,
     subtitle: impl Into<SharedString>,
 ) -> Stateful<Div> {
+    let surface = if mode() == ThemeMode::Light {
+        colors().bg
+    } else {
+        colors().raised
+    };
+    let header_mark = match brand_logo(vendor, BrandLogoSize::Card) {
+        Some(logo) => logo.into_any_element(),
+        None => heading(vendor.label()).into_any_element(),
+    };
     div()
         .id(id)
+        .w_full()
+        .min_w_0()
+        .px(px(18.))
+        .pt(px(20.))
+        .pb(px(14.))
         .flex()
         .flex_col()
-        .gap(px(2.))
-        .px(px(16.))
-        .py(px(12.))
-        .rounded(px(RADIUS_L))
-        .bg(rgb(colors().raised))
+        .gap(px(14.))
+        .bg(rgb(surface))
         .border_1()
-        .border_color(hairline())
+        .border_color(subtle_border())
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(colors().hover)))
+        .tooltip(tooltip(vendor.label()))
+        .hover(|s| {
+            s.bg(rgb(colors().selected))
+                .border_color(rgb(colors().accent))
+        })
         .child(
             div()
-                .text_size(px(13.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(colors().text))
-                .child(title.into()),
+                .w_full()
+                .h(px(42.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(header_mark),
         )
         .child(
             div()
-                .text_size(px(12.))
-                .text_color(rgb(colors().text_2))
-                .child(subtitle.into()),
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .clip_line()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(rgb(colors().muted))
+                        .child(subtitle.into()),
+                )
+                .child(
+                    icon(crate::assets::ICON_ARROW_RIGHT)
+                        .size(px(13.))
+                        .text_color(rgb(colors().muted)),
+                ),
         )
 }
 
@@ -496,6 +573,21 @@ pub fn primary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stat
         .bg(rgb(colors().accent))
         .text_color(rgb(ON_ACCENT))
         .hover(|s| s.bg(rgb(colors().accent_hover)))
+        .child(label.into())
+}
+
+/// Primary action with a leading icon.
+pub fn icon_primary(
+    id: impl Into<ElementId>,
+    path: &'static str,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
+    control(id)
+        .pl(px(10.))
+        .bg(rgb(colors().accent))
+        .text_color(rgb(ON_ACCENT))
+        .hover(|s| s.bg(rgb(colors().accent_hover)))
+        .child(icon(path).text_color(rgb(ON_ACCENT)))
         .child(label.into())
 }
 
@@ -544,7 +636,7 @@ pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) 
             .text_color(rgb(colors().text_2))
             .hover(|s| s.bg(rgb(colors().card)).text_color(rgb(colors().text)))
     }
-    .child(div().min_w_0().truncate().child(label.into()))
+    .child(div().clip_line().child(label.into()))
 }
 
 /// Checkbox with its label, for on/off settings.
@@ -553,9 +645,11 @@ pub fn checkbox(
     label: impl Into<SharedString>,
     on: bool,
 ) -> Stateful<Div> {
+    let label = label.into();
     div()
         .id(id)
         .flex_none()
+        .max_w_full()
         .h(px(28.))
         .flex()
         .items_center()
@@ -582,7 +676,9 @@ pub fn checkbox(
                     }
                 }),
         )
-        .child(label.into())
+        .when(!label.is_empty(), |d| {
+            d.child(div().clip_line().child(label))
+        })
 }
 
 /// Square icon-only button with a tooltip.
@@ -623,6 +719,7 @@ pub fn video_button(
 /// A row of segmented items on a sunken track.
 pub fn segmented() -> Div {
     div()
+        .flex_none()
         .flex()
         .items_center()
         .gap(px(2.))
@@ -659,11 +756,27 @@ pub fn hint(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-/// One line of text cut short with an ellipsis. GPUI cuts a no-wrap line at the first
-/// width it is measured at, so the ellipsis only lands right inside a parent of a set
-/// width (`w(..)`, not `flex_1`); elsewhere a long line is clipped at the edge.
+/// Safe single-line text helpers for GPUI 0.2.2.
+///
+/// GPUI 0.2.2 caches `WhiteSpace::Nowrap` text on the very first measurement pass, so calling
+/// `.truncate()` inside a `flex_1()` (`0px` flex-basis) container permanently collapses text
+/// to `"…"`. Use `.clip_line()` inside flexible/auto-sized boxes and `.truncate_at(width)`
+/// only when an exact fixed pixel width applies directly to that element.
+pub trait SingleLineExt: Styled + Sized {
+    fn clip_line(self) -> Self {
+        self.min_w_0().overflow_hidden().whitespace_nowrap()
+    }
+
+    fn truncate_at(self, width: f32) -> Self {
+        self.w(px(width)).flex_none().truncate()
+    }
+}
+
+impl<T: Styled> SingleLineExt for T {}
+
+/// One line of text clipped at the container edge without ellipsis.
 pub fn one_line(text: impl Into<SharedString>) -> Div {
-    div().min_w_0().truncate().child(text.into())
+    div().clip_line().child(text.into())
 }
 
 /// Mono meta text, like timestamps and counts.
@@ -710,6 +823,7 @@ pub fn card() -> Div {
 pub fn row(id: impl Into<ElementId>) -> Stateful<Div> {
     div()
         .id(id)
+        .flex_none()
         .h(px(ROW_H))
         .px(px(8.))
         .flex()
@@ -733,9 +847,11 @@ pub fn switch_toggle(
     label_text: impl Into<SharedString>,
     on: bool,
 ) -> Stateful<Div> {
+    let label = label_text.into();
     div()
         .id(id)
         .flex_none()
+        .max_w_full()
         .h(px(26.))
         .flex()
         .items_center()
@@ -760,7 +876,9 @@ pub fn switch_toggle(
                         .bg(rgb(if on { ON_ACCENT } else { 0xfdfcfb })),
                 ),
         )
-        .child(label_text.into())
+        .when(!label.is_empty(), |d| {
+            d.child(div().clip_line().child(label))
+        })
 }
 
 /// Crisp uppercase section label for drawers and inspectors.
@@ -803,12 +921,12 @@ pub fn avatar_box(initials: impl Into<SharedString>, size_px: f32, accent: bool)
         .child(initials.into())
 }
 
-/// Status badge pill with optional 7x7 square dot.
+/// Sharp rectangular status badge with optional 7x7 square dot.
 pub fn status_pill(label_text: impl Into<SharedString>, color: u32, with_dot: bool) -> Div {
     div()
         .flex_none()
         .h(px(22.))
-        .px(px(7.))
+        .px(px(8.))
         .flex()
         .items_center()
         .gap(px(5.))
@@ -918,7 +1036,9 @@ mod tests {
                 }
             }
             assert!(contrast(p.accent_ink, p.selected) >= 4.5);
+            assert!(contrast(p.accent_ink, p.card) >= 4.5);
             assert!(contrast(ON_ACCENT, p.accent) >= 4.5);
+            assert!(contrast(ON_ACCENT, p.accent_hover) >= 4.5);
             assert!(contrast(0xffffff, DESTRUCTIVE_BG) >= 4.5);
             for status in [p.ok, p.warn, p.danger] {
                 assert!(

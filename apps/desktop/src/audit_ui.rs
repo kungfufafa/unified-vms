@@ -304,6 +304,7 @@ impl Root {
         };
 
         let toolbar = div()
+            .flex_none()
             .flex()
             .flex_wrap()
             .items_center()
@@ -322,7 +323,12 @@ impl Root {
                     }))
                 })),
             )
-            .child(div().w(px(260.)).child(self.audit_ui.search.clone()))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(260.))
+                    .child(self.audit_ui.search.clone()),
+            )
             .child(div().flex_1())
             .child(
                 checkbox(
@@ -360,6 +366,7 @@ impl Root {
             .overflow_hidden()
             .child(
                 div()
+                    .flex_none()
                     .h(px(32.))
                     .px(px(12.))
                     .flex()
@@ -419,9 +426,7 @@ impl Root {
                             )
                             .child(
                                 div()
-                                    .w(px(110.))
-                                    .flex_none()
-                                    .truncate()
+                                    .truncate_at(110.)
                                     .text_size(px(12.))
                                     .child(e.username.clone().unwrap_or_else(|| "system".into())),
                             )
@@ -429,13 +434,15 @@ impl Root {
                                 div()
                                     .flex_1()
                                     .min_w(px(120.))
+                                    .overflow_hidden()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
                                     .when(!ok, |d| d.child(dot(colors().danger)))
                                     .child(
                                         div()
-                                            .truncate()
+                                            .flex_1()
+                                            .clip_line()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(if ok {
                                                 colors().text
@@ -447,9 +454,7 @@ impl Root {
                             )
                             .child(
                                 div()
-                                    .w(px(140.))
-                                    .flex_none()
-                                    .truncate()
+                                    .truncate_at(140.)
                                     .text_size(px(12.))
                                     .text_color(rgb(colors().text_2))
                                     .child(if e.target.is_empty() {
@@ -483,6 +488,7 @@ impl Root {
             .w(px(348.))
             .flex_none()
             .min_h_0()
+            .overflow_hidden()
             .overflow_y_scroll()
             .bg(rgb(colors().card))
             .border_1()
@@ -494,6 +500,7 @@ impl Root {
                     let ok = e.outcome == "ok" || e.outcome == "success";
                     d.child(
                         div()
+                            .flex_none()
                             .px(px(14.))
                             .py(px(10.))
                             .border_b_1()
@@ -501,7 +508,8 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(heading(e.action.clone()))
+                            .gap(px(8.))
+                            .child(heading(e.action.clone()).flex_1().clip_line())
                             .child(status_pill(
                                 e.outcome.clone(),
                                 if ok { colors().ok } else { colors().danger },
@@ -510,6 +518,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .p(px(14.))
                             .flex()
                             .flex_col()
@@ -537,6 +546,7 @@ impl Root {
                                         .child(section_label("DETAIL"))
                                         .child(
                                             div()
+                                                .overflow_hidden()
                                                 .p(px(8.))
                                                 .bg(rgb(colors().bg))
                                                 .border_1()
@@ -556,6 +566,7 @@ impl Root {
                                     .child(section_label("SHA-256 ENTRY HASH"))
                                     .child(
                                         div()
+                                            .overflow_hidden()
                                             .p(px(8.))
                                             .bg(rgb(colors().bg))
                                             .border_1()
@@ -571,7 +582,12 @@ impl Root {
                             )),
                     )
                 }
-                None => d.child(div().p(px(16.)).child(hint("Select an audit event to inspect its hash"))),
+                None => d.child(
+                    div()
+                        .flex_none()
+                        .p(px(16.))
+                        .child(hint("Select an audit event to inspect its hash")),
+                ),
             });
 
         div()
@@ -580,33 +596,39 @@ impl Root {
             .flex_col()
             .gap(px(12.))
             .child(
-                div().flex().gap(px(12.)).child(chain_banner).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .gap(px(6.))
-                        .child(if matches!(self.audit_ui.chain, ChainStatus::Verifying) {
-                            primary_busy("audit-verify", "Verifying…")
-                        } else {
-                            icon_label_button(
-                                "audit-verify",
-                                crate::assets::ICON_SHIELD_CHECK,
-                                "Verify chain",
-                            )
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.verify_audit_chain_async(cx)),
-                            )
-                        })
-                        .child(
-                            icon_label_button(
-                                "audit-export-csv",
-                                crate::assets::ICON_CSV,
-                                "Export CSV",
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.export_audit_csv(cx))),
-                        ),
-                ),
+                div()
+                    .flex_none()
+                    .flex()
+                    .gap(px(12.))
+                    .child(chain_banner)
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .gap(px(6.))
+                            .child(if matches!(self.audit_ui.chain, ChainStatus::Verifying) {
+                                primary_busy("audit-verify", "Verifying…")
+                            } else {
+                                icon_label_button(
+                                    "audit-verify",
+                                    crate::assets::ICON_SHIELD_CHECK,
+                                    "Verify chain",
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.verify_audit_chain_async(cx)),
+                                )
+                            })
+                            .child(
+                                icon_label_button(
+                                    "audit-export-csv",
+                                    crate::assets::ICON_CSV,
+                                    "Export CSV",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.export_audit_csv(cx))),
+                            ),
+                    ),
             )
             .child(toolbar)
             .child(
@@ -628,12 +650,16 @@ fn kv_row(k: &'static str, v: String) -> Div {
         .justify_between()
         .gap(px(12.))
         .text_size(px(12.))
-        .child(div().text_color(rgb(colors().muted)).child(k))
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
+                .w(px(84.))
+                .flex_none()
+                .text_color(rgb(colors().muted))
+                .child(k),
+        )
+        .child(
+            div()
+                .truncate_at(222.)
                 .text_right()
                 .font_family(MONO)
                 .text_color(rgb(colors().text))

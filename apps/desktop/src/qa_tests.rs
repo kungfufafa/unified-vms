@@ -100,6 +100,41 @@ fn assert_bounds_within(
     bounds
 }
 
+fn assert_brand_grid_2x2(
+    vcx: &mut VisualTestContext,
+    container: gpui::Bounds<Pixels>,
+    selectors: [&'static str; 4],
+    win_size: Size<Pixels>,
+) {
+    let [hik, dahua, ezviz, imou] = selectors.map(|sel| {
+        let b = assert_bounds_within(vcx, sel, win_size, 72.);
+        assert!(
+            b.origin.x >= container.origin.x - px(1.)
+                && b.right() <= container.right() + px(1.)
+                && b.origin.y >= container.origin.y - px(1.)
+                && b.bottom() <= container.bottom() + px(1.),
+            "brand card '{sel}' escaped container {container:?}: {b:?}"
+        );
+        assert!(
+            b.size.width >= px(200.),
+            "brand card '{sel}' too narrow: {b:?}"
+        );
+        b
+    });
+    assert!(
+        dahua.origin.x >= hik.right() + px(8.),
+        "top row cards overlap: {hik:?} vs {dahua:?}"
+    );
+    assert!(
+        ezviz.origin.y >= hik.bottom() + px(8.),
+        "bottom row not below top row: {hik:?} vs {ezviz:?}"
+    );
+    assert!(
+        imou.origin.x >= ezviz.right() + px(8.),
+        "bottom row cards overlap: {ezviz:?} vs {imou:?}"
+    );
+}
+
 fn dispatch_palette_shortcut(vcx: &mut VisualTestContext) {
     #[cfg(target_os = "macos")]
     let key = "cmd-k";
@@ -125,6 +160,26 @@ async fn qa_onboarding_focus_hotkeys_palette_and_account_menu(cx: &mut TestAppCo
         assert_eq!(root.screen, Screen::Login);
         assert!(root.bootstrap);
     });
+    redraw(vcx);
+    let form_col = assert_bounds_within(vcx, "login-form-col", win_size, 750.);
+    let header = vcx
+        .debug_bounds("login-header")
+        .expect("login-header bounds");
+    let fields = vcx
+        .debug_bounds("login-fields")
+        .expect("login-fields bounds");
+    let submit = vcx
+        .debug_bounds("login-submit")
+        .expect("login-submit bounds");
+    assert!(
+        fields.origin.y - header.bottom() >= px(20.),
+        "header/fields gap collapsed on bootstrap: {header:?} -> {fields:?}"
+    );
+    assert!(
+        submit.origin.y - fields.bottom() >= px(20.),
+        "fields/submit gap collapsed on bootstrap: {fields:?} -> {submit:?}"
+    );
+    assert!(form_col.size.height >= px(750.));
 
     // Bootstrap first System Owner and sign in cleanly into Main workspace.
     let owner = app
@@ -160,7 +215,18 @@ async fn qa_onboarding_focus_hotkeys_palette_and_account_menu(cx: &mut TestAppCo
     assert!((topbar.size.height - px(48.)).abs() < px(1.5));
     assert!(topbar.origin.x >= rail.right() - px(1.));
     assert_bounds_within(vcx, "sidebar", win_size, 400.);
-    assert_bounds_within(vcx, "live-empty", win_size, 300.);
+    let live_empty = assert_bounds_within(vcx, "live-empty", win_size, 300.);
+    assert_brand_grid_2x2(
+        vcx,
+        live_empty,
+        [
+            "empty-brand-hikvision",
+            "empty-brand-dahua",
+            "empty-brand-ezviz",
+            "empty-brand-imou",
+        ],
+        win_size,
+    );
 
     // `?` opens Shortcuts modal when workspace has focus; Escape closes & returns focus.
     vcx.dispatch_keystroke(
@@ -229,7 +295,21 @@ async fn qa_onboarding_focus_hotkeys_palette_and_account_menu(cx: &mut TestAppCo
     })
     .unwrap();
     redraw(vcx);
-    assert_bounds_within(vcx, "account-menu-pop", win_size, 100.);
+    let pop = assert_bounds_within(vcx, "account-menu-pop", win_size, 100.);
+    for sel in ["account-menu-name", "account-menu-role"] {
+        let b = assert_bounds_within(vcx, sel, win_size, 14.);
+        assert!(
+            b.size.width >= px(200.),
+            "account menu line '{sel}' collapsed to ellipsis: {b:?}"
+        );
+        assert!(
+            b.origin.x >= pop.origin.x - px(1.)
+                && b.right() <= pop.right() + px(1.)
+                && b.origin.y >= pop.origin.y - px(1.)
+                && b.bottom() <= pop.bottom() + px(1.),
+            "account menu line '{sel}' outside popover {pop:?}: {b:?}"
+        );
+    }
     vcx.simulate_click(Point::new(px(26.), px(120.)), Modifiers::none());
     redraw(vcx);
     view.read_with(vcx, |root, _| {
@@ -240,6 +320,107 @@ async fn qa_onboarding_focus_hotkeys_palette_and_account_menu(cx: &mut TestAppCo
             "backdrop click must not leak to rail"
         );
     });
+
+    // Add device modal: SmartPSS import & network scan buttons stay inside the dialog card
+    // both while idle and when showing the wider busy "Searching…" spinner button.
+    vcx.update_window(win_handle, |_, window, cx| {
+        view.update(cx, |root, cx| {
+            root.open_add_device(None, window, cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+    let dlg = assert_bounds_within(vcx, "dialog-card", win_size, 300.);
+    assert_brand_grid_2x2(
+        vcx,
+        dlg,
+        [
+            "wizard-brand-card-hikvision",
+            "wizard-brand-card-dahua",
+            "wizard-brand-card-ezviz",
+            "wizard-brand-card-imou",
+        ],
+        win_size,
+    );
+    crate::theme::toggle_mode().unwrap();
+    redraw(vcx);
+    let dlg_light = assert_bounds_within(vcx, "dialog-card", win_size, 300.);
+    assert_brand_grid_2x2(
+        vcx,
+        dlg_light,
+        [
+            "wizard-brand-card-hikvision",
+            "wizard-brand-card-dahua",
+            "wizard-brand-card-ezviz",
+            "wizard-brand-card-imou",
+        ],
+        win_size,
+    );
+    crate::theme::toggle_mode().unwrap();
+    redraw(vcx);
+    let smartpss_btn = assert_bounds_within(vcx, "smartpss-import-btn", win_size, 24.);
+    let find_btn = assert_bounds_within(vcx, "find-devices-btn", win_size, 24.);
+    assert!(
+        smartpss_btn.right() <= dlg.right() - px(16.),
+        "SmartPSS button overflows dialog: {smartpss_btn:?} vs {dlg:?}"
+    );
+    assert!(
+        find_btn.right() <= dlg.right() - px(16.),
+        "Find-devices button overflows dialog: {find_btn:?} vs {dlg:?}"
+    );
+    vcx.update_window(win_handle, |_, _window, cx| {
+        view.update(cx, |root, cx| {
+            root.found.searching = Some(1);
+            cx.notify();
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+    let dlg_busy = assert_bounds_within(vcx, "dialog-card", win_size, 300.);
+    let find_busy_btn = assert_bounds_within(vcx, "find-devices-btn", win_size, 24.);
+    assert!(
+        find_busy_btn.right() <= dlg_busy.right() - px(16.),
+        "Busy 'Searching…' button overflows dialog: {find_busy_btn:?} vs {dlg_busy:?}"
+    );
+    vcx.simulate_keystrokes("escape");
+    redraw(vcx);
+
+    // Sign out and verify Sign-In form & wrapping footer bounds at 1440x900 and short 1024x520.
+    vcx.update_window(win_handle, |_, window, cx| {
+        view.update(cx, |root, cx| {
+            root.logout(window, cx);
+        });
+    })
+    .unwrap();
+    for check_size in [win_size, size(px(1024.), px(520.))] {
+        vcx.simulate_resize(check_size);
+        redraw(vcx);
+        view.read_with(vcx, |root, _| {
+            assert_eq!(root.screen, Screen::Login);
+            assert!(!root.bootstrap);
+        });
+        let col = assert_bounds_within(vcx, "login-form-col", check_size, 400.);
+        let hdr = vcx.debug_bounds("login-header").expect("login-header");
+        let flds = vcx.debug_bounds("login-fields").expect("login-fields");
+        let sub = vcx.debug_bounds("login-submit").expect("login-submit");
+        let footer = vcx.debug_bounds("login-footer").expect("login-footer");
+        assert!(
+            flds.origin.y - hdr.bottom() >= px(20.),
+            "header/fields gap collapsed at {check_size:?}: {hdr:?} -> {flds:?}"
+        );
+        assert!(
+            sub.origin.y - flds.bottom() >= px(20.),
+            "fields/submit gap collapsed at {check_size:?}: {flds:?} -> {sub:?}"
+        );
+        assert!(
+            footer.right() <= col.right() + px(1.),
+            "login footer clipped past form column at {check_size:?}: {footer:?} vs {col:?}"
+        );
+        assert!(
+            footer.size.height >= px(28.),
+            "expected login footer hint to wrap across lines at {check_size:?}: {footer:?}"
+        );
+    }
 }
 
 #[gpui::test]
@@ -682,5 +863,85 @@ async fn qa_all_pages_layout_audit_verify_csv_users_and_operator_rbac(cx: &mut T
             .iter()
             .all(|e| !(e.username.as_deref() == Some("budi.op") && e.outcome == "denied")),
         "Operator UI guards must block actions cleanly without backend Denied audit spam"
+    );
+}
+
+struct FlexClipProbeView;
+
+impl gpui::Render for FlexClipProbeView {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        _cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use crate::theme::one_line;
+        use gpui::{InteractiveElement, ParentElement, Styled, div};
+
+        div()
+            .w(px(276.))
+            .p(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(div().flex_none().size(px(30.)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .child(
+                        one_line("System Owner Account")
+                            .debug_selector(|| "flex-clip-probe".into()),
+                    ),
+            )
+    }
+}
+
+#[gpui::test]
+fn single_line_clip_does_not_collapse_inside_flex_1(cx: &mut TestAppContext) {
+    init_app_context(cx);
+    let (_view, vcx) = cx.add_window_view(|_, _| FlexClipProbeView);
+    vcx.simulate_resize(size(px(400.), px(200.)));
+    redraw(vcx);
+
+    let bounds = vcx
+        .debug_bounds("flex-clip-probe")
+        .expect("missing flex-clip-probe bounds");
+    assert!(
+        bounds.size.width > px(90.),
+        "clipped text inside flex_1 collapsed instead of rendering full label: {bounds:?}"
+    );
+}
+
+#[test]
+fn no_raw_truncate_calls_outside_theme_truncate_at() {
+    let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut violations = Vec::new();
+    for entry in fs::read_dir(&src_dir).expect("read apps/desktop/src") {
+        let path = entry.expect("dir entry").path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".rs") || name == "qa_tests.rs" {
+            continue;
+        }
+        let body = fs::read_to_string(&path).expect("read source file");
+        let code_count = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .map(|line| line.matches(".truncate()").count())
+            .sum::<usize>();
+        let limit = if name == "theme.rs" { 1 } else { 0 };
+        if code_count > limit {
+            violations.push(format!(
+                "{name}: {code_count} raw .truncate() calls (limit {limit})"
+            ));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "raw .truncate() calls bypass SingleLineExt::truncate_at: {violations:?}"
     );
 }

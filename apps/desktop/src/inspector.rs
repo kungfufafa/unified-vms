@@ -15,6 +15,7 @@ impl Root {
         let admin = self.perms.manage_device;
 
         let header = div()
+            .flex_none()
             .h(px(44.))
             .px(px(14.))
             .border_b_1()
@@ -68,12 +69,16 @@ impl Root {
                             .justify_between()
                             .gap(px(8.))
                             .text_size(px(12.))
-                            .child(div().text_color(rgb(colors().muted)).child(k))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
+                                    .w(px(56.))
+                                    .flex_none()
+                                    .text_color(rgb(colors().muted))
+                                    .child(k),
+                            )
+                            .child(
+                                div()
+                                    .truncate_at(184.)
                                     .text_right()
                                     .font_family(MONO)
                                     .text_color(rgb(colors().text_2))
@@ -213,17 +218,18 @@ impl Root {
                                         .child(dot(st_col))
                                         .child(
                                             div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
+                                                .truncate_at(256.)
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child(cam_name.clone()),
                                         ),
                                 )
-                                .child(hint(format!(
-                                    "{site_name} · {}",
-                                    dev.map(|d| d.name.as_str()).unwrap_or("Recorder")
-                                )))
+                                .child(
+                                    hint(format!(
+                                        "{site_name} · {}",
+                                        dev.map(|d| d.name.as_str()).unwrap_or("Recorder")
+                                    ))
+                                    .min_w_0(),
+                                )
                                 .child(
                                     div()
                                         .mt(px(4.))
@@ -438,6 +444,7 @@ impl Root {
             .w(px(300.))
             .flex_none()
             .h_full()
+            .overflow_hidden()
             .bg(rgb(colors().bg))
             .border_l_1()
             .border_color(hairline())

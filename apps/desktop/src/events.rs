@@ -315,6 +315,8 @@ impl Root {
                     .gap(px(8.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(220.))
                             .flex()
                             .flex_col()
                             .gap(px(4.))
@@ -479,12 +481,13 @@ impl Root {
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .overflow_hidden()
                                     .flex()
                                     .flex_col()
                                     .child(one_line(row.camera.clone()))
-                                    .child(hint(row.device.clone()).truncate()),
+                                    .child(hint(row.device.clone()).clip_line()),
                             )
-                            .child(meta(duration_text(row.span.range.duration())))
+                            .child(meta(duration_text(row.span.range.duration())).flex_none())
                             .child(icon(crate::assets::ICON_PLAY))
                     })),
             )

@@ -983,6 +983,7 @@ impl Root {
         };
         let weeks = month_grid(shown.0, shown.1);
         div()
+            .flex_none()
             .flex()
             .flex_col()
             .gap(px(4.))
@@ -1134,6 +1135,7 @@ impl Root {
                     }
                 }
                 let bar = div()
+                    .flex_none()
                     .h(px(44.))
                     .w_full()
                     .relative()
@@ -1194,8 +1196,13 @@ impl Root {
                 // A picture of the recording at each place, to find a moment by eye. Clicking
                 // one plays from there.
                 let strip = (!self.rec.thumbs.is_empty()).then(|| {
-                    div().h(px(64.)).w_full().flex().gap(px(2.)).children(
-                        self.rec.thumbs.iter().enumerate().map(|(i, (at, image))| {
+                    div()
+                        .flex_none()
+                        .h(px(64.))
+                        .w_full()
+                        .flex()
+                        .gap(px(2.))
+                        .children(self.rec.thumbs.iter().enumerate().map(|(i, (at, image))| {
                             let target = seek_target(&shown, &painted, *at);
                             div()
                                 .id(("thumb", i))
@@ -1216,10 +1223,10 @@ impl Root {
                                             .object_fit(ObjectFit::Cover),
                                     )
                                 })
-                        }),
-                    )
+                        }))
                 });
                 div()
+                    .flex_none()
                     .flex()
                     .flex_col()
                     .gap(px(8.))
@@ -1264,6 +1271,7 @@ impl Root {
                                 }))
                                 .child(
                                     div()
+                                        .flex_none()
                                         .size(px(8.))
                                         .rounded(px(RADIUS_S))
                                         .bg(rgb(kind_color(k))),
@@ -1275,32 +1283,37 @@ impl Root {
         // The dock under the video: what plays and when on the left, the list on the right.
         let left = div()
             .id("rec-left")
-            .when(!compact, |d| d.flex_1().min_w_0().h_full().overflow_y_scroll())
+            .when(!compact, |d| {
+                d.flex_1().min_w_0().min_h_0().h_full().overflow_y_scroll()
+            })
             .when(compact, |d| d.w_full().flex_none())
             .flex()
             .flex_col()
             .gap(px(12.))
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
                     .child(
                         div()
-                            .truncate()
+                            .clip_line()
                             .text_color(rgb(colors().text_2))
                             .child(name),
                     )
                     .when(searchable, |d| d.child(hint(format!("Times in {tz}")))),
             )
             .when(!searchable, |d| {
-                d.child(hint(
-                    "Live view only. Recordings on this camera can't be played here",
-                ))
+                d.child(
+                    hint("Live view only. Recordings on this camera can't be played here")
+                        .flex_none(),
+                )
             })
             .when(searchable, |d| {
                 d.child(
                     div()
+                        .flex_none()
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -1369,29 +1382,31 @@ impl Root {
                 |d, day| {
                 d.child(self.render_day_picker(day, tz, cx))
             })
-            .when(self.rec.busy, |d| d.child(hint("Searching…")))
+            .when(self.rec.busy, |d| d.child(hint("Searching…").flex_none()))
             .when_some(held_line.filter(|_| searchable), |d, line| {
                 d.child(
                     div()
+                        .flex_none()
                         .flex()
-                        .items_center()
+                        .items_start()
                         .gap(px(8.))
                         .text_size(px(12.))
                         .text_color(rgb(colors().warn))
-                        .child(dot(colors().warn))
-                        .child(line),
+                        .child(dot(colors().warn).mt(px(4.)))
+                        .child(div().flex_1().min_w_0().child(line)),
                 )
             })
             .when_some(self.rec.note.clone(), |d, n| {
                 d.child(
                     div()
+                        .flex_none()
                         .flex()
-                        .items_center()
+                        .items_start()
                         .gap(px(8.))
                         .text_size(px(12.))
                         .text_color(rgb(colors().warn))
-                        .child(dot(colors().warn))
-                        .child(n),
+                        .child(dot(colors().warn).mt(px(4.)))
+                        .child(div().flex_1().min_w_0().child(n)),
                 )
             })
             .when(playing, |d| {
@@ -1399,6 +1414,7 @@ impl Root {
                 let range = tile.playback;
                 d.child(
                     div()
+                        .flex_none()
                         .flex()
                         .flex_col()
                         .gap(px(8.))
@@ -1490,7 +1506,11 @@ impl Root {
         let right = div()
             .id("rec-right")
             .when(!compact, |d| {
-                d.w(px(320.)).flex_none().h_full().overflow_y_scroll()
+                d.w(px(320.))
+                    .flex_none()
+                    .min_h_0()
+                    .h_full()
+                    .overflow_y_scroll()
             })
             .when(compact, |d| d.w_full().flex_none())
             .flex()
@@ -1499,6 +1519,7 @@ impl Root {
             .when(!self.rec.spans.is_empty() && can_export, |d| {
                 d.child(
                     div()
+                        .flex_none()
                         .flex()
                         .flex_col()
                         .gap(px(6.))
@@ -1537,11 +1558,9 @@ impl Root {
                                 .items_center()
                                 .gap(px(8.))
                                 .child(
-                                    div()
+                                    meta(format!("Saved to {}", dir.display()))
                                         .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(meta(format!("Saved to {}", dir.display()))),
+                                        .clip_line(),
                                 )
                                 .child(
                                     button("export-dir-show", "Open")
@@ -1563,6 +1582,7 @@ impl Root {
             .when(!self.rec.spans.is_empty(), |d| {
                 d.child(
                     div()
+                        .flex_none()
                         .flex()
                         .flex_col()
                         .child(
@@ -1580,6 +1600,7 @@ impl Root {
                         .children(shown.iter().enumerate().map(|(i, s)| {
                             let span = *s;
                             div()
+                                .flex_none()
                                 .h(px(40.))
                                 .flex()
                                 .items_center()
@@ -1588,6 +1609,7 @@ impl Root {
                                 .border_color(hairline())
                                 .child(
                                     div()
+                                        .flex_none()
                                         .size(px(8.))
                                         .rounded(px(RADIUS_S))
                                         .bg(rgb(kind_color(s.kind))),
@@ -1602,7 +1624,7 @@ impl Root {
                                             div()
                                                 .font_family(MONO)
                                                 .text_size(px(12.))
-                                                .truncate()
+                                                .clip_line()
                                                 .child(format!(
                                                     "{} → {}",
                                                     fmt(s.range.start),

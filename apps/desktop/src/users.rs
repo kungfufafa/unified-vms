@@ -416,7 +416,12 @@ impl Root {
                     .flex_col()
                     .gap(px(2.))
                     .when(filtered.is_empty(), |d| {
-                        d.child(div().p(px(12.)).child(hint("No matching users")))
+                        d.child(
+                            div()
+                                .flex_none()
+                                .p(px(12.))
+                                .child(hint("No matching users")),
+                        )
                     })
                     .children(filtered.into_iter().enumerate().map(|(i, u)| {
                         let user = u.clone();
@@ -425,6 +430,7 @@ impl Root {
                         let is_owner = u.role == Role::SystemOwner;
                         div()
                             .id(("user", i))
+                            .flex_none()
                             .px(px(10.))
                             .py(px(8.))
                             .flex()
@@ -445,8 +451,8 @@ impl Root {
                             .child(avatar_box(user_initials(&u.display_name), 28., is_owner))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .w(px(234.))
+                                    .flex_none()
                                     .flex()
                                     .flex_col()
                                     .gap(px(1.))
@@ -455,12 +461,13 @@ impl Root {
                                             .flex()
                                             .items_center()
                                             .gap(px(6.))
-                                            .child(
+                                            .child({
+                                                let name_w = if u.disabled { 164. } else { 234. };
                                                 div()
-                                                    .truncate()
+                                                    .truncate_at(name_w)
                                                     .font_weight(FontWeight::MEDIUM)
-                                                    .child(u.display_name.clone()),
-                                            )
+                                                    .child(u.display_name.clone())
+                                            })
                                             .when(u.disabled, |d| {
                                                 d.child(status_pill(
                                                     "Disabled",
@@ -471,7 +478,7 @@ impl Root {
                                     )
                                     .child(
                                         hint(format!("@{} · {}", u.username, u.role.label()))
-                                            .truncate(),
+                                            .truncate_at(234.),
                                     ),
                             )
                     })),
@@ -533,8 +540,11 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(12.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
@@ -681,7 +691,7 @@ impl Root {
             .child(
                 div()
                     .h(px(30.))
-                    .px(px(10.))
+                    .pl(px(10.))
                     .bg(rgb(colors().raised))
                     .border_b_1()
                     .border_color(hairline())
@@ -690,7 +700,7 @@ impl Root {
                     .child(div().flex_1().min_w(px(120.)).child(section_label("SITE")))
                     .children(SITE_ACTIONS.into_iter().map(|(_, col_label)| {
                         div()
-                            .w(px(74.))
+                            .w(px(68.))
                             .flex_none()
                             .flex()
                             .justify_center()
@@ -700,7 +710,7 @@ impl Root {
             .children(self.sites.iter().enumerate().map(|(i, site)| {
                 div()
                     .h(px(36.))
-                    .px(px(10.))
+                    .pl(px(10.))
                     .border_t_1()
                     .border_color(hairline())
                     .flex()
@@ -709,7 +719,9 @@ impl Root {
                         div()
                             .flex_1()
                             .min_w(px(120.))
-                            .truncate()
+                            .pr(px(8.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .child(site.name.clone()),
@@ -719,7 +731,7 @@ impl Root {
                         if !allowed {
                             return div()
                                 .id(("rbac-cap", i * 10 + j))
-                                .w(px(74.))
+                                .w(px(68.))
                                 .h_full()
                                 .flex_none()
                                 .bg(rgb(colors().bg_deep))
@@ -748,7 +760,7 @@ impl Root {
                             cb.opacity(0.6).cursor_default()
                         };
                         div()
-                            .w(px(74.))
+                            .w(px(68.))
                             .h_full()
                             .flex_none()
                             .border_l_1()
@@ -822,7 +834,12 @@ impl Root {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(div().flex_1().child(self.admin.reset_pass.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.admin.reset_pass.clone()),
+                        )
                         .child(button("reset-pw-cancel", "Cancel").h(px(30.)).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.admin.reset_open = false;
@@ -860,6 +877,8 @@ impl Root {
                     .gap(px(10.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(10.))
@@ -870,6 +889,8 @@ impl Root {
                             ))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.))
@@ -878,12 +899,15 @@ impl Root {
                                             .flex()
                                             .items_center()
                                             .gap(px(8.))
-                                            .child(heading(u.display_name.clone()))
+                                            .child(heading(u.display_name.clone()).clip_line())
                                             .when(is_me, |d| {
                                                 d.child(status_pill("You", colors().accent_ink, false))
                                             }),
                                     )
-                                    .child(hint(format!("@{} · {}", u.username, u.role.label()))),
+                                    .child(
+                                        hint(format!("@{} · {}", u.username, u.role.label()))
+                                            .clip_line(),
+                                    ),
                             ),
                     )
                     .child(
@@ -1041,6 +1065,7 @@ impl Root {
                                     let act = g.action;
                                     let cid_rm = cid.clone();
                                     div()
+                                        .max_w_full()
                                         .h(px(26.))
                                         .px(px(8.))
                                         .bg(rgb(colors().card))
@@ -1050,8 +1075,8 @@ impl Root {
                                         .items_center()
                                         .gap(px(6.))
                                         .text_size(px(11.5))
-                                        .child(cam_lbl)
-                                        .child(meta(act.as_str()))
+                                        .child(div().clip_line().child(cam_lbl))
+                                        .child(meta(act.as_str()).flex_none())
                                         .when(editable, |chip| {
                                             chip.child(
                                                 icon_button(

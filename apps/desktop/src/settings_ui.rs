@@ -71,6 +71,8 @@ impl Root {
                         .border_color(hairline())
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
@@ -106,6 +108,8 @@ impl Root {
                         .gap(px(10.))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
@@ -161,6 +165,8 @@ impl Root {
                         .gap(px(10.))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
@@ -188,8 +194,8 @@ impl Root {
 
         let keyring_card = scard(
             crate::assets::ICON_KEY,
-            "Device passwords & OS keyring",
-            "Platform credential storage backend",
+            "Device password vault",
+            "Encrypted credential storage backend",
             div()
                 .flex()
                 .flex_col()
@@ -202,15 +208,18 @@ impl Root {
                         .gap(px(10.))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
+                                .items_start()
                                 .gap(px(4.))
                                 .child(if !admin {
                                     status_pill("Managed by administrators", colors().muted, false)
                                 } else {
                                     status_pill(
                                         if self.secrets_ok {
-                                            "OS Keyring Ready"
+                                            "Password Vault Ready"
                                         } else {
                                             SECRETS_TITLE
                                         },
@@ -225,7 +234,7 @@ impl Root {
                                 .child(hint(format!("Backend: {}", self.app.secret_backend()))),
                         )
                         .when(admin, |d| {
-                            d.child(button("set-recheck-keyring", "Re-check keyring").on_click(
+                            d.child(button("set-recheck-keyring", "Verify vault").on_click(
                                 cx.listener(|this, _, _, cx| this.check_secrets(true, cx)),
                             ))
                         }),
@@ -250,7 +259,7 @@ impl Root {
                         .items_center()
                         .justify_between()
                         .gap(px(10.))
-                        .child(heading("Interface theme"))
+                        .child(heading("Interface theme").flex_1().min_w_0())
                         .child(
                             segmented().children(
                                 [
@@ -285,6 +294,8 @@ impl Root {
                         .gap(px(10.))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
@@ -297,6 +308,7 @@ impl Root {
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
@@ -400,8 +412,10 @@ impl Root {
                 .h(px(32.))
                 .px(px(10.))
                 .child(icon(icon_path))
-                .child(div().flex_1().min_w_0().truncate().child(label_txt))
-                .when(!right_hint.is_empty(), |d| d.child(meta(right_hint)))
+                .child(div().flex_1().clip_line().child(label_txt))
+                .when(!right_hint.is_empty(), |d| {
+                    d.child(meta(right_hint).flex_none())
+                })
         };
         Some(
             div()
@@ -445,13 +459,14 @@ impl Root {
                                 ))
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
+                                        .w(px(208.))
+                                        .flex_none()
                                         .flex()
                                         .flex_col()
                                         .child(
                                             div()
-                                                .truncate()
+                                                .debug_selector(|| "account-menu-name".into())
+                                                .truncate_at(208.)
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child(user.display_name),
                                         )
@@ -461,7 +476,8 @@ impl Root {
                                                 user.username,
                                                 user.role.label()
                                             ))
-                                            .truncate(),
+                                            .debug_selector(|| "account-menu-role".into())
+                                            .truncate_at(208.),
                                         ),
                                 ),
                         )

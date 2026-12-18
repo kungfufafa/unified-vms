@@ -11,16 +11,11 @@ vms-domain.workspace = true
 argon2.workspace = true
 parking_lot.workspace = true
 ring.workspace = true
+tempfile.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-keyring = { workspace = true, features = ["apple-native"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-keyring = { workspace = true, features = ["async-secret-service", "async-io", "crypto-rust"] }
 
 [lints]
 workspace = true

@@ -372,6 +372,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.))
                     .px(px(12.))
                     .py(px(10.))
                     .rounded(px(RADIUS))
@@ -380,11 +381,14 @@ impl Root {
                     .border_color(hairline())
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_color(rgb(colors().text_2))
                             .child("Installed version"),
                     )
                     .child(
                         div()
+                            .flex_none()
                             .font_family(MONO)
                             .text_size(px(12.))
                             .text_color(rgb(colors().text))
@@ -445,6 +449,7 @@ impl Root {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.))
@@ -488,14 +493,18 @@ impl Root {
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(8.))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .text_size(px(15.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .child(format!("Version {} is available", rel.tag)),
                                     )
                                     .child(
                                         div()
+                                            .flex_none()
                                             .font_family(MONO)
                                             .text_size(px(12.))
                                             .text_color(rgb(colors().text_2))
@@ -605,9 +614,16 @@ impl Root {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().child(format!("Downloading {}…", release.tag)))
+                                    .gap(px(8.))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(format!("Downloading {}…", release.tag)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
                                             .font_family(MONO)
                                             .text_size(px(12.))
                                             .text_color(rgb(colors().text_2))

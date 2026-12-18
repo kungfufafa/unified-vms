@@ -64,7 +64,8 @@ fn data_dir() -> PathBuf {
     if let Some(dir) = TEST_DATA_DIR.with(|slot| slot.borrow().clone()) {
         return dir;
     }
-    if let Some(d) = std::env::var_os("VMS_DATA_DIR") {
+    #[cfg(test)]
+    if let Some(d) = std::env::var_os("VMS_DATA_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(d);
     }
     #[cfg(test)]
@@ -73,20 +74,7 @@ fn data_dir() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        let var = |k: &str| {
-            std::env::var_os(k)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
-        let base = if cfg!(windows) {
-            var("LOCALAPPDATA")
-        } else if cfg!(target_os = "macos") {
-            var("HOME").map(|h| h.join("Library/Application Support"))
-        } else {
-            var("XDG_DATA_HOME").or_else(|| var("HOME").map(|h| h.join(".local/share")))
-        };
-        base.map(|p| p.join("UnifiedVMS"))
-            .unwrap_or_else(|| PathBuf::from(".unified-vms"))
+        vms_security::default_data_dir()
     }
 }
 
@@ -200,7 +188,7 @@ fn main() {
         Ok(n) if n > 0 => tracing::warn!(count = n, "marked interrupted exports as failed"),
         _ => {}
     }
-    let app = Arc::new(AppService::new(db, vms_security::platform_store()));
+    let app = Arc::new(AppService::new(db, vms_security::platform_store(&dir)));
     tracing::info!(data_dir = %dir.display(), secrets = app.secret_backend(), "starting Unified VMS");
     drop(startup);
 

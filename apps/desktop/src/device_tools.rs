@@ -119,7 +119,7 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .pt(px(8.))
+            .pt(px(12.))
             .border_t_1()
             .border_color(hairline())
             .child(
@@ -127,9 +127,11 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.))
+                    .gap(px(12.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
@@ -140,6 +142,7 @@ impl Root {
                     )
                     .child(if busy {
                         primary_busy("find-devices", "Searching…")
+                            .debug_selector(|| "find-devices-btn".into())
                     } else {
                         button(
                             "find-devices",
@@ -149,6 +152,7 @@ impl Root {
                                 "Search"
                             },
                         )
+                        .debug_selector(|| "find-devices-btn".into())
                         .on_click(cx.listener(|this, _, _, cx| this.find_devices(cx)))
                     }),
             )
@@ -190,6 +194,20 @@ impl Root {
                                 this.pick_found(&pick, window, cx)
                             }))
                     })
+                    .when_some(
+                        dev.vendor
+                            .and_then(|v| brand_logo(v, BrandLogoSize::Compact)),
+                        |row, logo| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .w(px(86.))
+                                    .flex()
+                                    .items_center()
+                                    .child(logo),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -198,18 +216,19 @@ impl Root {
                             .flex_col()
                             .child(
                                 div()
+                                    .clip_line()
                                     .font_family(MONO)
                                     .text_size(px(12.))
                                     .child(dev.address.clone()),
                             )
-                            .child(hint(found_line(dev)).truncate()),
+                            .child(hint(found_line(dev)).clip_line()),
                     )
                     .child(if added {
-                        meta("Already added").into_any_element()
+                        meta("Already added").flex_none().into_any_element()
                     } else if dev.vendor.is_some() {
                         icon(crate::assets::ICON_CHEVRON_RIGHT).into_any_element()
                     } else {
-                        meta("Pick the brand above").into_any_element()
+                        meta("Pick the brand above").flex_none().into_any_element()
                     })
             }))
     }
@@ -285,7 +304,7 @@ impl Root {
     /// "Restart device" and "Set clock" in the footer of the Edit form: one press asks,
     /// the next acts.
     pub fn render_restart(&self, w: &DeviceWizard, cx: &mut Context<Self>) -> Div {
-        let row = div().flex().items_center().gap(px(8.));
+        let row = div().flex_none().flex().items_center().gap(px(8.));
         if !can_restart(w.base.vendor) {
             return row;
         }

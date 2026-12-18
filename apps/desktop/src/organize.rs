@@ -298,6 +298,7 @@ impl Root {
             };
             selected_list = selected_list.child(
                 div()
+                    .flex_none()
                     .h(px(28.))
                     .px(px(6.))
                     .flex()
@@ -305,20 +306,20 @@ impl Root {
                     .gap(px(6.))
                     .rounded(px(RADIUS))
                     .hover(|s| s.bg(rgb(colors().raised)))
-                    .child(meta(format!("#{}", idx + 1)))
+                    .child(meta(format!("#{}", idx + 1)).flex_none())
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
-                            .truncate()
+                            .clip_line()
                             .text_size(px(12.))
                             .child(cam_name),
                     )
                     .when(!brand_meta.is_empty(), |row| {
                         row.child(
                             div()
+                                .flex_none()
                                 .max_w(px(160.))
-                                .truncate()
+                                .clip_line()
                                 .text_size(px(11.))
                                 .text_color(rgb(colors().muted))
                                 .child(brand_meta),
@@ -395,8 +396,9 @@ impl Root {
             let dev_ids: Vec<ChannelId> = matching.iter().map(|c| c.id.clone()).collect();
             let all_on = !dev_ids.is_empty() && dev_ids.iter().all(|id| d.selected.contains(id));
             let toggle_ids = dev_ids.clone();
-            let mut block = div().flex().flex_col().gap(px(2.)).child(
+            let mut block = div().flex_none().flex().flex_col().gap(px(2.)).child(
                 div()
+                    .flex_none()
                     .h(px(28.))
                     .px(px(4.))
                     .flex()
@@ -406,14 +408,13 @@ impl Root {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
-                            .truncate()
+                            .clip_line()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(colors().text))
                             .child(dev.name.clone()),
                     )
-                    .child(hint(dev.vendor.label()))
+                    .child(hint(dev.vendor.label()).flex_none())
                     .child(
                         text_button(
                             ("loc-dev-all", di),
@@ -432,7 +433,7 @@ impl Root {
                 let cid = ch.id.clone();
                 let checked = d.selected.contains(&cid);
                 let row_id = SharedString::from(format!("loc-pick-{di}-{ci}"));
-                block = block.child(div().pl(px(16.)).child(
+                block = block.child(div().flex_none().pl(px(16.)).overflow_hidden().child(
                     checkbox(row_id, ch.name.clone(), checked).on_click(cx.listener(
                         move |this, _, _, cx| {
                             if let Some(Dialog::Location(loc)) = &mut this.dialog {
@@ -446,7 +447,12 @@ impl Root {
             picker = picker.child(block);
         }
         if !any_match {
-            picker = picker.child(div().p(px(8.)).child(hint("No matching cameras")));
+            picker = picker.child(
+                div()
+                    .flex_none()
+                    .p(px(8.))
+                    .child(hint("No matching cameras")),
+            );
         }
 
         let mut frame = DialogFrame::new(title)
@@ -616,13 +622,15 @@ impl Root {
         let ed = self.editor.as_ref()?;
         Some(
             card()
+                .flex_none()
                 .child(
                     div()
                         .flex()
                         .items_baseline()
                         .justify_between()
+                        .gap(px(8.))
                         .child(heading("Edit camera"))
-                        .child(meta(format!("Channel {}", ed.channel.index))),
+                        .child(meta(format!("Channel {}", ed.channel.index)).flex_none()),
                 )
                 .child(field("Label", ed.name.clone()))
                 .child(field("Main stream path", ed.live_path.clone()))
@@ -668,17 +676,22 @@ impl Root {
                 .text_color(rgb(colors().text_2))
                 .child(title)
         };
-        let mut out = div().flex().flex_col().gap(px(4.)).when(admin, |d| {
-            d.child(
-                div().px(px(4.)).pb(px(4.)).child(
-                    icon_label_button("new-loc-side", crate::assets::ICON_PLUS, "New location")
-                        .w_full()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_location_dialog(None, false, window, cx)
-                        })),
-                ),
-            )
-        });
+        let mut out = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .when(admin, |d| {
+                d.child(
+                    div().px(px(4.)).pb(px(4.)).child(
+                        icon_label_button("new-loc-side", crate::assets::ICON_PLUS, "New location")
+                            .w_full()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_location_dialog(None, false, window, cx)
+                            })),
+                    ),
+                )
+            });
         let mut any_loc = false;
         for (i, g) in self.groups.iter().enumerate() {
             let group_hit = hit(&g.name);
@@ -753,8 +766,8 @@ impl Root {
                             .min_w_0()
                             .pr(px(2.))
                             .when(active, |r| r.bg(rgb(colors().selected)))
-                            .child(div().flex_1().min_w_0().truncate().child(g.name.clone()))
-                            .child(hint(g.members.len().to_string()).pr(px(6.)))
+                            .child(div().flex_1().clip_line().child(g.name.clone()))
+                            .child(hint(g.members.len().to_string()).flex_none().pr(px(6.)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_group(gid_open.clone(), window, cx)
                             }))
@@ -819,8 +832,7 @@ impl Root {
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w_0()
-                                    .truncate()
+                                    .clip_line()
                                     .text_color(rgb(if shown_now {
                                         colors().text
                                     } else {
@@ -831,6 +843,7 @@ impl Root {
                             .when_some(brand, |r, b| {
                                 r.child(
                                     div()
+                                        .flex_none()
                                         .text_size(px(11.))
                                         .text_color(rgb(colors().muted))
                                         .child(b),
@@ -919,8 +932,8 @@ impl Root {
                     .flex_1()
                     .min_w_0()
                     .child(icon(grid_icon))
-                    .child(div().flex_1().min_w_0().truncate().child(l.name.clone()))
-                    .when(l.owner.is_none(), |d| d.child(hint("Shared")))
+                    .child(div().flex_1().clip_line().child(l.name.clone()))
+                    .when(l.owner.is_none(), |d| d.child(hint("Shared").flex_none()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_layout(lid_open.clone(), window, cx)
                     })),

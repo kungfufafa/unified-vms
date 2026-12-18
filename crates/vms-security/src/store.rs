@@ -95,20 +95,39 @@ impl SecretStore for MemorySecretStore {
     }
 }
 
+/// Default application data directory (`VMS_DATA_DIR` if set, otherwise the user's
+/// platform application-data folder for `UnifiedVMS`).
+pub fn default_data_dir() -> std::path::PathBuf {
+    use std::path::PathBuf;
+    if let Some(d) = std::env::var_os("VMS_DATA_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(d);
+    }
+    let var = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let base = if cfg!(windows) {
+        var("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|h| h.join("Library/Application Support"))
+    } else {
+        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|h| h.join(".local/share")))
+    };
+    base.map(|p| p.join("UnifiedVMS"))
+        .unwrap_or_else(|| PathBuf::from(".unified-vms"))
+}
+
 /// The production store for this platform.
-pub fn platform_store() -> Arc<dyn SecretStore> {
+pub fn platform_store(data_dir: &std::path::Path) -> Arc<dyn SecretStore> {
     #[cfg(windows)]
     {
+        let _ = data_dir;
         Arc::new(crate::WindowsCredentialStore)
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(not(windows))]
     {
-        Arc::new(crate::OsKeyringStore)
-    }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-    {
-        // No supported OS secret store: fail closed rather than persist to disk.
-        Arc::new(MemorySecretStore::default())
+        Arc::new(crate::VaultSecretStore::new(data_dir))
     }
 }
 

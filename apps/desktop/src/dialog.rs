@@ -197,6 +197,7 @@ impl DialogFrame {
             .child(
                 div()
                     .id("dialog")
+                    .debug_selector(|| "dialog-card".into())
                     .key_context("Dialog")
                     .track_focus(focus)
                     .on_action(
@@ -216,7 +217,9 @@ impl DialogFrame {
                         cx.stop_propagation();
                     }))
                     .w(px(self.width))
+                    .max_w(relative(0.95))
                     .max_h(relative(0.9))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .bg(rgb(colors().card))
@@ -228,15 +231,19 @@ impl DialogFrame {
                         div()
                             .flex_none()
                             .px(px(20.))
-                            .pt(px(20.))
-                            .pb(px(12.))
+                            .py(px(14.))
+                            .border_b_1()
+                            .border_color(hairline())
                             .flex()
-                            .flex_col()
-                            .gap(px(4.))
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
                             .child(
                                 div()
                                     .text_size(px(15.))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(colors().text))
                                     .child(self.title),
                             )
                             .when_some(self.steps, |d, (labels, current)| {
@@ -250,46 +257,81 @@ impl DialogFrame {
                             .min_h_0()
                             .overflow_y_scroll()
                             .px(px(20.))
-                            .pb(px(4.))
+                            .py(px(16.))
                             .flex()
                             .flex_col()
-                            .gap(px(16.))
-                            .children(self.body),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(14.))
+                                    .children(self.body),
+                            ),
                     )
                     .child(
                         div()
                             .flex_none()
                             .px(px(20.))
-                            .py(px(16.))
+                            .py(px(12.))
+                            .border_t_1()
+                            .border_color(hairline())
                             .flex()
+                            .flex_wrap()
                             .items_center()
+                            .when(self.footer_left.is_empty(), |d| d.justify_end())
+                            .when(!self.footer_left.is_empty(), |d| d.justify_between())
                             .gap(px(8.))
-                            .children(self.footer_left)
-                            .child(div().flex_1())
-                            .children(self.footer_right),
+                            .when(!self.footer_left.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .children(self.footer_left),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .children(self.footer_right),
+                            ),
                     ),
             )
             .into_any_element()
     }
 }
 
-/// "Brand · Connect · Review" with the current step in full text.
+/// Clean unboxed typography steps ("1 Brand · 2 Connect · 3 Review").
 fn step_labels(labels: &'static [&'static str], current: usize) -> Div {
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(px(6.))
         .text_size(px(12.))
-        .text_color(rgb(colors().muted))
         .children(labels.iter().enumerate().map(|(i, step)| {
             div()
                 .flex()
+                .items_center()
                 .gap(px(6.))
-                .when(i > 0, |d| d.child("·"))
+                .when(i > 0, |d| {
+                    d.child(div().text_color(rgb(colors().muted)).child("·"))
+                })
                 .child(
                     div()
-                        .when(i == current, |d| d.text_color(rgb(colors().text)))
-                        .child(*step),
+                        .when(i < current, |d| d.text_color(rgb(colors().text_2)))
+                        .when(i == current, |d| {
+                            d.font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors().text))
+                        })
+                        .when(i > current, |d| d.text_color(rgb(colors().muted)))
+                        .child(format!("{} {step}", i + 1)),
                 )
         }))
 }

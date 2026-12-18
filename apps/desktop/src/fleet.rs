@@ -207,7 +207,12 @@ impl Root {
             .flex_wrap()
             .items_center()
             .gap(px(10.))
-            .child(div().w(px(280.)).child(self.fleet_ui.search.clone()))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(280.))
+                    .child(self.fleet_ui.search.clone()),
+            )
             .child(
                 segmented().children(
                     [
@@ -267,6 +272,7 @@ impl Root {
             .overflow_hidden()
             .child(
                 div()
+                    .flex_none()
                     .h(px(32.))
                     .px(px(14.))
                     .flex()
@@ -419,30 +425,54 @@ impl Root {
                             div()
                                 .flex_1()
                                 .min_w(px(140.))
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
                                 .child(
                                     div()
-                                        .truncate()
+                                        .clip_line()
                                         .font_weight(FontWeight::MEDIUM)
                                         .child(dev.name.clone()),
                                 )
-                                .child(hint(model_sub).truncate()),
+                                .child(hint(model_sub).clip_line()),
+                        )
+                        .child(
+                            if let Some(logo) = brand_logo(dev.vendor, BrandLogoSize::Compact) {
+                                let sub = if dev.vendor.uses_p2p() {
+                                    format!("P2P · {}", dev.kind.label())
+                                } else if dev.vendor.uses_serial() {
+                                    format!("Cloud · {}", dev.kind.label())
+                                } else {
+                                    dev.kind.label().to_string()
+                                };
+                                div()
+                                    .w(px(128.))
+                                    .flex_none()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .gap(px(3.))
+                                    .child(logo)
+                                    .child(
+                                        div()
+                                            .truncate_at(128.)
+                                            .font_family(MONO)
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(colors().muted))
+                                            .child(sub),
+                                    )
+                            } else {
+                                div()
+                                    .truncate_at(128.)
+                                    .text_size(px(12.))
+                                    .text_color(rgb(colors().text_2))
+                                    .child(format!("{} {}", dev.vendor.label(), dev.kind.label()))
+                            },
                         )
                         .child(
                             div()
-                                .w(px(128.))
-                                .flex_none()
-                                .truncate()
-                                .text_size(px(12.))
-                                .text_color(rgb(colors().text_2))
-                                .child(format!("{} {}", dev.vendor.label(), dev.kind.label())),
-                        )
-                        .child(
-                            div()
-                                .w(px(136.))
-                                .flex_none()
-                                .truncate()
+                                .truncate_at(136.)
                                 .font_family(MONO)
                                 .text_size(px(12.))
                                 .text_color(rgb(colors().text_2))
@@ -484,9 +514,7 @@ impl Root {
                                 .child(dot(st_col))
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
+                                        .truncate_at(166.)
                                         .text_size(px(12.))
                                         .text_color(rgb(st_col))
                                         .child(st_txt),
@@ -622,6 +650,7 @@ impl Root {
                 .right_0()
                 .bottom_0()
                 .w(px(396.))
+                .overflow_hidden()
                 .bg(rgb(colors().bg))
                 .border_l_1()
                 .border_color(hairline())
@@ -630,6 +659,7 @@ impl Root {
                 .flex_col()
                 .child(
                     div()
+                        .flex_none()
                         .h(px(46.))
                         .px(px(14.))
                         .border_b_1()
@@ -702,6 +732,7 @@ impl Root {
                             let did_edit = dev.id.clone();
                             let needs_pw = self.device_needs_password(dev);
                             div()
+                                .flex_none()
                                 .p(px(12.))
                                 .bg(rgb(colors().card))
                                 .border_1()
@@ -719,12 +750,16 @@ impl Root {
                                         .child(
                                             div()
                                                 .flex_1()
-                                                .min_w_0()
-                                                .truncate()
+                                                .clip_line()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child(dev.name.clone()),
                                         )
-                                        .child(meta(dev.host.clone())),
+                                        .child(
+                                            meta(dev.host.clone())
+                                                .flex_none()
+                                                .max_w(px(150.))
+                                                .clip_line(),
+                                        ),
                                 )
                                 .child(
                                     div()

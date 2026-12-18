@@ -819,7 +819,7 @@ impl Root {
         let mut tabs = div()
             .id("view-tabs")
             .flex_1()
-            .min_w(px(120.))
+            .min_w(px(56.))
             .overflow_x_scroll()
             .flex()
             .items_center()
@@ -1285,6 +1285,7 @@ impl Root {
         let scrim = || {
             div()
                 .absolute()
+                .overflow_hidden()
                 .h(px(24.))
                 .px(px(8.))
                 .flex()
@@ -1478,7 +1479,7 @@ impl Root {
                                 .left(px(8.))
                                 .max_w(relative(0.8))
                                 .child(dot(state_color(&state)))
-                                .child(div().truncate().child(
+                                .child(div().clip_line().child(
                                     match dev.filter(|_| shared.contains(&name.as_str())) {
                                         Some(dev) => format!("{} · {name}", dev.name),
                                         None => name.clone(),
@@ -1488,6 +1489,7 @@ impl Root {
                                     s.when_some(dev, |s, dev| {
                                         s.child(
                                             div()
+                                                .flex_none()
                                                 .text_color(rgb(VIDEO_MUTED))
                                                 .child(dev.vendor.label()),
                                         )
@@ -1496,8 +1498,9 @@ impl Root {
                                 .when(talk_on, |s| {
                                     s.child(
                                         div()
+                                            .flex_none()
                                             .px(px(5.))
-                                            .bg(rgb(colors().danger))
+                                            .bg(rgb(DESTRUCTIVE_BG))
                                             .font_family(MONO)
                                             .text_size(px(10.))
                                             .font_weight(FontWeight::BOLD)
@@ -1505,22 +1508,31 @@ impl Root {
                                             .child("TALK"),
                                     )
                                 })
-                                .child(div().text_color(rgb(VIDEO_MUTED)).child(
+                                .when_some(
                                     match (t.playback, t.quality) {
-                                        (Some(_), _) => "Playback",
-                                        (None, Some(q)) => q.label(),
-                                        (None, None) => "",
+                                        (Some(_), _) => Some("Playback"),
+                                        (None, Some(q)) => Some(q.label()),
+                                        (None, None) => None,
                                     },
-                                )),
+                                    |s, lbl| {
+                                        s.child(
+                                            div()
+                                                .flex_none()
+                                                .text_color(rgb(VIDEO_MUTED))
+                                                .child(lbl),
+                                        )
+                                    },
+                                ),
                         )
                         .when_some(stats, |d, s| {
                             d.child(
                                 scrim()
                                     .bottom(px(8.))
                                     .left(px(8.))
+                                    .max_w(relative(0.9))
                                     .font_family(MONO)
                                     .text_color(rgb(VIDEO_MUTED))
-                                    .child(s),
+                                    .child(div().clip_line().child(s)),
                             )
                         })
                         .when(self.ptz_tile == Some(i) && self.can_ptz(id), |d| {
@@ -1549,6 +1561,8 @@ impl Root {
                                     .absolute()
                                     .top(px(6.))
                                     .right(px(6.))
+                                    .max_w(relative(0.94))
+                                    .overflow_hidden()
                                     .flex()
                                     .items_center()
                                     .gap(px(2.))

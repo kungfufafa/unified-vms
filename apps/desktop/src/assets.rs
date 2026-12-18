@@ -84,11 +84,56 @@ icons! {
 pub const LOGO: &str = "brand/unified-vms.png";
 const LOGO_BYTES: &[u8] = include_bytes!("../../../packaging/icons/unified-vms.png");
 pub const AUTH_ART_CONTROL_ROOM: &str = "brand/auth-control-room.jpg";
-const AUTH_ART_CONTROL_ROOM_BYTES: &[u8] =
-    include_bytes!("../../../design/assets/auth-02-1-control-room.jpg");
+const AUTH_ART_CONTROL_ROOM_BYTES: &[u8] = include_bytes!("../assets/auth-control-room.jpg");
 pub const AUTH_ART_VAULT: &str = "brand/auth-uvms-vault.jpg";
-const AUTH_ART_VAULT_BYTES: &[u8] =
-    include_bytes!("../../../design/assets/auth-02-2-uvms-vault.jpg");
+const AUTH_ART_VAULT_BYTES: &[u8] = include_bytes!("../assets/auth-uvms-vault.jpg");
+
+macro_rules! brands {
+    ($($name:ident => $file:literal),* $(,)?) => {
+        $(pub const $name: &str = concat!("brands/", $file);)*
+        const BRAND_ASSETS: &[(&str, &[u8])] = &[
+            $((concat!("brands/", $file), include_bytes!(concat!("../assets/brands/", $file))),)*
+        ];
+    };
+}
+
+brands! {
+    BRAND_HIKVISION_LIGHT => "hikvision-light.svg",
+    BRAND_HIKVISION_DARK => "hikvision-dark.svg",
+    BRAND_DAHUA_LIGHT => "dahua-light.svg",
+    BRAND_DAHUA_DARK => "dahua-dark.svg",
+    BRAND_EZVIZ_LIGHT => "ezviz-light.png",
+    BRAND_EZVIZ_DARK => "ezviz-dark.png",
+    BRAND_IMOU_LIGHT => "imou-light.svg",
+    BRAND_IMOU_DARK => "imou-dark.svg",
+}
+
+pub fn vendor_logo(vendor: vms_domain::Vendor, light: bool) -> Option<&'static str> {
+    use vms_domain::Vendor;
+    match vendor {
+        Vendor::Hikvision | Vendor::HikConnect => Some(if light {
+            BRAND_HIKVISION_LIGHT
+        } else {
+            BRAND_HIKVISION_DARK
+        }),
+        Vendor::Dahua | Vendor::DahuaEasy4ip => Some(if light {
+            BRAND_DAHUA_LIGHT
+        } else {
+            BRAND_DAHUA_DARK
+        }),
+        Vendor::Ezviz | Vendor::EzvizCloud => Some(if light {
+            BRAND_EZVIZ_LIGHT
+        } else {
+            BRAND_EZVIZ_DARK
+        }),
+        Vendor::Imou => Some(if light {
+            BRAND_IMOU_LIGHT
+        } else {
+            BRAND_IMOU_DARK
+        }),
+        Vendor::GenericRtsp => None,
+    }
+}
 
 pub struct Assets;
 
@@ -100,6 +145,7 @@ impl AssetSource for Assets {
             AUTH_ART_VAULT => Ok(Some(Cow::Borrowed(AUTH_ART_VAULT_BYTES))),
             _ => Ok(ICONS
                 .iter()
+                .chain(BRAND_ASSETS.iter())
                 .find(|(p, _)| *p == path)
                 .map(|(_, bytes)| Cow::Borrowed(*bytes))),
         }
@@ -108,10 +154,54 @@ impl AssetSource for Assets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         Ok(ICONS
             .iter()
+            .chain(BRAND_ASSETS.iter())
             .map(|(p, _)| *p)
             .chain([LOGO, AUTH_ART_CONTROL_ROOM, AUTH_ART_VAULT])
             .filter(|p| p.starts_with(path))
             .map(SharedString::from)
             .collect())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::{Assets, BRAND_ASSETS, vendor_logo};
+    use gpui::AssetSource;
+    use vms_domain::Vendor;
+
+    #[test]
+    fn brand_logo_assets_load_cleanly_for_all_vendors() {
+        let listed = Assets.list("brands/").unwrap();
+        assert_eq!(listed.len(), 8);
+        for (path, _) in BRAND_ASSETS {
+            let bytes = Assets.load(path).unwrap().unwrap();
+            assert!(!bytes.is_empty(), "empty asset: {path}");
+            if path.ends_with(".svg") {
+                let text = std::str::from_utf8(&bytes).unwrap();
+                assert!(text.starts_with("<svg "), "invalid svg root: {path}");
+            } else {
+                assert!(
+                    bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                    "invalid png: {path}"
+                );
+            }
+        }
+        for path in [
+            super::LOGO,
+            super::AUTH_ART_CONTROL_ROOM,
+            super::AUTH_ART_VAULT,
+        ] {
+            let bytes = Assets.load(path).unwrap().unwrap();
+            assert!(!bytes.is_empty(), "empty artwork/logo asset: {path}");
+        }
+        for vendor in Vendor::ALL {
+            for light in [true, false] {
+                match vendor_logo(vendor, light) {
+                    Some(path) => assert!(Assets.load(path).unwrap().is_some()),
+                    None => assert_eq!(vendor, Vendor::GenericRtsp),
+                }
+            }
+        }
     }
 }

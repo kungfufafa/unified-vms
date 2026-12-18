@@ -176,6 +176,7 @@ impl Root {
                           error: &Option<SharedString>,
                           hint_text: Option<&'static str>| {
             field(label_text, entity.clone())
+                .flex_none()
                 .when_some(error.clone(), |d, e| d.child(field_error(e)))
                 .when_some(hint_text, |d, h| d.child(hint(h)))
         };
@@ -205,26 +206,34 @@ impl Root {
             .border_color(hairline())
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .child(img(crate::assets::LOGO).size(px(22.)).flex_none())
                     .child(
                         div()
+                            .flex_none()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(colors().text))
                             .child("Unified VMS"),
                     )
-                    .child(meta(env!("CARGO_PKG_VERSION")))
+                    .child(meta(env!("CARGO_PKG_VERSION")).flex_none())
                     .child(vrule())
-                    .child(section_label(if bootstrap {
-                        "FIRST-TIME WORKSTATION SETUP"
-                    } else {
-                        "AUTHENTICATION · SHIFT SIGN IN"
-                    })),
+                    .child(
+                        section_label(if bootstrap {
+                            "FIRST-TIME WORKSTATION SETUP"
+                        } else {
+                            "AUTHENTICATION · SHIFT SIGN IN"
+                        })
+                        .clip_line(),
+                    ),
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(10.))
@@ -267,28 +276,18 @@ impl Root {
                 ),
             );
 
-        let left_form = div()
-            .id("login-form-col")
-            .key_context("Login")
-            .on_action(cx.listener(|this, _: &Confirm, window, cx| {
-                this.submit_login(window, cx)
-            }))
-            .when(wide, |d| d.w(px(500.)).flex_none())
-            .when(!wide, |d| d.w_full())
-            .h_full()
-            .overflow_y_scroll()
-            .px(px(36.))
-            .py(px(28.))
+        let top_content = div()
+            .flex_none()
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .bg(rgb(colors().bg))
-            .when(wide, |d| d.border_r_1().border_color(hairline()))
+            .gap(px(24.))
             .child(
                 div()
+                    .debug_selector(|| "login-header".into())
+                    .flex_none()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .child(
                         section_label(if bootstrap {
                             "FIRST RUN · WORKSTATION CLAIM"
@@ -299,8 +298,8 @@ impl Root {
                     )
                     .child(
                         div()
-                            .text_size(px(24.))
-                            .line_height(px(30.))
+                            .text_size(px(26.))
+                            .line_height(px(32.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(colors().text))
                             .child(if bootstrap {
@@ -309,21 +308,26 @@ impl Root {
                                 "Sign in"
                             }),
                     )
-                    .child(hint(if bootstrap {
-                        "Create the local IT / System owner account for this workstation."
-                    } else {
-                        "Enter your local username and password to unlock workspace controls."
-                    })),
+                    .child(
+                        hint(if bootstrap {
+                            "Create the local IT / System owner account for this workstation."
+                        } else {
+                            "Enter your local username and password to unlock workspace controls."
+                        })
+                        .line_height(px(18.)),
+                    ),
             )
             .when_some(f.notice.clone(), |d, n| {
-                d.child(notice(NoticeKind::Warn, "Session ended", n))
+                d.child(notice(NoticeKind::Warn, "Session ended", n).flex_none())
             })
-            .when_some(self.secrets_notice(), |d, n| d.child(n))
+            .when_some(self.secrets_notice(), |d, n| d.child(n.flex_none()))
             .child(
                 div()
+                    .debug_selector(|| "login-fields".into())
+                    .flex_none()
                     .flex()
                     .flex_col()
-                    .gap(px(14.))
+                    .gap(px(16.))
                     .child(field_with("Username", &f.user, &f.errors.user, None))
                     .when(bootstrap, |d| {
                         d.child(field_with(
@@ -335,9 +339,10 @@ impl Root {
                     })
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .flex_col()
-                            .gap(px(6.))
+                            .gap(px(8.))
                             .child(field_with("Password", &f.pass, &f.errors.pass, None))
                             .when(bootstrap, |d| d.child(strength_gauge)),
                     )
@@ -352,17 +357,21 @@ impl Root {
             )
             .child(
                 div()
+                    .debug_selector(|| "login-submit".into())
+                    .flex_none()
+                    .pt(px(2.))
                     .flex()
                     .flex_col()
                     .gap(px(10.))
                     .when_some(f.errors.form.clone(), |d, e| d.child(field_error(e)))
-                    .child(submit.w_full().h(px(38.))),
+                    .child(submit.w_full().h(px(40.))),
             )
             .when(bootstrap, |d| {
                 d.child(
                     div()
+                        .flex_none()
                         .mt(px(4.))
-                        .p(px(12.))
+                        .p(px(14.))
                         .bg(rgb(colors().card))
                         .border_1()
                         .border_color(hairline())
@@ -372,11 +381,15 @@ impl Root {
                         .gap(px(12.))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
                                 .child(heading("Moving from another computer?"))
-                                .child(hint("Restore sites, devices, and accounts from a .uvms file")),
+                                .child(hint(
+                                    "Restore sites, devices, and accounts from a .uvms file",
+                                )),
                         )
                         .child(
                             icon_label_button(
@@ -392,21 +405,47 @@ impl Root {
                             }),
                         ),
                 )
-            })
+            });
+
+        let left_form = div()
+            .id("login-form-col")
+            .debug_selector(|| "login-form-col".into())
+            .key_context("Login")
+            .on_action(cx.listener(|this, _: &Confirm, window, cx| {
+                this.submit_login(window, cx)
+            }))
+            .when(wide, |d| d.w(px(500.)).flex_none())
+            .when(!wide, |d| d.w_full().flex_1())
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(40.))
+            .py(px(36.))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(24.))
+            .bg(rgb(colors().bg))
+            .when(wide, |d| d.border_r_1().border_color(hairline()))
+            .child(top_content)
             .when(!bootstrap, |d| {
                 d.child(
                     div()
-                        .mt_auto()
-                        .pt(px(12.))
+                        .debug_selector(|| "login-footer".into())
+                        .flex_none()
+                        .pt(px(16.))
                         .border_t_1()
                         .border_color(hairline())
                         .flex()
-                        .items_center()
+                        .items_start()
                         .gap(px(8.))
-                        .child(icon(crate::assets::ICON_INFO))
-                        .child(hint(
-                            "Sessions unlock controls for 12 hours. Forgotten passwords can be reset by an IT / System owner.",
-                        )),
+                        .child(icon(crate::assets::ICON_INFO).mt(px(1.)))
+                        .child(
+                            hint(
+                                "Sessions unlock controls for 12 hours. Forgotten passwords can be reset by an IT / System owner.",
+                            )
+                            .flex_1()
+                            .min_w_0(),
+                        ),
                 )
             });
 
@@ -419,7 +458,7 @@ impl Root {
             div()
                 .flex_1()
                 .min_w_0()
-                .h_full()
+                .min_h_0()
                 .p(px(28.))
                 .flex()
                 .flex_col()
@@ -427,14 +466,20 @@ impl Root {
                 .bg(rgb(colors().bg_deep))
                 .child(
                     div()
+                        .flex_none()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(section_label(if bootstrap {
-                            "LOCAL WORKSTATION NODE"
-                        } else {
-                            "PRE-AUTH SECURITY ISOLATION"
-                        }))
+                        .gap(px(8.))
+                        .child(
+                            section_label(if bootstrap {
+                                "LOCAL WORKSTATION NODE"
+                            } else {
+                                "PRE-AUTH SECURITY ISOLATION"
+                            })
+                            .flex_1()
+                            .min_w_0(),
+                        )
                         .child(status_pill(
                             if bootstrap {
                                 "62-ch Engine Ready"
@@ -460,6 +505,7 @@ impl Root {
                 )
                 .child(
                     div()
+                        .flex_none()
                         .p(px(12.))
                         .bg(rgb(colors().card))
                         .border_1()
@@ -471,6 +517,8 @@ impl Root {
                         .gap(px(12.))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
@@ -483,7 +531,7 @@ impl Root {
                                     .text_color(rgb(colors().accent_ink)),
                                 )
                                 .child(hint(if bootstrap {
-                                    "7 vendor protocols · AES-256-GCM keyring · SHA-256 hash-chained SQLite audit"
+                                    "7 vendor protocols · AES-256-GCM vault · SHA-256 hash-chained SQLite audit"
                                 } else {
                                     "Site names, camera labels, and RBAC rights load strictly after Argon2id sign-in"
                                 })),
@@ -493,13 +541,16 @@ impl Root {
         });
 
         div()
-            .size_full()
+            .w_full()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .bg(rgb(colors().bg))
             .child(top_bar)
             .child(
                 div()
+                    .w_full()
                     .flex_1()
                     .min_h_0()
                     .flex()

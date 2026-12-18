@@ -260,11 +260,7 @@ pub const SECRETS_TITLE: &str = "This computer can't save device passwords";
 
 /// What to do about it.
 pub fn secrets_help() -> &'static str {
-    if cfg!(target_os = "linux") {
-        "Install and unlock GNOME Keyring or KWallet, then restart Unified VMS"
-    } else {
-        "Device passwords can't be saved or read."
-    }
+    "Device passwords can't be saved or read. Check permissions on the Unified VMS data folder."
 }
 
 /// A text input owned by `Root`, optionally prefilled.
@@ -560,8 +556,8 @@ impl Root {
         self.devices.iter().find(|d| d.id == ch.device_id)
     }
 
-    /// Checks this computer's password store off the UI thread (it may show an OS
-    /// prompt). Runs after an administrator signs in or explicitly re-checks in Settings.
+    /// Checks this computer's password vault off the UI thread. Runs after an administrator signs
+    /// in or explicitly re-checks in Settings.
     pub fn check_secrets(&mut self, verbose: bool, cx: &mut Context<Self>) {
         if !self.perms.manage_device {
             return;
@@ -581,7 +577,7 @@ impl Root {
                     root.secrets_ok = result.is_ok();
                     if verbose {
                         if root.secrets_ok {
-                            root.set_status("OS keyring verified", false);
+                            root.set_status("Password vault verified", false);
                         } else {
                             root.set_status(SECRETS_TITLE, true);
                         }
@@ -774,17 +770,19 @@ impl Root {
             .text_size(px(12.))
             .child(
                 div()
+                    .flex_1()
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .min_w_0()
+                    .overflow_hidden()
                     .text_color(rgb(if err {
                         colors().danger
                     } else {
                         colors().text_2
                     }))
                     .when(err, |d| d.child(dot(colors().danger)))
-                    .child(div().truncate().child(msg)),
+                    .child(div().clip_line().child(msg)),
             )
             .child(
                 div()
@@ -854,8 +852,11 @@ impl Render for Root {
             .font_family(FONT)
             .child(
                 div()
+                    .w_full()
                     .flex_1()
                     .min_h_0()
+                    .flex()
+                    .flex_col()
                     .when(self.screen == Screen::Login, |d| {
                         d.child(self.render_login(window, cx))
                     })

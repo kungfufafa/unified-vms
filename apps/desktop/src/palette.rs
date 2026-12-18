@@ -137,12 +137,15 @@ impl Root {
                 .gap(px(12.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_size(px(12.5))
                         .text_color(rgb(colors().text))
                         .child(desc),
                 )
                 .child(
                     div()
+                        .flex_none()
                         .px(px(7.))
                         .py(px(2.))
                         .bg(rgb(colors().raised))
@@ -326,10 +329,13 @@ impl Root {
                 .occlude()
                 .absolute()
                 .inset_0()
-                .bg(rgba(0x06050599))
+                .bg(rgba(0x05080d99))
                 .flex()
+                .items_start()
                 .justify_center()
                 .pt(px(92.))
+                .px(px(16.))
+                .pb(px(24.))
                 .on_click(cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
                 .child(
                     div()
@@ -363,6 +369,7 @@ impl Root {
                         }))
                         .occlude()
                         .w(px(580.))
+                        .max_w_full()
                         .max_h(px(480.))
                         .bg(rgb(colors().card))
                         .border_1()
@@ -401,6 +408,8 @@ impl Root {
                                     |(i, (ic_path, title, sub, target))| {
                                         div()
                                             .id(("pal-item", i))
+                                            .flex_none()
+                                            .overflow_hidden()
                                             .h(px(36.))
                                             .px(px(10.))
                                             .flex()
@@ -414,13 +423,16 @@ impl Root {
                                             }))
                                             .child(icon(ic_path))
                                             .child(
-                                                div().font_weight(FontWeight::MEDIUM).child(title),
+                                                div()
+                                                    .max_w(px(310.))
+                                                    .clip_line()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(title),
                                             )
                                             .child(
                                                 div()
                                                     .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
+                                                    .clip_line()
                                                     .text_size(px(12.))
                                                     .text_color(rgb(colors().muted))
                                                     .child(sub),
