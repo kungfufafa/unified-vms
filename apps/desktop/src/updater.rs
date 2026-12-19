@@ -726,7 +726,8 @@ pub fn validate_pe_executable(bytes: &[u8]) -> Result<(), UpdateError> {
         return Err(err());
     }
     let machine = u16::from_le_bytes([bytes[pe_off + 4], bytes[pe_off + 5]]);
-    if machine != 0x8664 {
+    // Accept native x64 (0x8664) and 32-bit x86 installer bootstrapper stubs (0x014C).
+    if !matches!(machine, 0x8664 | 0x014C) {
         return Err(err());
     }
     Ok(())
@@ -2149,8 +2150,12 @@ mod tests {
         pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
         assert!(validate_pe_executable(&pe).is_ok());
 
+        let mut x86_stub = pe.clone();
+        x86_stub[0x84..0x86].copy_from_slice(&0x014Cu16.to_le_bytes());
+        assert!(validate_pe_executable(&x86_stub).is_ok());
+
         let mut wrong_arch = pe.clone();
-        wrong_arch[0x84..0x86].copy_from_slice(&0x014Cu16.to_le_bytes());
+        wrong_arch[0x84..0x86].copy_from_slice(&0xAA64u16.to_le_bytes());
         assert!(matches!(
             validate_pe_executable(&wrong_arch),
             Err(UpdateError::VerificationFailed(_))

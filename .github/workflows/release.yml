@@ -246,17 +246,24 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -s -k "$pw" "$kc" > /dev/null
           security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
           echo "MACOS_SIGN_IDENTITY=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
-      - name: Ensure Inno Setup 6 (Windows)
+      - name: Ensure Inno Setup 6.7+ (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe
+          INNO_SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
         run: |
-          $candidates = @(
-            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
-          )
-          if (-not ($candidates | Where-Object { Test-Path $_ })) {
-            choco install innosetup --no-progress -y
+          $exe = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest $env:INNO_URL -OutFile $exe -UseBasicParsing
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() -ne $env:INNO_SHA256) {
+            throw 'Inno Setup installer checksum mismatch'
           }
+          $p = Start-Process $exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Inno Setup installer exited with $($p.ExitCode)" }
+          $iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe 6.7.4 not found at $iscc" }
+          Write-Output "Using pinned Inno Setup 6.7.4: $iscc"
+          "ISCC=$iscc" >> $env:GITHUB_ENV
       - name: Package
         shell: bash
         env:
@@ -322,6 +329,12 @@ jobs:
           }
           $setup = Get-ChildItem dist -Filter '*-windows-x86_64-setup.exe' | Select-Object -First 1
           if (-not $setup) { throw 'Windows installer *-setup.exe missing from dist' }
+          $hdr = [System.IO.File]::ReadAllBytes($setup.FullName)[0..1023]
+          $peOff = [BitConverter]::ToUInt32($hdr, 0x3C)
+          $machine = [BitConverter]::ToUInt16($hdr, $peOff + 4)
+          if ($machine -ne 0x8664) {
+            throw ("Expected x64 PE machine 0x8664 on {0}, got 0x{1:X4}" -f $setup.Name, $machine)
+          }
           $installed = Join-Path $env:RUNNER_TEMP 'vms-installed-smoke'
           $p = Start-Process -FilePath $setup.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=""$installed""" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Installer smoke install failed with exit code $($p.ExitCode)" }

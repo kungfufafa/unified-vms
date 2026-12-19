@@ -24,12 +24,12 @@ AppUpdatesURL=https://github.com/kungfufafa/unified-vms/releases
 VersionInfoVersion={#MyNumericVersion}
 MinVersion=10.0
 
-#if VER >= EncodeVer(6,3,0)
+#if VER >= EncodeVer(6,7,0)
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+UseSetupLdr=x64
 #else
-ArchitecturesAllowed=x64
-ArchitecturesInstallIn64BitMode=x64
+  #error Inno Setup 6.7.0 or newer is required so SetupLdr is x64 (PE Machine 0x8664) for in-app updater compatibility
 #endif
 
 ; Per-user default (%LOCALAPPDATA%\Programs\Unified VMS) avoids UAC prompts during setup and

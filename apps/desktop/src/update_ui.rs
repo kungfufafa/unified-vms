@@ -341,9 +341,19 @@ impl Root {
                     }
                     Err(e) => {
                         let url = rel.html_url.clone();
+                        let cached_release = if matches!(
+                            e,
+                            UpdateError::VerificationFailed(_)
+                                | UpdateError::ChecksumMismatch
+                                | UpdateError::MissingChecksum
+                        ) {
+                            None
+                        } else {
+                            Some(rel)
+                        };
                         root.update.status = UpdateStatus::Failed {
                             message: e.to_string(),
-                            release: Some(rel),
+                            release: cached_release,
                             manual_url: Some(url),
                         };
                         cx.notify();
@@ -717,6 +727,13 @@ impl Root {
                     );
                 }
                 let has_release = release.as_ref().and_then(|r| r.asset.as_ref()).is_some();
+                if has_release {
+                    frame =
+                        frame
+                            .footer_left(button("update-recheck-fail", "Check again").on_click(
+                                cx.listener(|this, _, _, cx| this.check_for_updates(cx)),
+                            ));
+                }
                 let auto = self
                     .update
                     .target
