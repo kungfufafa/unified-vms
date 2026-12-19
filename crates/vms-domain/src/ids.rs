@@ -73,8 +73,19 @@ fn canonical_uuid(s: &str) -> Option<String> {
 pub struct CredentialRef(String);
 
 impl CredentialRef {
+    pub const DEVICE_PREFIX: &'static str = "unified-vms/device/";
+    pub const AUTH_PREFIX: &'static str = "unified-vms/auth/";
+
     pub fn for_device(device: &DeviceId) -> Self {
-        Self(format!("unified-vms/device/{device}"))
+        Self(format!("{}{device}", Self::DEVICE_PREFIX))
+    }
+
+    pub fn remembered_login() -> Self {
+        Self(format!("{}remembered", Self::AUTH_PREFIX))
+    }
+
+    pub fn is_app_credential(&self) -> bool {
+        self.0.starts_with(Self::DEVICE_PREFIX) || self.0.starts_with(Self::AUTH_PREFIX)
     }
 
     pub fn from_raw(raw: impl Into<String>) -> Self {
@@ -132,5 +143,17 @@ mod tests {
             AuditId::parse("x").unwrap_err(),
             VmsError::Validation("audit event id must be a UUID".into())
         );
+    }
+
+    #[test]
+    fn credential_ref_classifies_app_credentials() {
+        let dev = CredentialRef::for_device(&DeviceId::new());
+        let remembered = CredentialRef::remembered_login();
+        assert!(dev.is_app_credential());
+        assert!(remembered.is_app_credential());
+        assert_eq!(remembered.as_str(), "unified-vms/auth/remembered");
+        assert!(!CredentialRef::from_raw("unified-vms/check/abc").is_app_credential());
+        assert!(!CredentialRef::from_raw("unified-vms/test/123").is_app_credential());
+        assert!(!CredentialRef::from_raw("other-app/device/1").is_app_credential());
     }
 }

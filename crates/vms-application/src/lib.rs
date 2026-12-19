@@ -52,6 +52,17 @@ pub struct Session {
     pub grants: Vec<Grant>,
 }
 
+/// Login credentials kept in the OS secret store for the login screen's "Remember me" option.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RememberedLogin {
+    pub username: String,
+    pub password: SecretString,
+    pub auto_login: bool,
+}
+
+const SETTING_REMEMBER_ME: &str = "auth.remember_me";
+const SETTING_AUTO_LOGIN: &str = "auth.auto_login";
+
 /// Longest clip one export may capture (PRD §8 resource caps); RTSP capture runs in real time.
 pub const MAX_EXPORT: chrono::Duration = chrono::Duration::hours(1);
 
@@ -169,9 +180,115 @@ impl AppService {
                 AuditOutcome::Failed,
                 "invalid credentials or disabled",
             );
+            if let Some(saved) = self.remembered_login()
+                && saved.username.eq_ignore_ascii_case(username.trim())
+            {
+                let _ = self.set_auto_login(false);
+                if saved.password.expose() == password {
+                    let _ = self.clear_remembered_login();
+                }
+            }
             return Err(VmsError::Unauthenticated);
         };
         self.start_session(stored.user, "")
+    }
+
+    pub fn remembered_login(&self) -> Option<RememberedLogin> {
+        let (user_count, remember, auto) = {
+            let db = self.db.lock();
+            let count = db.user_count().ok()?;
+            let remember = db.setting(SETTING_REMEMBER_ME).ok()?.as_deref() == Some("1");
+            let auto = db.setting(SETTING_AUTO_LOGIN).ok()?.as_deref() == Some("1");
+            (count, remember, auto)
+        };
+        if user_count == 0 || !remember {
+            return None;
+        }
+        let cred = self
+            .secrets
+            .get(&CredentialRef::remembered_login())
+            .ok()
+            .flatten()?;
+        if cred.username.trim().is_empty() || cred.password.expose().is_empty() {
+            return None;
+        }
+        Some(RememberedLogin {
+            username: cred.username,
+            password: cred.password,
+            auto_login: auto,
+        })
+    }
+
+    pub fn set_remembered_login(
+        &self,
+        username: &str,
+        password: &str,
+        auto_login: bool,
+    ) -> VmsResult<()> {
+        let username = username.trim();
+        if username.is_empty() || password.is_empty() {
+            return Err(VmsError::Validation(
+                "username and password are required to remember sign-in".into(),
+            ));
+        }
+        self.secrets.put(
+            &CredentialRef::remembered_login(),
+            &DeviceCredential::new(username, password),
+        )?;
+        self.db.lock().write(|db| {
+            db.set_setting(SETTING_REMEMBER_ME, "1")?;
+            db.set_setting(SETTING_AUTO_LOGIN, if auto_login { "1" } else { "0" })
+        })
+    }
+
+    pub fn set_auto_login(&self, auto_login: bool) -> VmsResult<()> {
+        self.db
+            .lock()
+            .set_setting(SETTING_AUTO_LOGIN, if auto_login { "1" } else { "0" })
+    }
+
+    pub fn clear_remembered_login(&self) -> VmsResult<()> {
+        let result = self.secrets.delete(&CredentialRef::remembered_login());
+        let _ = self.db.lock().write(|db| {
+            db.set_setting(SETTING_REMEMBER_ME, "0")?;
+            db.set_setting(SETTING_AUTO_LOGIN, "0")
+        });
+        result
+    }
+
+    /// Wipes local accounts, catalog data, settings, audit trail, and app-owned credentials in
+    /// the secret store so the workstation returns to first-run setup. Allowed before sign-in
+    /// (for forgotten-password recovery) or by a signed-in system owner.
+    pub fn reset_workstation(&self) -> VmsResult<()> {
+        if let Some(user) = self.current_user()
+            && user.role != Role::SystemOwner
+        {
+            self.audit(
+                Some(&user),
+                "system.reset",
+                "system",
+                AuditOutcome::Denied,
+                "",
+            );
+            return Err(VmsError::PermissionDenied {
+                action: Action::ManageUsers,
+                target: "system".into(),
+            });
+        }
+        let _passwords = self.device_passwords.lock();
+        let devices = self.db.lock().devices(None).unwrap_or_default();
+        for d in &devices {
+            let (host, port) = vms_vendors::media_endpoint(d);
+            vms_media::clear_rejections(&host, port);
+            let _ = self.secrets.delete(&CredentialRef::for_device(&d.id));
+            if let Some(r) = &d.credential_ref {
+                let _ = self.secrets.delete(r);
+            }
+        }
+        self.secrets.clear_app_credentials()?;
+        *self.session_checked.lock() = None;
+        *self.session.write() = None;
+        self.db.lock().reset()
     }
 
     /// Signs `user` in: reads its grants, audits "auth.login" with `detail` and makes it the
@@ -348,6 +465,12 @@ impl AppService {
         db.set_grants(&user.id, grants)?;
         drop(db);
         *self.session_checked.lock() = None;
+        if updated.disabled
+            && let Some(saved) = self.remembered_login()
+            && saved.username.eq_ignore_ascii_case(&updated.username)
+        {
+            let _ = self.clear_remembered_login();
+        }
         let detail = format!(
             "role={} disabled={} grants={}",
             updated.role.as_str(),
@@ -384,6 +507,16 @@ impl AppService {
         let hash = hash_password(new_password)?;
         self.db.lock().set_password_hash(id, &hash)?;
         *self.session_checked.lock() = None;
+        if let Some(saved) = self.remembered_login()
+            && saved.username.eq_ignore_ascii_case(&existing.username)
+        {
+            if admin.id == existing.id {
+                let _ =
+                    self.set_remembered_login(&existing.username, new_password, saved.auto_login);
+            } else {
+                let _ = self.clear_remembered_login();
+            }
+        }
         self.audit(
             Some(&admin),
             "user.password_reset",
@@ -1680,5 +1813,112 @@ mod tests {
         svc.logout();
         assert!(svc.login("op4", PW).is_err());
         svc.login("op4", "NewStrongPass!9").unwrap();
+    }
+
+    #[test]
+    fn remembered_login_round_trips_never_hits_sqlite_plaintext_and_clears_on_disable_or_reset() {
+        let svc = service();
+        let owner = svc.current_user().unwrap();
+        let op = User::new("op5", "Op", Role::Operator).unwrap();
+        svc.create_user(&op, PW, &[]).unwrap();
+
+        svc.set_remembered_login("op5", PW, true).unwrap();
+        let got = svc.remembered_login().unwrap();
+        assert_eq!(got.username, "op5");
+        assert_eq!(got.password.expose(), PW);
+        assert!(got.auto_login);
+
+        // Plaintext password never appears in SQLite settings.
+        let (rem, auto) = {
+            let db = svc.db.lock();
+            (
+                db.setting(SETTING_REMEMBER_ME).unwrap(),
+                db.setting(SETTING_AUTO_LOGIN).unwrap(),
+            )
+        };
+        let dump = format!("{rem:?} {auto:?}");
+        assert!(!dump.contains(PW));
+
+        // Failed login with stale remembered password disables auto login and clears it.
+        svc.logout();
+        assert!(matches!(
+            svc.login("op5", "wrong-pass"),
+            Err(VmsError::Unauthenticated)
+        ));
+        assert!(!svc.remembered_login().unwrap().auto_login);
+        svc.set_remembered_login("op5", PW, true).unwrap();
+        svc.db
+            .lock()
+            .set_password_hash(
+                &op.id,
+                "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$RdescudvJCsgt3ubbdWRWJTm",
+            )
+            .unwrap();
+        assert!(matches!(
+            svc.login("op5", PW),
+            Err(VmsError::Unauthenticated)
+        ));
+        assert!(svc.remembered_login().is_none());
+
+        // Resetting another user's password clears their remembered login.
+        svc.login("admin", PW).unwrap();
+        svc.set_remembered_login("op5", "AnotherPass!1", true)
+            .unwrap();
+        svc.reset_user_password(&op.id, "ResetPass!23").unwrap();
+        assert!(svc.remembered_login().is_none());
+
+        // Resetting own password updates the remembered password and keeps auto_login.
+        svc.set_remembered_login(&owner.username, PW, true).unwrap();
+        svc.reset_user_password(&owner.id, "OwnerNewPass!9")
+            .unwrap();
+        let updated = svc.remembered_login().unwrap();
+        assert_eq!(updated.password.expose(), "OwnerNewPass!9");
+        assert!(updated.auto_login);
+
+        // Disabling a remembered user clears their remembered login.
+        svc.set_remembered_login("op5", "ResetPass!23", false)
+            .unwrap();
+        let mut disabled = op.clone();
+        disabled.disabled = true;
+        svc.update_user_access(&disabled, &[]).unwrap();
+        assert!(svc.remembered_login().is_none());
+    }
+
+    #[test]
+    fn reset_workstation_wipes_catalog_secrets_and_allows_fresh_bootstrap_while_denying_signed_in_operator()
+     {
+        let svc = service();
+        let (_, dev) = add_device(&svc, Vendor::Hikvision);
+        let dev_key = CredentialRef::for_device(&dev.id);
+        svc.set_remembered_login("admin", PW, true).unwrap();
+
+        let op = User::new("op6", "Op", Role::Operator).unwrap();
+        svc.create_user(&op, PW, &[]).unwrap();
+        svc.logout();
+        svc.login("op6", PW).unwrap();
+        assert!(matches!(
+            svc.reset_workstation(),
+            Err(VmsError::PermissionDenied { .. })
+        ));
+        assert!(!svc.needs_bootstrap().unwrap());
+
+        // Allowed when signed out (forgot-password recovery path).
+        svc.logout();
+        svc.reset_workstation().unwrap();
+        assert!(svc.needs_bootstrap().unwrap());
+        assert!(svc.remembered_login().is_none());
+        assert_eq!(svc.secrets.get(&dev_key).unwrap(), None);
+        assert_eq!(
+            svc.secrets.get(&CredentialRef::remembered_login()).unwrap(),
+            None
+        );
+
+        let new_owner = svc
+            .bootstrap_admin("fresh", "Fresh Owner", "FreshPass!2026")
+            .unwrap();
+        assert_eq!(new_owner.role, Role::SystemOwner);
+        svc.login("fresh", "FreshPass!2026").unwrap();
+        assert!(svc.sites().unwrap().is_empty());
+        assert!(svc.devices(None).unwrap().is_empty());
     }
 }

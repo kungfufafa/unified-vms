@@ -141,6 +141,14 @@ File format, merge rules and threat model: [`docs/adr/0003-setup-file.md`](docs/
   Service (service `unified-vms`). On Linux, GNOME Keyring or KWallet must be running and unlocked.
   Without a working store the app shows "This computer can't save device passwords" and can't add
   devices.
+- **Remember me** and **Auto sign-in** on the sign-in screen store your local sign-in credentials
+  in the same OS password store (`unified-vms/auth/remembered`), never in SQLite. Manual **Sign out**
+  keeps them pre-filled without signing back in automatically.
+- To recover from a forgotten password or start fresh, click **Forgot password? Reset this
+  computer…** on the sign-in screen (or **Reset this computer…** under **Settings** for system
+  owners), choose **Yes** when prompted during Windows uninstall, or run
+  `unified-vms --reset-local-data`. All local accounts, catalog data and saved credentials are
+  erased; exported MP4 clips in `exports` are kept.
 
 ## Build
 Rust 1.92 or newer and GStreamer 1.24 or newer with its development files.

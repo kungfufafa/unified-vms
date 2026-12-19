@@ -7,11 +7,44 @@
 //! and credentials in URIs redacted.
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use sentry::protocol::{
     Breadcrumb, Context, DebugImage, Event, Log, LogAttribute, Stacktrace, Value,
 };
+
+/// Set once intentional window teardown begins so late GPUI 0.2.2 Windows close logs are dropped.
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Marks the process as shutting down so benign GPUI close-lifecycle errors are suppressed.
+pub fn begin_shutdown() {
+    SHUTTING_DOWN.store(true, Ordering::Relaxed);
+}
+
+fn is_benign_shutdown_noise(event: &Event<'_>, shutting_down: bool) -> bool {
+    if !shutting_down || !event.exception.values.is_empty() {
+        return false;
+    }
+    let from_gpui_log = event.logger.as_deref() == Some("log")
+        || matches!(
+            event.contexts.get("Rust Tracing Fields"),
+            Some(Context::Other(map))
+                if map
+                    .get("log.file")
+                    .and_then(Value::as_str)
+                    .is_some_and(|f| f.contains("gpui-"))
+        );
+    if !from_gpui_log {
+        return false;
+    }
+    let msg = event
+        .message
+        .as_deref()
+        .or_else(|| event.logentry.as_ref().map(|e| e.message.as_str()))
+        .unwrap_or_default();
+    msg.contains("window not found") || msg.contains("Invalid window handle")
+}
 
 /// Target of events meant for the local log only; the Sentry layers drop it.
 pub const LOCAL: &str = "unified_vms::local";
@@ -253,7 +286,12 @@ fn client_options(debug: bool, home: Option<Arc<str>>) -> sentry::ClientOptions 
     options.environment = Some(if debug { "development" } else { "production" }.into());
     // The OS hostname often names the operator or the site.
     options.server_name = Some("desktop".into());
-    options.before_send = Some(Arc::new(move |e| Some(scrub_event(e, h1.as_deref()))));
+    options.before_send = Some(Arc::new(move |e| {
+        if is_benign_shutdown_noise(&e, SHUTTING_DOWN.load(Ordering::Relaxed)) {
+            return None;
+        }
+        Some(scrub_event(e, h1.as_deref()))
+    }));
     options.before_breadcrumb = Some(Arc::new(move |mut b| {
         scrub_breadcrumb(&mut b, h2.as_deref());
         Some(b)
@@ -534,5 +572,55 @@ mod tests {
         for path in [home.clone(), home.replace('\\', "\\\\")] {
             assert!(!sent.contains(&path), "{path} reached Sentry:\n{sent}");
         }
+    }
+
+    #[test]
+    fn benign_gpui_shutdown_logs_are_dropped_only_during_shutdown() {
+        use sentry::protocol::Exception;
+        let gpui_ctx = || {
+            let map = [(
+                "log.file".to_string(),
+                Value::from(r"C:\cargo\registry\gpui-0.2.2\src\platform\windows\window.rs"),
+            )]
+            .into_iter()
+            .collect();
+            [("Rust Tracing Fields".to_string(), Context::Other(map))]
+                .into_iter()
+                .collect()
+        };
+        let window_not_found = Event {
+            message: Some("window not found".into()),
+            contexts: gpui_ctx(),
+            ..Default::default()
+        };
+        let invalid_hwnd = Event {
+            message: Some(
+                r#"Error { code: HRESULT(0x80070578), message: "Invalid window handle." }"#.into(),
+            ),
+            logger: Some("log".into()),
+            ..Default::default()
+        };
+        let mut real_panic = Event {
+            message: Some("window not found".into()),
+            contexts: gpui_ctx(),
+            ..Default::default()
+        };
+        real_panic.exception.values.push(Exception {
+            ty: "panic".into(),
+            value: Some("window not found".into()),
+            ..Default::default()
+        });
+        let unrelated = Event {
+            message: Some("database disk image is malformed".into()),
+            logger: Some("log".into()),
+            ..Default::default()
+        };
+
+        assert!(!is_benign_shutdown_noise(&window_not_found, false));
+        assert!(!is_benign_shutdown_noise(&invalid_hwnd, false));
+        assert!(is_benign_shutdown_noise(&window_not_found, true));
+        assert!(is_benign_shutdown_noise(&invalid_hwnd, true));
+        assert!(!is_benign_shutdown_noise(&real_panic, true));
+        assert!(!is_benign_shutdown_noise(&unrelated, true));
     }
 }

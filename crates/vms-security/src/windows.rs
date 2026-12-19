@@ -5,13 +5,47 @@ use std::ptr;
 use vms_domain::{CredentialRef, VmsError, VmsResult};
 use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, FILETIME, GetLastError};
 use windows_sys::Win32::Security::Credentials::{
-    CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
-    CredWriteW,
+    CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredEnumerateW,
+    CredFree, CredReadW, CredWriteW,
 };
 use zeroize::Zeroize;
 
 /// Stores each device credential as a generic credential named by its `CredentialRef`.
 pub struct WindowsCredentialStore;
+
+impl WindowsCredentialStore {
+    pub(crate) fn delete_matching(&self, filter: &str) -> VmsResult<()> {
+        let filter_w = wide(filter);
+        let mut count: u32 = 0;
+        let mut creds_ptr: *mut *mut CREDENTIALW = ptr::null_mut();
+        // SAFETY: `filter_w` is NUL-terminated; `creds_ptr` receives an allocation freed below.
+        let ok = unsafe { CredEnumerateW(filter_w.as_ptr(), 0, &mut count, &mut creds_ptr) };
+        if ok == 0 {
+            // SAFETY: GetLastError has no preconditions.
+            if unsafe { GetLastError() } == ERROR_NOT_FOUND {
+                return Ok(());
+            }
+            return Err(last_error("enumerate"));
+        }
+        let mut names = Vec::new();
+        if !creds_ptr.is_null() {
+            // SAFETY: CredEnumerateW succeeded with `count` entries in `creds_ptr`.
+            unsafe {
+                for i in 0..count as usize {
+                    let entry = *creds_ptr.add(i);
+                    if !entry.is_null() && !(*entry).TargetName.is_null() {
+                        names.push(from_wide((*entry).TargetName));
+                    }
+                }
+                CredFree(creds_ptr as *const _);
+            }
+        }
+        for name in names {
+            self.delete(&CredentialRef::from_raw(name))?;
+        }
+        Ok(())
+    }
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -123,6 +157,11 @@ impl SecretStore for WindowsCredentialStore {
         Ok(())
     }
 
+    fn clear_app_credentials(&self) -> VmsResult<()> {
+        self.delete_matching(&format!("{}*", CredentialRef::DEVICE_PREFIX))?;
+        self.delete_matching(&format!("{}*", CredentialRef::AUTH_PREFIX))
+    }
+
     fn backend_name(&self) -> &'static str {
         "Windows Credential Manager"
     }
@@ -150,5 +189,31 @@ mod tests {
         store.delete(&key).unwrap();
         assert_eq!(store.get(&key).unwrap(), None);
         store.delete(&key).unwrap();
+    }
+
+    #[test]
+    fn delete_matching_clears_only_matching_prefix() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let store = WindowsCredentialStore;
+        let a = CredentialRef::from_raw(format!("unified-vms/test-clear-{nanos}/a"));
+        let b = CredentialRef::from_raw(format!("unified-vms/test-clear-{nanos}/b"));
+        let keep = CredentialRef::from_raw(format!("unified-vms/test-keep-{nanos}"));
+        let cred = DeviceCredential::new("admin", "pw");
+        store.put(&a, &cred).unwrap();
+        store.put(&b, &cred).unwrap();
+        store.put(&keep, &cred).unwrap();
+
+        let filter = format!("unified-vms/test-clear-{nanos}/*");
+        store.delete_matching(&filter).unwrap();
+        assert_eq!(store.get(&a).unwrap(), None);
+        assert_eq!(store.get(&b).unwrap(), None);
+        assert_eq!(store.get(&keep).unwrap(), Some(cred));
+        // Idempotent when nothing matches.
+        store.delete_matching(&filter).unwrap();
+
+        store.delete(&keep).unwrap();
     }
 }

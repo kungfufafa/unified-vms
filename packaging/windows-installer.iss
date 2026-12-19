@@ -72,3 +72,29 @@ Name: "{autodesktop}\Unified VMS"; Filename: "{app}\bin\unified-vms.exe"; Workin
 
 [Run]
 Filename: "{app}\bin\unified-vms.exe"; Description: "Launch Unified VMS"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
+begin
+  if (CurUninstallStep = usUninstall) and (not UninstallSilent) then
+  begin
+    if MsgBox(
+      'Also remove local Unified VMS accounts, camera catalog, and saved device passwords?' + #13#10 + #13#10 +
+      'Exported MP4 clips in the exports folder are kept. Choose No if you plan to reinstall and keep your existing setup.',
+      mbConfirmation,
+      MB_YESNO or MB_DEFBUTTON2
+    ) = IDYES then
+    begin
+      Exec(
+        ExpandConstant('{app}\bin\unified-vms.exe'),
+        '--reset-local-data',
+        '',
+        SW_HIDE,
+        ewWaitUntilTerminated,
+        ResultCode
+      );
+    end;
+  end;
+end;

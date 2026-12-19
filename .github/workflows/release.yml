@@ -1,11 +1,24 @@
 name: Release
 
 on:
-  push:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
     branches: [main]
+  push:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a new GitHub Release tag (vX.Y.Z) from this ref"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_run' && 'main' || github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -16,8 +29,107 @@ env:
   GST_SHA256: ce4008705e8c6fe92803535b82fb3d6551e183f438e6ef26682ac4d0aca61076
 
 jobs:
+  prepare:
+    name: resolve release version
+    runs-on: ubuntu-24.04
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    outputs:
+      should_build: ${{ steps.meta.outputs.should_build }}
+      publish: ${{ steps.meta.outputs.publish }}
+      version: ${{ steps.meta.outputs.version }}
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+      target_sha: ${{ steps.meta.outputs.target_sha }}
+    steps:
+      - name: Determine checkout ref
+        id: ref
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            echo "checkout_ref=$WORKFLOW_RUN_SHA" >> "$GITHUB_OUTPUT"
+          else
+            echo "checkout_ref=" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ref.outputs.checkout_ref }}
+          fetch-depth: 0
+      - name: Compute version and release mode
+        id: meta
+        shell: python
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_VAL: ${{ github.ref }}
+          GITHUB_REF_NAME_VAL: ${{ github.ref_name }}
+          CHECKOUT_REF: ${{ steps.ref.outputs.checkout_ref }}
+          DISPATCH_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          subprocess.run(["git", "fetch", "--tags", "--force", "origin"], check=True)
+          sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          event = os.environ["EVENT_NAME"]
+          ref = os.environ["GITHUB_REF_VAL"]
+          ref_name = os.environ["GITHUB_REF_NAME_VAL"]
+          checkout_ref = os.environ["CHECKOUT_REF"]
+          dispatch_publish = os.environ.get("DISPATCH_PUBLISH", "").lower() == "true"
+
+          should_build = "true"
+          publish = "false"
+          version = f"dev-{sha[:7]}"
+
+          if ref.startswith("refs/tags/v"):
+              publish = "true"
+              version = ref_name
+          elif event == "workflow_run" or (event == "workflow_dispatch" and dispatch_publish):
+              pointed = subprocess.check_output(
+                  ["git", "tag", "--points-at", sha, "v*"], text=True
+              ).splitlines()
+              existing = next((t.strip() for t in pointed if t.strip()), "")
+              if existing and event == "workflow_run":
+                  print(f"::notice::Commit {sha} already carries tag {existing}; skipping duplicate auto-release.")
+                  should_build = "false"
+                  publish = "false"
+                  version = existing
+              else:
+                  cargo = Path("Cargo.toml").read_text(encoding="utf-8")
+                  m = re.search(
+                      r'^\[workspace\.package\][\s\S]*?^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"',
+                      cargo,
+                      re.MULTILINE,
+                  )
+                  cargo_v = tuple(int(x) for x in m.groups()) if m else (0, 1, 0)
+                  tags = subprocess.check_output(["git", "tag", "-l", "v*"], text=True).splitlines()
+                  parsed = []
+                  for t in tags:
+                      tm = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", t.strip())
+                      if tm:
+                          parsed.append(tuple(int(x) for x in tm.groups()))
+                  highest = max(parsed, default=(0, 0, 0))
+                  nxt = cargo_v if cargo_v > highest else (highest[0], highest[1], highest[2] + 1)
+                  version = f"v{nxt[0]}.{nxt[1]}.{nxt[2]}"
+                  publish = "true"
+                  print(f"Resolved next release tag: {version} (commit {sha})")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"target_sha={sha}\n")
+              out.write(f"checkout_ref={checkout_ref}\n")
+              out.write(f"should_build={should_build}\n")
+              out.write(f"publish={publish}\n")
+              out.write(f"version={version}\n")
+
   build:
     name: package (${{ matrix.name }})
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -28,6 +140,8 @@ jobs:
           - { name: macos-universal, os: macos-15 }
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Install GStreamer (Windows)
         if: runner.os == 'Windows'
@@ -83,9 +197,8 @@ jobs:
         shell: bash
         env:
           SENTRY_DSN: ${{ vars.SENTRY_DSN }}
+          VMS_RELEASE: ${{ needs.prepare.outputs.version }}
         run: |
-          export VMS_RELEASE="${GITHUB_REF_NAME}"
-          [[ "$GITHUB_REF" == refs/tags/v* ]] || export VMS_RELEASE="dev-${GITHUB_SHA::7}"
           if [ "$RUNNER_OS" != macOS ]; then
             cargo build --release --locked -p unified-vms
             if [ "$RUNNER_OS" = Linux ]; then
@@ -146,9 +259,10 @@ jobs:
           }
       - name: Package
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          version="${GITHUB_REF_NAME}"
-          [[ "$GITHUB_REF" == refs/tags/v* ]] || version="dev-${GITHUB_SHA::7}"
+          version="$RELEASE_VERSION"
           target=target
           [ "$RUNNER_OS" = macOS ] && target=target/universal
           python3 scripts/package.py --version "$version" --target-dir "$target" --out dist || python scripts/package.py --version "$version" --target-dir "$target" --out dist
@@ -271,13 +385,15 @@ jobs:
 
   publish:
     name: publish GitHub release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    if: needs.prepare.outputs.should_build == 'true' && needs.prepare.outputs.publish == 'true'
+    needs: [prepare, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -286,7 +402,10 @@ jobs:
         run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.prepare.outputs.version }}
+          target_commitish: ${{ needs.prepare.outputs.target_sha }}
+          name: ${{ needs.prepare.outputs.version }}
           files: dist/*
           body_path: docs/INSTALL.md
           generate_release_notes: true
-          prerelease: ${{ startsWith(github.ref_name, 'v0.') || contains(github.ref_name, '-') }}
+          prerelease: ${{ startsWith(needs.prepare.outputs.version, 'v0.') || contains(needs.prepare.outputs.version, '-') }}

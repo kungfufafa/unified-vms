@@ -53,6 +53,15 @@ impl SecretStore for ListedStore {
         Ok(())
     }
 
+    fn clear_app_credentials(&self) -> VmsResult<()> {
+        self.inner.clear_app_credentials()?;
+        self.keys
+            .lock()
+            .unwrap()
+            .retain(|k| !CredentialRef::from_raw(k.clone()).is_app_credential());
+        Ok(())
+    }
+
     fn backend_name(&self) -> &'static str {
         "listed memory"
     }

@@ -10,6 +10,7 @@ pub trait SecretStore: Send + Sync {
     fn put(&self, key: &CredentialRef, credential: &DeviceCredential) -> VmsResult<()>;
     fn get(&self, key: &CredentialRef) -> VmsResult<Option<DeviceCredential>>;
     fn delete(&self, key: &CredentialRef) -> VmsResult<()>;
+    fn clear_app_credentials(&self) -> VmsResult<()>;
     fn backend_name(&self) -> &'static str;
 
     /// Whether saved credentials survive a restart of the app. Only stores that keep them in
@@ -83,6 +84,13 @@ impl SecretStore for MemorySecretStore {
 
     fn delete(&self, key: &CredentialRef) -> VmsResult<()> {
         self.inner.lock().remove(key.as_str());
+        Ok(())
+    }
+
+    fn clear_app_credentials(&self) -> VmsResult<()> {
+        self.inner
+            .lock()
+            .retain(|k, _| !CredentialRef::from_raw(k.clone()).is_app_credential());
         Ok(())
     }
 
@@ -162,6 +170,10 @@ mod tests {
 
         fn delete(&self, key: &CredentialRef) -> VmsResult<()> {
             self.inner.delete(key)
+        }
+
+        fn clear_app_credentials(&self) -> VmsResult<()> {
+            self.inner.clear_app_credentials()
         }
 
         fn backend_name(&self) -> &'static str {

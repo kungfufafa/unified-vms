@@ -45,6 +45,16 @@ pub enum Dialog {
     Update,
     /// Keyboard shortcuts reference modal.
     Shortcuts,
+    /// Erase local accounts, catalog data, and saved credentials to restart setup.
+    ResetWorkstation(ResetWorkstation),
+}
+
+/// "Reset this computer?": typed confirmation gate before wiping local data.
+pub struct ResetWorkstation {
+    pub confirm: Entity<TextInput>,
+    pub resetting: Option<u64>,
+    pub error: Option<SharedString>,
+    _edit: Subscription,
 }
 
 /// "Edit site": the site's name and time zone.
@@ -74,6 +84,7 @@ impl Dialog {
             Dialog::Device(w) => w.focus_order(cx),
             Dialog::Location(d) => vec![d.name.focus_handle(cx), d.filter.focus_handle(cx)],
             Dialog::Setup(s) => s.focus_order(cx),
+            Dialog::ResetWorkstation(d) => vec![d.confirm.focus_handle(cx)],
             Dialog::RemoveSite(_)
             | Dialog::RemoveDevice(_)
             | Dialog::Update
@@ -92,6 +103,7 @@ impl Dialog {
             Dialog::Device(w) => w.saving.is_some() || w.photo_scan.is_some(),
             Dialog::RemoveDevice(d) => d.removing.is_some(),
             Dialog::Setup(s) => s.busy(),
+            Dialog::ResetWorkstation(d) => d.resetting.is_some(),
         }
     }
 
@@ -100,6 +112,7 @@ impl Dialog {
         match self {
             Dialog::Device(w) => w.pass.update(cx, |t, cx| t.set_text("", cx)),
             Dialog::Setup(s) => s.forget_secrets(cx),
+            Dialog::ResetWorkstation(d) => d.confirm.update(cx, |t, cx| t.set_text("", cx)),
             Dialog::EditSite(_)
             | Dialog::RemoveSite(_)
             | Dialog::RemoveDevice(_)
@@ -432,6 +445,7 @@ impl Root {
                 }
             }
             Some(Dialog::Setup(_)) => self.confirm_setup(window, cx),
+            Some(Dialog::ResetWorkstation(_)) => self.confirm_reset_workstation(window, cx),
             // Removing takes a click on the button.
             Some(
                 Dialog::RemoveSite(_)
@@ -455,6 +469,7 @@ impl Root {
             Dialog::Setup(s) => self.setup_frame(s, cx),
             Dialog::Update => self.update_dialog_frame(cx),
             Dialog::Shortcuts => self.shortcuts_dialog_frame(cx),
+            Dialog::ResetWorkstation(d) => self.reset_workstation_frame(d, cx),
         };
         Some(
             frame
@@ -619,5 +634,147 @@ impl Root {
                 danger("site-remove", "Remove site")
                     .on_click(cx.listener(|this, _, window, cx| this.remove_site(window, cx))),
             )
+    }
+
+    pub fn open_reset_workstation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen == crate::root::Screen::Main {
+            let is_owner = self
+                .app
+                .current_user()
+                .is_some_and(|u| u.role == vms_domain::Role::SystemOwner);
+            if !is_owner || self.rec.export_cancel.is_some() {
+                return;
+            }
+        }
+        let confirm = input(cx, "Type RESET", false, "");
+        let edit = cx.subscribe(&confirm, |root, _, _: &Edited, cx| {
+            if let Some(Dialog::ResetWorkstation(d)) = &mut root.dialog {
+                d.error = None;
+                cx.notify();
+            }
+        });
+        self.open_dialog(
+            Dialog::ResetWorkstation(ResetWorkstation {
+                confirm,
+                resetting: None,
+                error: None,
+                _edit: edit,
+            }),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn confirm_reset_workstation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Dialog::ResetWorkstation(d)) = &self.dialog else {
+            return;
+        };
+        if d.resetting.is_some()
+            || !d
+                .confirm
+                .read(cx)
+                .text()
+                .trim()
+                .eq_ignore_ascii_case("RESET")
+        {
+            return;
+        }
+        let generation = self.next_gen();
+        if let Some(Dialog::ResetWorkstation(d)) = &mut self.dialog {
+            d.resetting = Some(generation);
+            d.error = None;
+        }
+        let app = self.app.clone();
+        let session = self.session_gen;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { app.reset_workstation() })
+                .await;
+            let _ = this.update_in(cx, |root, window, cx| {
+                if root.session_gen != session {
+                    return;
+                }
+                let matches_gen = matches!(
+                    &root.dialog,
+                    Some(Dialog::ResetWorkstation(d)) if d.resetting == Some(generation)
+                );
+                if !matches_gen {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        root.close_dialog(window, cx);
+                        root.logout(window, cx);
+                        root.refusals = crate::device_rules::Refusals::default();
+                        root.bootstrap = true;
+                        root.login.remember_me = false;
+                        root.login.auto_login = false;
+                        root.login.notice = None;
+                        window.focus(&root.login.user.focus_handle(cx));
+                        root.set_status(
+                            "This computer was reset. Create a new system owner or import a .uvms file.",
+                            false,
+                        );
+                    }
+                    Err(e) => {
+                        if let Some(Dialog::ResetWorkstation(d)) = &mut root.dialog {
+                            d.resetting = None;
+                            d.error = Some(message(&e).into());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn reset_workstation_frame(&self, d: &ResetWorkstation, cx: &mut Context<Self>) -> DialogFrame {
+        let busy = d.resetting.is_some();
+        let unlocked = d
+            .confirm
+            .read(cx)
+            .text()
+            .trim()
+            .eq_ignore_ascii_case("RESET");
+        let cancel_btn = button("reset-cancel", "Cancel")
+            .when(busy, |b| b.opacity(0.5).cursor_default())
+            .when(!busy, |b| {
+                b.on_click(cx.listener(|this, _, window, cx| this.cancel_dialog(window, cx)))
+            });
+        let action_btn = if busy {
+            danger_busy("reset-busy", "Resetting…")
+        } else if unlocked {
+            danger("reset-confirm", "Reset this computer").on_click(
+                cx.listener(|this, _, window, cx| this.confirm_reset_workstation(window, cx)),
+            )
+        } else {
+            danger("reset-disabled", "Reset this computer")
+                .opacity(0.45)
+                .cursor_default()
+        };
+        DialogFrame::new("Reset this computer?")
+            .width(460.)
+            .child(notice(
+                NoticeKind::Warn,
+                "All local accounts, cameras, and saved passwords will be erased",
+                "Sites, devices, saved device passwords, user accounts, and layouts on this computer will be permanently deleted. Exported MP4 clips in the exports folder are kept. Afterwards you can create a new system owner or import a .uvms backup.",
+            ))
+            .child(field_hint(
+                "Confirmation",
+                d.confirm.clone(),
+                "Type RESET to unlock the reset button",
+            ))
+            .when_some(d.error.clone(), |f, e| {
+                f.child(notice(NoticeKind::Error, "Couldn't reset this computer", e))
+            })
+            .footer_right(cancel_btn)
+            .footer_right(action_btn)
     }
 }

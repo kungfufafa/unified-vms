@@ -124,6 +124,15 @@ impl SecretStore for TestStore {
         Ok(())
     }
 
+    fn clear_app_credentials(&self) -> VmsResult<()> {
+        Self::fail_if(&self.fail_delete, "delete")?;
+        self.inner.clear_app_credentials()?;
+        self.refs
+            .lock()
+            .retain(|k| !CredentialRef::from_raw(k.clone()).is_app_credential());
+        Ok(())
+    }
+
     fn backend_name(&self) -> &'static str {
         "test"
     }

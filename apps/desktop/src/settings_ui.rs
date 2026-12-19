@@ -245,6 +245,9 @@ impl Root {
         );
 
         let user = self.app.current_user();
+        let is_owner = user
+            .as_ref()
+            .is_some_and(|u| u.role == vms_domain::Role::SystemOwner);
         let appearance_card = scard(
             crate::assets::ICON_SLIDERS,
             "Appearance & operator session",
@@ -395,6 +398,52 @@ impl Root {
                     .child(appearance_card),
             )
             .child(integrations_card)
+            .when(is_owner, |d| {
+                d.child(scard(
+                    crate::assets::ICON_TRASH,
+                    "Factory reset",
+                    "Erase local accounts, camera catalog, and saved device passwords",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(heading("Reset this computer"))
+                                        .child(hint(
+                                            "Returns to first-run setup. Exported MP4 clips in the exports folder are kept.",
+                                        )),
+                                )
+                                .child(
+                                    button("set-reset-workstation", "Reset this computer…")
+                                        .when(export_running, |b| b.opacity(0.5).cursor_default())
+                                        .when(!export_running, |b| {
+                                            b.on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_reset_workstation(window, cx)
+                                            }))
+                                        }),
+                                ),
+                        )
+                        .when(export_running, |d| {
+                            d.child(notice(
+                                NoticeKind::Warn,
+                                "Active MP4 export running",
+                                "Wait for the running export to finish or cancel it before resetting this computer.",
+                            ))
+                        }),
+                ))
+            })
     }
 
     /// Top-right Account & System quick menu (`03.8`).

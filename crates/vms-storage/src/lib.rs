@@ -114,6 +114,52 @@ impl Database {
             .map_err(db_err)
     }
 
+    /// Wipes all accounts, grants, catalog rows, layouts, groups, exports, settings, and audit
+    /// entries inside one write transaction, restarts the hash-chained audit trail with a
+    /// `system.reset` entry, and scrubs freed pages and WAL frames on disk.
+    pub fn reset(&mut self) -> VmsResult<()> {
+        self.write(|db| {
+            db.conn()
+                .execute_batch(
+                    "DROP TRIGGER IF EXISTS audit_no_update;
+                     DROP TRIGGER IF EXISTS audit_no_delete;
+                     DELETE FROM grants;
+                     DELETE FROM layout_slots;
+                     DELETE FROM layouts;
+                     DELETE FROM group_members;
+                     DELETE FROM camera_groups;
+                     DELETE FROM capabilities;
+                     DELETE FROM channels;
+                     DELETE FROM devices;
+                     DELETE FROM areas;
+                     DELETE FROM sites;
+                     DELETE FROM export_jobs;
+                     DELETE FROM settings;
+                     DELETE FROM users;
+                     DELETE FROM audit_events;
+                     DELETE FROM sqlite_sequence WHERE name = 'audit_events';
+                     CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit_events
+                     BEGIN SELECT RAISE(ABORT, 'audit events are append-only'); END;
+                     CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit_events
+                     BEGIN SELECT RAISE(ABORT, 'audit events are append-only'); END;",
+                )
+                .map_err(db_err)?;
+            db.append_audit_in(&NewAuditEvent {
+                user_id: None,
+                username: None,
+                action: "system.reset".into(),
+                target: "system".into(),
+                outcome: AuditOutcome::Success,
+                detail: "workstation factory reset".into(),
+            })?;
+            Ok(())
+        })?;
+        let _ = self
+            .conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
+        Ok(())
+    }
+
     /// Runs `f` in one write transaction (`BEGIN IMMEDIATE`) and commits when it returns
     /// `Ok`. When `f` returns `Err` or panics, everything it wrote is rolled back.
     ///

@@ -252,6 +252,8 @@ pub struct Root {
     pub palette: crate::palette::PaletteState,
     pub fleet_ui: crate::fleet::FleetState,
     pub audit_ui: crate::audit_ui::AuditState,
+    /// True once window teardown has started so repeated close events are idempotent.
+    pub closing: bool,
     pub update: crate::update_ui::UpdateManager,
 }
 
@@ -333,7 +335,23 @@ impl Root {
         let search = input(cx, "Search cameras", false, "");
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         let login = LoginForm::new(cx);
-        window.focus(&login.user.focus_handle(cx));
+        let weak_root = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            if let Some(root) = weak_root.upgrade() {
+                root.update(cx, |root, cx| {
+                    root.prepare_window_close(window, cx);
+                });
+            } else {
+                crate::telemetry::begin_shutdown();
+            }
+            if cfg!(all(target_os = "windows", not(test))) {
+                // Avoid DefWindowProcW(WM_CLOSE) destroying the HWND before GPUI drops
+                // WindowsWindow (which calls RevokeDragDrop and DestroyWindow asynchronously).
+                window.remove_window();
+                return false;
+            }
+            true
+        });
         let mut root = Self {
             screen: Screen::Login,
             bootstrap,
@@ -399,10 +417,41 @@ impl Root {
             fleet_ui: crate::fleet::FleetState::new(cx),
             audit_ui: crate::audit_ui::AuditState::new(cx),
             update: crate::update_ui::UpdateManager::new(),
+            closing: false,
             app,
         };
+        root.apply_remembered_login(true, window, cx);
         root.start_startup_update_check(cx);
         root
+    }
+
+    /// Stops media pipelines, cancels background work, clears secrets, and suppresses benign
+    /// GPUI Windows close logs before the native window is torn down.
+    pub fn prepare_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        crate::telemetry::begin_shutdown();
+        self.session_gen += 1;
+        self.update.task_gen += 1;
+        for t in &mut self.tiles {
+            t.clear(window);
+        }
+        for image in self.rec.stale_thumbs.drain(..) {
+            let _ = window.drop_image(image);
+        }
+        self.stop_talk();
+        if let Some(c) = self.rec.export_cancel.take() {
+            c.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Some(p) = self.update.progress.take() {
+            p.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.setup_checks = None;
+        if let Some(dialog) = self.dialog.take() {
+            dialog.forget_secrets(cx);
+        }
     }
 
     /// A new generation number for a background task of a dialog (a connection test, a

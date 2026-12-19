@@ -19,7 +19,7 @@ use vms_domain::{
     Action, AlarmKind, CameraGroup, ChannelId, Device, GridSize, RecordingKind, RecordingSpan,
     Role, Site, TimeRange, Vendor,
 };
-use vms_security::{DeviceCredential, MemorySecretStore};
+use vms_security::{DeviceCredential, MemorySecretStore, SecretStore};
 use vms_simulator::isapi::{IsapiConfig, IsapiServer};
 use vms_simulator::{SimConfig, SimServer};
 use vms_storage::{AuditOutcome, Database, NewAuditEvent};
@@ -944,4 +944,175 @@ fn no_raw_truncate_calls_outside_theme_truncate_at() {
         violations.is_empty(),
         "raw .truncate() calls bypass SingleLineExt::truncate_at: {violations:?}"
     );
+}
+
+#[gpui::test]
+async fn qa_remember_me_auto_login_and_forgot_password_workstation_reset(cx: &mut TestAppContext) {
+    let (_guard, _data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+
+    let db = Database::open_in_memory().unwrap();
+    let secrets = Arc::new(MemorySecretStore::persistent_for_tests());
+    let app = Arc::new(AppService::new(db, secrets.clone()));
+    let win_size = size(px(1440.), px(900.));
+    let (view, vcx) = open_root_window(cx, app.clone(), win_size);
+    let win_handle = vcx.window_handle();
+
+    // Bootstrap first System Owner with Remember me + Auto sign-in enabled.
+    vcx.update_window(win_handle, |_, window, cx| {
+        view.update(cx, |root, cx| {
+            root.login
+                .user
+                .update(cx, |t, cx| t.set_text("owner.vms", cx));
+            root.login
+                .display
+                .update(cx, |t, cx| t.set_text("VMS Owner", cx));
+            root.login
+                .pass
+                .update(cx, |t, cx| t.set_text("Correct-horse-9", cx));
+            root.login
+                .repeat
+                .update(cx, |t, cx| t.set_text("Correct-horse-9", cx));
+            root.login.remember_me = true;
+            root.login.auto_login = true;
+            root.submit_login(window, cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+
+    view.read_with(vcx, |root, _| {
+        assert_eq!(root.screen, Screen::Main);
+        assert!(!root.bootstrap);
+    });
+    let saved = app.remembered_login().expect("remembered login saved");
+    assert_eq!(saved.username, "owner.vms");
+    assert_eq!(saved.password.expose(), "Correct-horse-9");
+    assert!(saved.auto_login);
+
+    // Seed a device credential to confirm factory reset removes app secrets too.
+    let site = Site::new("Gudang", "Asia/Jakarta").unwrap();
+    app.save_site(&site).unwrap();
+    let mut dev = Device::new(site.id, "NVR 1", Vendor::Hikvision, "10.0.0.9");
+    let dev_key = vms_domain::CredentialRef::for_device(&dev.id);
+    app.save_device(&mut dev, Some(&DeviceCredential::new("admin", "NvrPass!1")))
+        .unwrap();
+
+    // Manual sign out returns to Login with pre-filled credentials (no auto-submit).
+    vcx.update_window(win_handle, |_, window, cx| {
+        view.update(cx, |root, cx| {
+            root.logout(window, cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx);
+
+    view.read_with(vcx, |root, cx| {
+        assert_eq!(root.screen, Screen::Login);
+        assert!(root.login.remember_me);
+        assert!(root.login.auto_login);
+        assert_eq!(root.login.user.read(cx).text(), "owner.vms");
+        assert_eq!(root.login.pass.read(cx).text(), "Correct-horse-9");
+    });
+
+    // Check Login screen layout bounds at 1440x900 and 1280x800.
+    for check_size in [size(px(1440.), px(900.)), size(px(1280.), px(800.))] {
+        vcx.simulate_resize(check_size);
+        redraw(vcx);
+        let col = assert_bounds_within(vcx, "login-form-col", check_size, 400.);
+        let hdr = vcx.debug_bounds("login-header").expect("login-header");
+        let flds = vcx.debug_bounds("login-fields").expect("login-fields");
+        let sub = vcx.debug_bounds("login-submit").expect("login-submit");
+        let remember = vcx
+            .debug_bounds("login-remember")
+            .expect("login-remember bounds");
+        let auto = vcx.debug_bounds("login-auto").expect("login-auto bounds");
+        let reset = vcx
+            .debug_bounds("login-reset-btn")
+            .expect("login-reset-btn bounds");
+        assert!(flds.origin.y - hdr.bottom() >= px(20.));
+        assert!(sub.origin.y - flds.bottom() >= px(20.));
+        for b in [remember, auto, reset] {
+            assert!(
+                b.origin.x >= col.origin.x - px(1.) && b.right() <= col.right() + px(1.),
+                "login control escaped form column at {check_size:?}: {b:?} vs {col:?}"
+            );
+        }
+    }
+
+    // Fresh Root window with auto sign-in automatically unlocks Main workspace.
+    let (reopened, vcx2) = open_root_window(cx, app.clone(), win_size);
+    reopened.read_with(vcx2, |root, _| {
+        assert_eq!(root.screen, Screen::Main);
+    });
+
+    // Sign out, open Reset dialog, verify RESET gate blocks empty confirm, then reset.
+    let win2 = vcx2.window_handle();
+    vcx2.update_window(win2, |_, window, cx| {
+        reopened.update(cx, |root, cx| {
+            root.logout(window, cx);
+            root.open_reset_workstation(window, cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx2);
+
+    vcx2.update_window(win2, |_, window, cx| {
+        reopened.update(cx, |root, cx| {
+            root.confirm_reset_workstation(window, cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx2);
+    reopened.read_with(vcx2, |root, _| {
+        assert!(matches!(root.dialog, Some(Dialog::ResetWorkstation(_))));
+        assert!(!root.bootstrap);
+    });
+
+    vcx2.update_window(win2, |_, window, cx| {
+        reopened.update(cx, |root, cx| {
+            if let Some(Dialog::ResetWorkstation(d)) = &root.dialog {
+                d.confirm.update(cx, |t, cx| t.set_text("RESET", cx));
+            }
+            root.confirm_reset_workstation(window, cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx2);
+
+    reopened.read_with(vcx2, |root, _| {
+        assert!(root.dialog.is_none());
+        assert_eq!(root.screen, Screen::Login);
+        assert!(root.bootstrap);
+        assert!(!root.login.remember_me);
+        assert!(!root.login.auto_login);
+    });
+    assert!(app.needs_bootstrap().unwrap());
+    assert!(app.remembered_login().is_none());
+    assert_eq!(secrets.get(&dev_key).unwrap(), None);
+
+    // Creating a new System Owner succeeds immediately after reset.
+    vcx2.update_window(win2, |_, window, cx| {
+        reopened.update(cx, |root, cx| {
+            root.login
+                .user
+                .update(cx, |t, cx| t.set_text("new.owner", cx));
+            root.login
+                .display
+                .update(cx, |t, cx| t.set_text("New Owner", cx));
+            root.login
+                .pass
+                .update(cx, |t, cx| t.set_text("Fresh-owner-26!", cx));
+            root.login
+                .repeat
+                .update(cx, |t, cx| t.set_text("Fresh-owner-26!", cx));
+            root.submit_login(window, cx);
+        });
+    })
+    .unwrap();
+    redraw(vcx2);
+
+    reopened.read_with(vcx2, |root, _| {
+        assert_eq!(root.screen, Screen::Main);
+    });
 }

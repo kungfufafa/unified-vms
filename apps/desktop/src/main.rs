@@ -151,8 +151,49 @@ fn set_dock_icon() {
     unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
 }
 
+fn reset_local_data(dir: &std::path::Path) -> Result<(), String> {
+    vms_security::platform_store(dir)
+        .clear_app_credentials()
+        .map_err(|e| format!("failed to clear saved credentials: {e}"))?;
+    for name in [
+        "vms.sqlite3",
+        "vms.sqlite3-wal",
+        "vms.sqlite3-shm",
+        "credentials.vault",
+        "credentials.key",
+        "gstreamer-registry.bin",
+        "appearance",
+    ] {
+        let path = dir.join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("failed to remove {}: {e}", path.display())),
+        }
+    }
+    let updates = dir.join("updates");
+    match std::fs::remove_dir_all(&updates) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("failed to remove {}: {e}", updates.display())),
+    }
+    // Succeeds only when empty (keeps exported MP4 clips in `exports/`).
+    let _ = std::fs::remove_dir(dir);
+    Ok(())
+}
+
 fn main() {
     let dir = data_dir();
+    if std::env::args_os()
+        .skip(1)
+        .any(|a| a == "--reset-local-data")
+    {
+        if let Err(e) = reset_local_data(&dir) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     use_bundled_gstreamer(&dir);
     // Before any other thread starts, so every thread reports through the same client.
     let _sentry = telemetry::init();
@@ -218,6 +259,7 @@ fn main() {
                 fatal(format!("cannot open window: {e}"));
             }
             cx.on_window_closed(|cx| {
+                telemetry::begin_shutdown();
                 telemetry::flush();
                 cx.quit()
             })

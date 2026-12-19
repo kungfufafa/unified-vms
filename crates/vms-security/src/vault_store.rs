@@ -189,6 +189,26 @@ impl SecretStore for VaultSecretStore {
         Ok(())
     }
 
+    fn clear_app_credentials(&self) -> VmsResult<()> {
+        let _guard = self.lock.lock();
+        let remaining = self.load_existing_key().ok().and_then(|master_key| {
+            let mut entries = self.read_entries_if_present(&master_key).ok()??;
+            entries.retain(|k, _| !CredentialRef::from_raw(k.clone()).is_app_credential());
+            (!entries.is_empty()).then_some((master_key, entries))
+        });
+        if let Some((master_key, entries)) = remaining {
+            return self.write_entries(&master_key, &entries);
+        }
+        for path in [self.vault_path(), self.key_path()] {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(store_err("remove vault file", &e)),
+            }
+        }
+        Ok(())
+    }
+
     fn backend_name(&self) -> &'static str {
         "Local AES-256-GCM Vault"
     }
@@ -514,6 +534,34 @@ mod tests {
             store.get(&r("cam-1")),
             Err(VmsError::SecretStore(_))
         ));
+    }
+
+    #[test]
+    fn clear_app_credentials_wipes_app_entries_is_idempotent_and_recovers_corrupt_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = VaultSecretStore::new(dir.path());
+        let dev = r("cam-1");
+        let auth = CredentialRef::remembered_login();
+        let cred = DeviceCredential::new("admin", "secret");
+        store.put(&dev, &cred).unwrap();
+        store.put(&auth, &cred).unwrap();
+
+        store.clear_app_credentials().unwrap();
+        assert_eq!(store.get(&dev).unwrap(), None);
+        assert_eq!(store.get(&auth).unwrap(), None);
+        assert!(!dir.path().join(VAULT_FILE).exists());
+        assert!(!dir.path().join(KEY_FILE).exists());
+
+        // Idempotent when already empty.
+        store.clear_app_credentials().unwrap();
+
+        // Recovers cleanly when vault file is corrupted.
+        store.put(&dev, &cred).unwrap();
+        fs::write(dir.path().join(VAULT_FILE), b"corrupt").unwrap();
+        store.clear_app_credentials().unwrap();
+        assert_eq!(store.get(&dev).unwrap(), None);
+        store.put(&dev, &cred).unwrap();
+        assert_eq!(store.get(&dev).unwrap(), Some(cred));
     }
 
     #[cfg(unix)]

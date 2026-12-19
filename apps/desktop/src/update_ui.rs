@@ -327,9 +327,7 @@ impl Root {
                             cx.notify();
                             return;
                         }
-                        for t in &mut root.tiles {
-                            t.clear(window);
-                        }
+                        root.prepare_window_close(window, cx);
                         crate::telemetry::flush();
                         cx.quit();
                     }

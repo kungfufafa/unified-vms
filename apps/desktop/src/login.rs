@@ -17,6 +17,10 @@ pub struct LoginForm {
     pub pass: Entity<TextInput>,
     /// "Repeat password", when creating the first administrator.
     pub repeat: Entity<TextInput>,
+    /// Keep username and password in the OS secret store for the next launch.
+    pub remember_me: bool,
+    /// Sign in automatically when the app starts with remembered credentials.
+    pub auto_login: bool,
     /// Signing in (or creating the administrator) runs now.
     pub busy: bool,
     pub errors: LoginErrors,
@@ -75,6 +79,8 @@ impl LoginForm {
             display,
             pass,
             repeat,
+            remember_me: false,
+            auto_login: false,
             busy: false,
             errors: LoginErrors::default(),
             notice: None,
@@ -353,7 +359,46 @@ impl Root {
                             &f.errors.repeat,
                             None,
                         ))
-                    }),
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                checkbox("login-remember", "Remember me", f.remember_me)
+                                    .debug_selector(|| "login-remember".into())
+                                    .when(!f.busy, |c| {
+                                        c.on_click(cx.listener(|this, _, _, cx| {
+                                            this.login.remember_me = !this.login.remember_me;
+                                            if !this.login.remember_me {
+                                                this.login.auto_login = false;
+                                                if !this.bootstrap {
+                                                    let _ = this.app.clear_remembered_login();
+                                                }
+                                            }
+                                            cx.notify();
+                                        }))
+                                    }),
+                            )
+                            .child(
+                                checkbox("login-auto", "Auto sign-in", f.auto_login)
+                                    .debug_selector(|| "login-auto".into())
+                                    .when(!f.busy, |c| {
+                                        c.on_click(cx.listener(|this, _, _, cx| {
+                                            this.login.auto_login = !this.login.auto_login;
+                                            if this.login.auto_login {
+                                                this.login.remember_me = true;
+                                            } else if !this.bootstrap && this.login.remember_me {
+                                                let _ = this.app.set_auto_login(false);
+                                            }
+                                            cx.notify();
+                                        }))
+                                    }),
+                            ),
+                    ),
             )
             .child(
                 div()
@@ -440,11 +485,29 @@ impl Root {
                         .gap(px(8.))
                         .child(icon(crate::assets::ICON_INFO).mt(px(1.)))
                         .child(
-                            hint(
-                                "Sessions unlock controls for 12 hours. Forgotten passwords can be reset by an IT / System owner.",
-                            )
-                            .flex_1()
-                            .min_w_0(),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .items_start()
+                                .gap(px(8.))
+                                .child(hint(
+                                    "Sessions unlock controls for 12 hours. Forgotten passwords can be reset by an IT / System owner.",
+                                ))
+                                .child(
+                                    text_button(
+                                        "login-reset-workstation",
+                                        "Forgot password? Reset this computer…",
+                                    )
+                                    .debug_selector(|| "login-reset-btn".into())
+                                    .when(f.busy, |b| b.opacity(0.5).cursor_default())
+                                    .when(!f.busy, |b| {
+                                        b.on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_reset_workstation(window, cx)
+                                        }))
+                                    }),
+                                ),
                         ),
                 )
             });
@@ -608,6 +671,8 @@ impl Root {
                 return;
             }
         }
+        let remember = f.remember_me;
+        let auto_login = remember && f.auto_login;
         f.busy = true;
         self.session_gen += 1;
         let session = self.session_gen;
@@ -620,7 +685,13 @@ impl Root {
                     if bootstrap {
                         app.bootstrap_admin(&user, &display, pass.expose())?;
                     }
-                    app.login(&user, pass.expose())
+                    let session = app.login(&user, pass.expose())?;
+                    if remember {
+                        let _ = app.set_remembered_login(&user, pass.expose(), auto_login);
+                    } else {
+                        let _ = app.clear_remembered_login();
+                    }
+                    Ok(session)
                 })
                 .await;
             let _ = this.update_in(cx, |root, window, cx| {
@@ -800,7 +871,44 @@ impl Root {
         }
         window.focus(&self.login.user.focus_handle(cx));
         self.set_status("Signed out", false);
+        self.apply_remembered_login(false, window, cx);
         cx.notify();
+    }
+
+    /// Loads remembered credentials from the OS secret store into the login card, and
+    /// automatically submits once at app launch when auto sign-in is enabled.
+    pub fn apply_remembered_login(
+        &mut self,
+        allow_auto_submit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.bootstrap {
+            self.login.remember_me = false;
+            self.login.auto_login = false;
+            window.focus(&self.login.user.focus_handle(cx));
+            return;
+        }
+        if let Some(saved) = self.app.remembered_login() {
+            self.login.remember_me = true;
+            self.login.auto_login = saved.auto_login;
+            self.login
+                .user
+                .update(cx, |t, cx| t.set_text(&saved.username, cx));
+            let saved_pass = saved.password.expose().to_string();
+            self.login
+                .pass
+                .update(cx, move |t, cx| t.set_text(saved_pass, cx));
+            self.login.errors = LoginErrors::default();
+            window.focus(&self.login.pass.focus_handle(cx));
+            if allow_auto_submit && saved.auto_login {
+                self.submit_login(window, cx);
+            }
+        } else {
+            self.login.remember_me = false;
+            self.login.auto_login = false;
+            window.focus(&self.login.user.focus_handle(cx));
+        }
     }
 }
 

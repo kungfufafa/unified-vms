@@ -457,3 +457,69 @@ fn migration_v3_preserves_layouts_and_supports_16_cells() {
     assert_eq!(loaded.slots()[15], Some(ch.id));
     db.delete_layout(&big.id).unwrap();
 }
+
+#[test]
+fn reset_wipes_catalog_users_settings_and_restarts_audit_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reset.sqlite3");
+    let mut db = Database::open(&path).unwrap();
+    let (site, nvr, chans) = seed(&db);
+    let area = Area::new(site.id.clone(), None, "Floor 1").unwrap();
+    db.upsert_area(&area).unwrap();
+    let op = User::new("operator1", "Operator Satu", Role::Operator).unwrap();
+    db.insert_user(&op, HASH).unwrap();
+    db.set_grants(
+        &op.id,
+        &[Grant {
+            user_id: op.id.clone(),
+            scope: Scope::Site(site.id.clone()),
+            action: Action::ViewLive,
+        }],
+    )
+    .unwrap();
+    let now = Utc::now();
+    db.replace_capabilities(
+        &nvr.id,
+        &CapabilitySet::new(vec![CapabilityRecord::new(
+            CapabilityKind::Ptz,
+            CapabilityStatus::Supported,
+            "ISAPI",
+            now,
+        )]),
+    )
+    .unwrap();
+    let mut group = CameraGroup::new("Lobby", Some(site.id.clone())).unwrap();
+    group.add(chans[0].id.clone());
+    db.save_group(&group).unwrap();
+    let mut layout = SavedLayout::new("Main", Some(site.id.clone()), GridSize::Four).unwrap();
+    layout.owner = Some(op.id.clone());
+    layout.set_slot(0, Some(chans[0].id.clone())).unwrap();
+    db.save_layout(&layout).unwrap();
+    let range = TimeRange::new(now - Duration::minutes(5), now).unwrap();
+    let job = ExportJob::new(chans[0].id.clone(), Some(op.id.clone()), range);
+    db.save_export_job(&job).unwrap();
+    db.set_setting("auth.remember_me", "1").unwrap();
+    db.append_audit(&event("site.save")).unwrap();
+
+    db.reset().unwrap();
+
+    assert_eq!(db.user_count().unwrap(), 0);
+    assert!(db.sites().unwrap().is_empty());
+    assert!(db.devices(None).unwrap().is_empty());
+    assert!(db.groups().unwrap().is_empty());
+    assert!(db.layouts().unwrap().is_empty());
+    assert_eq!(db.setting("auth.remember_me").unwrap(), None);
+    assert_eq!(db.verify_audit_chain().unwrap(), 1);
+    let events = db.audit_events(10).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].action, "system.reset");
+    assert_eq!(events[0].seq, 1);
+
+    drop(db);
+    let raw = rusqlite_conn(&path);
+    assert!(
+        raw.execute("UPDATE audit_events SET outcome = 'failed'", [])
+            .is_err()
+    );
+    assert!(raw.execute("DELETE FROM audit_events", []).is_err());
+}
