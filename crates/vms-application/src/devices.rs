@@ -410,6 +410,18 @@ impl AppService {
                     return Ok(());
                 }
                 let tick = stream.next_tick();
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let (current, current_channels) = {
+                    let db = self.db.lock();
+                    (db.device(id)?, db.channels(id)?)
+                };
+                if !same_alarm_input(&device, &channels, &current, &current_channels)
+                    || credential_version != self.alarm_credential_version(id)
+                {
+                    break true;
+                }
                 match tick {
                     AlarmTick::Alarm(event) => {
                         if let Some(channel) = channels.iter().find(|c| c.index == event.channel)
@@ -419,17 +431,7 @@ impl AppService {
                         }
                     }
                     AlarmTick::Idle => {}
-                    AlarmTick::Ended => {}
-                }
-                let current = self.db.lock().device(id)?;
-                if !same_alarm_endpoint(&device, &current)
-                    || device.credential_ref != current.credential_ref
-                    || credential_version != self.alarm_credential_version(id)
-                {
-                    break true;
-                }
-                if tick == AlarmTick::Ended {
-                    break false;
+                    AlarmTick::Ended => break false,
                 }
             };
             on(AlarmWatch::Disconnected);
@@ -872,8 +874,13 @@ fn same_address(a: &Device, b: &Device) -> bool {
         && a.https == b.https
 }
 
-fn same_alarm_endpoint(a: &Device, b: &Device) -> bool {
-    a.vendor == b.vendor && same_host(a, b) && a.http_port == b.http_port && a.https == b.https
+fn same_alarm_input(a: &Device, channels: &[Channel], b: &Device, current: &[Channel]) -> bool {
+    a.vendor == b.vendor
+        && same_host(a, b)
+        && a.http_port == b.http_port
+        && a.https == b.https
+        && a.credential_ref == b.credential_ref
+        && channels == current
 }
 
 /// After a connection check passed, live view, playback, export and recording searches may
@@ -1034,6 +1041,38 @@ mod tests {
     const NEW_SECRET: &str = "n3w-Device-pw";
     /// How long a paused password store call waits for another thread before it goes on.
     const PAUSE: Duration = Duration::from_millis(200);
+
+    #[test]
+    fn alarm_input_ignores_video_port_edits() {
+        let site = Site::new("Lab", "UTC").unwrap();
+        let device = Device::new(site.id, "Recorder", Vendor::Hikvision, "127.0.0.1");
+        let channels = [Channel::new(device.id.clone(), 1, "Lobby").unwrap()];
+        let mut edited = device.clone();
+        edited.rtsp_port = 8554;
+        assert!(same_alarm_input(&device, &channels, &edited, &channels));
+    }
+
+    #[test]
+    fn alarm_input_changes_when_a_camera_is_discovered() {
+        let site = Site::new("Lab", "UTC").unwrap();
+        let device = Device::new(site.id, "Recorder", Vendor::Hikvision, "127.0.0.1");
+        let channels = [Channel::new(device.id.clone(), 1, "Lobby").unwrap()];
+        let discovered = [
+            channels[0].clone(),
+            Channel::new(device.id.clone(), 2, "Gate").unwrap(),
+        ];
+        assert!(!same_alarm_input(&device, &channels, &device, &discovered));
+    }
+
+    #[test]
+    fn alarm_input_changes_when_the_alarm_endpoint_moves() {
+        let site = Site::new("Lab", "UTC").unwrap();
+        let device = Device::new(site.id, "Recorder", Vendor::Hikvision, "127.0.0.1");
+        let channels = [Channel::new(device.id.clone(), 1, "Lobby").unwrap()];
+        let mut edited = device.clone();
+        edited.http_port = 8080;
+        assert!(!same_alarm_input(&device, &channels, &edited, &channels));
+    }
 
     /// An EZVIZ camera's video port on loopback. It wants a Digest sign-in for DESCRIBE and
     /// then describes the stream paths it has at that moment.

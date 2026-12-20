@@ -286,6 +286,20 @@ fn catalog_edits_and_removals_are_scoped_and_validate_existing_records() {
 
 #[test]
 fn alarm_watch_reconnects_to_the_edited_device_address() {
+    check_alarm_watch_edit("endpoint");
+}
+
+#[test]
+fn alarm_watch_keeps_its_stream_and_event_after_a_video_port_edit() {
+    check_alarm_watch_edit("video");
+}
+
+#[test]
+fn alarm_watch_reconnects_when_the_channel_list_changes() {
+    check_alarm_watch_edit("channels");
+}
+
+fn check_alarm_watch_edit(change: &str) {
     let original = Server::http("127.0.0.1:0").unwrap();
     let target = Server::http("127.0.0.1:0").unwrap();
     let original_port = original.server_addr().to_ip().unwrap().port();
@@ -330,25 +344,67 @@ fn alarm_watch_reconnects_to_the_edited_device_address() {
         .unwrap()
         .unwrap();
     assert_eq!(edit(original_port, 8554).status(), 200);
-    assert_eq!(edit(target_port, 8554).status(), 200);
+    if change == "endpoint" {
+        assert_eq!(edit(target_port, 8554).status(), 200);
+    } else if change == "channels" {
+        db.upsert_channel(&Channel::new(device.id.clone(), 2, "New camera").unwrap())
+            .unwrap();
+    }
+    if change == "video" {
+        let (finish, hold) = std::sync::mpsc::channel();
+        let response = thread::spawn(move || {
+            use std::io::Write;
+
+            let mut stream = authenticated.into_writer();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{ALARM_XML}\r\n",
+                ALARM_XML.len()
+            )
+            .unwrap();
+            stream.flush().unwrap();
+            let _ = hold.recv_timeout(Duration::from_secs(5));
+            stream.write_all(b"0\r\n\r\n").unwrap();
+            stream.flush().unwrap();
+        });
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let status = body(f.get("/api/alarms", cookie), 200);
+            if status["events"][0]["channel_id"] == channel.id.as_str() {
+                assert_eq!(status["supported_devices"][0]["connected"], true);
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "alarm event was lost");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(original.try_recv().unwrap().is_none());
+        finish.send(()).unwrap();
+        response.join().unwrap();
+        return;
+    }
     authenticated
-        .respond(tiny_http::Response::from_string("<EventNotificationAlert><channelID>1</channelID><eventType>VMD</eventType><eventState>active</eventState></EventNotificationAlert>"))
+        .respond(tiny_http::Response::from_string(ALARM_XML))
         .unwrap();
-    let next = target
-        .recv_timeout(Duration::from_secs(7))
-        .unwrap()
-        .expect("no alarm connection reached the new HTTP port");
+    let next = if change == "endpoint" {
+        &target
+    } else {
+        &original
+    }
+    .recv_timeout(Duration::from_secs(7))
+    .unwrap()
+    .expect("alarm worker did not reconnect");
     assert_eq!(next.url(), "/ISAPI/Event/notification/alertStream");
-    assert_eq!(
-        body(f.get("/api/alarms", cookie), 200)["events"][0]["channel_id"],
-        channel.id.as_str()
-    );
+    assert_eq!(body(f.get("/api/alarms", cookie), 200)["events"], json!([]));
     next.respond(tiny_http::Response::empty(403)).unwrap();
-    assert!(
-        original.try_recv().unwrap().is_none(),
-        "alarm worker reconnected to the old HTTP port"
-    );
+    if change == "endpoint" {
+        assert!(
+            original.try_recv().unwrap().is_none(),
+            "alarm worker reconnected to the old HTTP port"
+        );
+    }
 }
+
+const ALARM_XML: &str = "<EventNotificationAlert><channelID>1</channelID><eventType>VMD</eventType><eventState>active</eventState></EventNotificationAlert>";
 
 #[test]
 fn user_management_round_trips_grants_and_enforces_roles() {
