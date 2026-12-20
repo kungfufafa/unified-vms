@@ -17,8 +17,14 @@ const MAX_EVENTS: usize = 100;
 
 #[derive(Default)]
 pub(crate) struct Hub {
-    watchers: Mutex<Vec<Arc<AtomicBool>>>,
+    watchers: Mutex<Vec<Arc<Watcher>>>,
     events: Arc<Mutex<VecDeque<Event>>>,
+}
+
+struct Watcher {
+    id: DeviceId,
+    stop: AtomicBool,
+    connected: AtomicBool,
 }
 
 #[derive(Clone, Serialize)]
@@ -34,6 +40,7 @@ struct SupportedDevice {
     id: DeviceId,
     name: String,
     brand: Vendor,
+    connected: bool,
 }
 
 fn supported(app: &AppService) -> Result<Vec<SupportedDevice>, ApiError> {
@@ -49,6 +56,7 @@ fn supported(app: &AppService) -> Result<Vec<SupportedDevice>, ApiError> {
                 id: device.id,
                 name: device.name,
                 brand: device.vendor,
+                connected: false,
             });
         }
     }
@@ -57,12 +65,20 @@ fn supported(app: &AppService) -> Result<Vec<SupportedDevice>, ApiError> {
 
 impl Hub {
     pub(crate) fn status(&self, app: &AppService) -> Result<ResponseBox, ApiError> {
-        let supported = supported(app)?;
-        let watching = self
-            .watchers
-            .lock()
-            .iter()
-            .any(|stop| !stop.load(Ordering::Acquire));
+        let mut supported = supported(app)?;
+        let watching = {
+            let watchers = self.watchers.lock();
+            for device in &mut supported {
+                device.connected = watchers.iter().any(|watcher| {
+                    watcher.id == device.id
+                        && !watcher.stop.load(Ordering::Acquire)
+                        && watcher.connected.load(Ordering::Acquire)
+                });
+            }
+            watchers
+                .iter()
+                .any(|watcher| !watcher.stop.load(Ordering::Acquire))
+        };
         let events: Vec<_> = self.events.lock().iter().cloned().collect();
         let events: Vec<_> = events
             .into_iter()
@@ -80,7 +96,7 @@ impl Hub {
         busy: &Arc<Mutex<usize>>,
     ) -> Result<(), ApiError> {
         let mut watchers = self.watchers.lock();
-        watchers.retain(|stop| !stop.load(Ordering::Acquire));
+        watchers.retain(|watcher| !watcher.stop.load(Ordering::Acquire));
         if !watchers.is_empty() {
             return Ok(());
         }
@@ -95,43 +111,49 @@ impl Hub {
         }
         let permits = (0..count).map(|_| Worker(busy.clone())).collect::<Vec<_>>();
         for (device, permit) in devices.into_iter().zip(permits) {
-            let stop = Arc::new(AtomicBool::new(false));
-            let shutdown = stop.clone();
+            let watcher = Arc::new(Watcher {
+                id: device.id,
+                stop: AtomicBool::new(false),
+                connected: AtomicBool::new(false),
+            });
+            let worker = watcher.clone();
             let events = self.events.clone();
             let app = app.clone();
             if let Err(error) = thread::Builder::new().spawn(move || {
                 let _permit = permit;
-                let result = app.watch_alarms(&device.id, &shutdown, |event| {
-                    if let AlarmWatch::Alarm(channel_id, kind) = event {
+                let result = app.watch_alarms(&worker.id, &worker.stop, |event| match event {
+                    AlarmWatch::Connected => worker.connected.store(true, Ordering::Release),
+                    AlarmWatch::Disconnected => worker.connected.store(false, Ordering::Release),
+                    AlarmWatch::Alarm(channel_id, kind) => {
                         let mut events = events.lock();
-                        if shutdown.load(Ordering::Acquire) {
+                        if worker.stop.load(Ordering::Acquire) {
                             return;
                         }
                         if events.len() == MAX_EVENTS {
                             events.pop_back();
                         }
-                        events.push_front(Event { device_id: device.id.clone(), channel_id, kind: kind.label(), received_at: Utc::now() });
+                        events.push_front(Event { device_id: worker.id.clone(), channel_id, kind: kind.label(), received_at: Utc::now() });
                     }
                 });
-                shutdown.store(true, Ordering::Release);
+                worker.stop.store(true, Ordering::Release);
                 if let Err(error) = result {
-                    tracing::debug!(device_id = %device.id, error = %vms_security::redact_text(&error.to_string()), "alarm watcher stopped");
+                    tracing::debug!(device_id = %worker.id, error = %vms_security::redact_text(&error.to_string()), "alarm watcher stopped");
                 }
             }) {
-                for stop in watchers.drain(..) {
-                    stop.store(true, Ordering::Release);
+                for watcher in watchers.drain(..) {
+                    watcher.stop.store(true, Ordering::Release);
                 }
                 tracing::warn!(%error, "could not spawn alarm watcher");
                 return Err(ApiError::new(503, "Could not start alarm watching."));
             }
-            watchers.push(stop);
+            watchers.push(watcher);
         }
         Ok(())
     }
 
     pub(crate) fn stop(&self) {
-        for stop in self.watchers.lock().drain(..) {
-            stop.store(true, Ordering::Release);
+        for watcher in self.watchers.lock().drain(..) {
+            watcher.stop.store(true, Ordering::Release);
         }
     }
 }

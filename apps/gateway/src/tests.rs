@@ -863,6 +863,7 @@ fn alarm_endpoints_report_supported_devices_and_handle_empty_watches() {
         channel.device_id.as_str()
     );
     assert_eq!(status["watching"], false);
+    assert_eq!(status["supported_devices"][0]["connected"], false);
     assert_eq!(status["events"], json!([]));
     let channels = body(f.get("/api/channels", cookie), 200);
     assert_eq!(channels[0]["capabilities"]["alarms_supported"], true);

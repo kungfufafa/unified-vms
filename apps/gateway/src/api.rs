@@ -217,6 +217,7 @@ impl Gateway {
             .ok_or(VmsError::Unauthenticated)?;
         let app = &session.app;
         match (&method, path) {
+            (Method::Get, "/api/catalog") => catalog(app),
             (Method::Get, "/api/exports") => self.exports.list(app),
             (Method::Get, "/api/alarms") => session.alarms.status(app),
             (Method::Get, "/api/talk/status") => Ok(self.talk.status(&session)),
@@ -436,6 +437,26 @@ impl Gateway {
                             )?;
                             Ok(json_response(200, app.search_recordings(&id, range)?))
                         }
+                        (Method::Get, "playback.mjpeg" | "preview.mjpeg") => {
+                            let range = TimeRange::new(
+                                timestamp(query, "start")?,
+                                timestamp(query, "end")?,
+                            )?;
+                            self.streams
+                                .playback(session, id, range, *operation == "preview.mjpeg")
+                        }
+                        (Method::Post, "snapshot") => {
+                            let file = json_body::<SnapshotInput>(request)?.file;
+                            if file.len() > 255
+                                || !file.ends_with(".jpg")
+                                || file.contains(['/', '\\'])
+                                || file.chars().any(char::is_control)
+                            {
+                                return Err(ApiError::invalid("Invalid snapshot file name."));
+                            }
+                            app.authorize_snapshot_request(&id, &file)?;
+                            Ok(Response::empty(204).boxed())
+                        }
                         (Method::Post, "exports") => {
                             let input: ExportInput = json_body(request)?;
                             self.exports
@@ -535,6 +556,54 @@ fn permissions(app: &AppService) -> Value {
         "manage_devices": app.can(Action::ManageDevice)
             || app.sites().unwrap_or_default().iter().any(|site| app.can_on_site(&site.id, Action::ManageDevice)),
     })
+}
+
+fn catalog(app: &vms_application::AppService) -> Result<ResponseBox> {
+    let sites = app.sites()?;
+    let mut devices = Vec::new();
+    for mut device in app.devices(None)? {
+        let visible = app.channels(&device.id)?;
+        let capabilities = app.capabilities(&device.id)?;
+        let capabilities: Vec<_> = capabilities
+            .records()
+            .iter()
+            .filter(|record| {
+                record
+                    .channel_index
+                    .is_none_or(|index| visible.iter().any(|channel| channel.index == index))
+            })
+            .collect();
+        let channels = visible
+            .into_iter()
+            .map(|mut channel| {
+                let actions: Vec<_> = Action::ALL
+                    .into_iter()
+                    .filter(|action| app.can_on_channel(&channel.id, *action))
+                    .collect();
+                channel.live_path_override = None;
+                channel.sub_path_override = None;
+                json!({ "channel": channel, "actions": actions })
+            })
+            .collect::<Vec<_>>();
+        device.credential_ref = None;
+        devices.push(json!({
+            "device": device, "channels": channels, "capabilities": capabilities,
+        }));
+    }
+    let actions: Vec<_> = Action::ALL
+        .into_iter()
+        .filter(|action| app.can(*action))
+        .collect();
+    let user = app.current_user().ok_or(VmsError::Unauthenticated)?;
+    Ok(json_response(
+        200,
+        json!({ "user": user, "sites": sites, "devices": devices, "actions": actions }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct SnapshotInput {
+    file: String,
 }
 
 #[derive(Deserialize)]

@@ -60,6 +60,17 @@ pub fn format_pulse_summary(
     }
 }
 
+fn format_gateway_pulse(cams: usize, devices: usize, issues: usize) -> String {
+    let cam_lbl = if cams == 1 { "cam" } else { "cams" };
+    let dev_lbl = if devices == 1 { "device" } else { "devices" };
+    let summary = format!("{cams} {cam_lbl} · {devices} {dev_lbl}");
+    if issues > 0 {
+        format!("{summary} · {issues} attention")
+    } else {
+        summary
+    }
+}
+
 /// Selects devices eligible for a batch connection check, skipping generic RTSP, active
 /// checks, and devices whose current state requires editing credentials instead of re-probing.
 /// Locked devices remain eligible so recovery after lockout expiry can be verified.
@@ -98,6 +109,26 @@ pub fn batch_check_targets(
 }
 
 impl Root {
+    pub(crate) fn fleet_pulse(&self) -> (String, u32, usize) {
+        let (cams, ok, total, issues) = self.fleet_counts();
+        let remote = self.app.remote().is_some();
+        let text = if remote {
+            format_gateway_pulse(cams, total, issues)
+        } else {
+            format_pulse_summary(cams, ok, total, issues)
+        };
+        let color = if issues > 0 {
+            colors().danger
+        } else if !remote && total > 0 && ok == total {
+            colors().ok
+        } else if !remote && ok > 0 {
+            colors().warn
+        } else {
+            colors().muted
+        };
+        (text, color, issues)
+    }
+
     /// Returns `(total_cameras, ok_devices, total_devices, issue_devices)` for the user's scope.
     pub fn fleet_counts(&self) -> (usize, usize, usize, usize) {
         let cams: usize = self.channels.values().map(Vec::len).sum();
@@ -119,7 +150,7 @@ impl Root {
 
     pub fn device_needs_password(&self, dev: &Device) -> bool {
         dev.vendor != Vendor::GenericRtsp
-            && (dev.credential_ref.is_none()
+            && ((self.app.remote().is_none() && dev.credential_ref.is_none())
                 || matches!(
                     self.device_health.get(&dev.id),
                     Some(DeviceHealth::Failed {

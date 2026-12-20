@@ -20,6 +20,7 @@ const VENDOR_INTEGRATIONS: [(&str, bool); 8] = [
 impl Root {
     /// Clean 2-column System Settings workspace reached via the left-rail Settings gear or Account menu.
     pub fn render_settings_page(&self, cx: &mut Context<Self>) -> Div {
+        let standalone = self.app.remote().is_none();
         let admin = self.perms.manage_device;
         let export_running = self.rec.export_cancel.is_some();
         let scard = |icon_path: &'static str, title: &'static str, sub: &'static str, body: Div| {
@@ -386,7 +387,7 @@ impl Root {
                     .flex()
                     .flex_wrap()
                     .gap(px(14.))
-                    .child(uvms_card)
+                    .when(standalone, |d| d.child(uvms_card))
                     .child(update_card),
             )
             .child(
@@ -394,11 +395,11 @@ impl Root {
                     .flex()
                     .flex_wrap()
                     .gap(px(14.))
-                    .child(keyring_card)
+                    .when(standalone, |d| d.child(keyring_card))
                     .child(appearance_card),
             )
-            .child(integrations_card)
-            .when(is_owner, |d| {
+            .when(standalone, |d| d.child(integrations_card))
+            .when(standalone && is_owner, |d| {
                 d.child(scard(
                     crate::assets::ICON_TRASH,
                     "Factory reset",

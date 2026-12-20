@@ -31,6 +31,7 @@ pub use mic::MicCapture;
 pub use session::*;
 
 use std::fmt;
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -41,6 +42,8 @@ use vms_security::SecretString;
 pub fn init() -> Result<(), String> {
     gstreamer::init().map_err(|e| e.to_string())
 }
+
+pub type OpenMjpeg = Arc<dyn Fn() -> Result<Box<dyn Read + Send>, String> + Send + Sync>;
 
 /// Where a session pulls video from. Credentials stay out of the URI and are handed to
 /// `rtspsrc` as properties, so they never show up in pipeline descriptions or logs.
@@ -54,8 +57,14 @@ pub enum MediaSource {
     },
     /// Any URI GStreamer can open (e.g. `file:///` for exported clips).
     Uri(String),
+    GatewayMjpeg {
+        uri: String,
+        open: OpenMjpeg,
+    },
     /// Synthetic `videotestsrc` source for tests, benchmarks and demo mode.
-    TestPattern { pattern: String },
+    TestPattern {
+        pattern: String,
+    },
 }
 
 impl fmt::Debug for MediaSource {
@@ -76,6 +85,10 @@ impl fmt::Debug for MediaSource {
                 .debug_tuple("Uri")
                 .field(&vms_security::redact_uri(u))
                 .finish(),
+            Self::GatewayMjpeg { uri, .. } => f
+                .debug_struct("GatewayMjpeg")
+                .field("uri", &vms_security::redact_uri(uri))
+                .finish_non_exhaustive(),
             Self::TestPattern { pattern } => f
                 .debug_struct("TestPattern")
                 .field("pattern", pattern)

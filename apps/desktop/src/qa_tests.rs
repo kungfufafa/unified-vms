@@ -17,7 +17,7 @@ use gpui::{
 use vms_application::AppService;
 use vms_domain::{
     Action, AlarmKind, CameraGroup, ChannelId, Device, GridSize, RecordingKind, RecordingSpan,
-    Role, Site, TimeRange, Vendor,
+    Role, Site, SiteId, TimeRange, Vendor,
 };
 use vms_security::{DeviceCredential, MemorySecretStore, SecretStore};
 use vms_simulator::isapi::{IsapiConfig, IsapiServer};
@@ -61,7 +61,7 @@ fn init_app_context(cx: &mut TestAppContext) {
 
 fn open_root_window(
     cx: &mut TestAppContext,
-    app: Arc<AppService>,
+    app: impl Into<crate::backend::Backend>,
     win_size: Size<Pixels>,
 ) -> (Entity<Root>, &mut VisualTestContext) {
     let (view, vcx) = cx.add_window_view(|window, cx| Root::new(app, window, cx));
@@ -69,6 +69,47 @@ fn open_root_window(
     let _ = vcx.refresh();
     vcx.run_until_parked();
     (view, vcx)
+}
+
+#[gpui::test]
+async fn qa_gateway_fleet_does_not_treat_redacted_credentials_as_missing(cx: &mut TestAppContext) {
+    let (_guard, _data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+
+    let gateway = Arc::new(crate::gateway::Gateway::new("http://127.0.0.1:1").unwrap());
+    let app = Arc::new(AppService::new(
+        Database::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::persistent_for_tests()),
+    ));
+    let (view, vcx) = open_root_window(
+        cx,
+        crate::backend::Backend::Remote(gateway),
+        size(px(1440.), px(900.)),
+    );
+    view.update(vcx, |root, _| {
+        let recorder = Device::new(SiteId::new(), "Recorder", Vendor::Hikvision, "192.0.2.1");
+        let id = recorder.id.clone();
+        root.devices.push(recorder);
+
+        assert!(!root.device_needs_password(&root.devices[0]));
+        assert_eq!(root.fleet_counts(), (0, 0, 1, 0));
+        assert_eq!(root.fleet_pulse().0, "0 cams · 1 device");
+
+        root.device_health.insert(
+            id.clone(),
+            crate::root::DeviceHealth::Failed {
+                problem: vms_domain::DeviceProblem::PasswordMissing,
+                detail: String::new(),
+            },
+        );
+        assert!(root.device_needs_password(&root.devices[0]));
+        assert_eq!(root.fleet_pulse().0, "0 cams · 1 device · 1 attention");
+
+        root.device_health.remove(&id);
+        root.app = app.into();
+        assert!(root.device_needs_password(&root.devices[0]));
+        assert_eq!(root.fleet_pulse().0, "0 cams · 0/1 OK · 1 attention");
+    });
 }
 
 fn redraw(vcx: &mut VisualTestContext) {

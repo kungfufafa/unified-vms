@@ -97,12 +97,19 @@ impl Root {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    if let Some(gateway) = app.remote() {
+                        gateway
+                            .request_snapshot(&cid, &file)
+                            .map_err(|_| "the gateway didn't allow the snapshot")?;
+                    }
                     let bytes = encode_jpeg(&frame).ok_or("the picture couldn't be encoded")?;
                     std::fs::create_dir_all(&dir).map_err(|_| "the folder couldn't be made")?;
                     std::fs::write(dir.join(&file), bytes)
                         .map_err(|_| "the file couldn't be written")?;
-                    app.snapshot_taken(&cid, &file)
-                        .map_err(|_| "the snapshot couldn't be recorded")?;
+                    if app.remote().is_none() {
+                        app.snapshot_taken(&cid, &file)
+                            .map_err(|_| "the snapshot couldn't be recorded")?;
+                    }
                     Ok::<_, &'static str>(())
                 })
                 .await;
@@ -301,9 +308,11 @@ impl Root {
 
     /// Whether the device of camera `cid` can be talked to from here.
     pub fn can_talk(&self, cid: &ChannelId) -> bool {
-        self.find_channel(cid)
-            .and_then(|ch| self.devices.iter().find(|d| d.id == ch.device_id))
-            .is_some_and(|d| !d.https && vms_application::talk_supported(d.vendor))
+        self.app.remote().is_none()
+            && self
+                .find_channel(cid)
+                .and_then(|ch| self.devices.iter().find(|d| d.id == ch.device_id))
+                .is_some_and(|d| !d.https && vms_application::talk_supported(d.vendor))
     }
 
     pub fn stop_talk(&mut self) {

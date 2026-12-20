@@ -1,8 +1,8 @@
 //! Per-tile live session worker: `Connecting -> Playing -> Stalled -> Reconnecting -> Offline`.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Once};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
@@ -560,11 +560,6 @@ fn build_pipeline(
     let pipeline = gst::Pipeline::new();
     let convert = make("videoconvert")?;
     let scale = make("videoscale")?;
-    let rate = make("videorate")?;
-    if let Some(fps) = cfg.max_fps {
-        rate.set_property("max-rate", fps as i32);
-        rate.set_property("drop-only", true);
-    }
     let caps = gst::Caps::builder("video/x-raw")
         .field("format", "BGRA")
         .field("width", gst::IntRange::new(1, cfg.max_width.max(1) as i32))
@@ -581,10 +576,20 @@ fn build_pipeline(
         .sync(false)
         .build();
     pipeline
-        .add_many([&convert, &rate, &scale, sink.upcast_ref()])
+        .add_many([&convert, &scale, sink.upcast_ref()])
         .map_err(|e| e.to_string())?;
-    gst::Element::link_many([&convert, &rate, &scale, sink.upcast_ref()])
-        .map_err(|e| e.to_string())?;
+    if matches!(source, MediaSource::GatewayMjpeg { .. }) {
+        convert.link(&scale).map_err(|e| e.to_string())?;
+    } else {
+        let rate = make("videorate")?;
+        if let Some(fps) = cfg.max_fps {
+            rate.set_property("max-rate", fps as i32);
+            rate.set_property("drop-only", true);
+        }
+        pipeline.add(&rate).map_err(|e| e.to_string())?;
+        gst::Element::link_many([&convert, &rate, &scale]).map_err(|e| e.to_string())?;
+    }
+    scale.link(&sink).map_err(|e| e.to_string())?;
 
     match source {
         MediaSource::TestPattern { pattern } => {
@@ -593,6 +598,26 @@ fn build_pipeline(
             src.set_property_from_str("pattern", pattern);
             pipeline.add(&src).map_err(|e| e.to_string())?;
             src.link(&convert).map_err(|e| e.to_string())?;
+        }
+        MediaSource::GatewayMjpeg { open, .. } => {
+            let src = mjpeg_source(open.clone());
+            let demux = make("multipartdemux")?;
+            demux.set_property("single-stream", true);
+            let jpeg = make("jpegdec")?;
+            pipeline
+                .add_many([src.upcast_ref(), &demux, &jpeg])
+                .map_err(|e| e.to_string())?;
+            src.link(&demux).map_err(|e| e.to_string())?;
+            jpeg.link(&convert).map_err(|e| e.to_string())?;
+            let jpeg = jpeg.downgrade();
+            demux.connect_pad_added(move |_, pad| {
+                if let Some(jpeg) = jpeg.upgrade()
+                    && let Some(sink) = jpeg.static_pad("sink")
+                    && !sink.is_linked()
+                {
+                    let _ = pad.link(&sink);
+                }
+            });
         }
         MediaSource::Rtsp { uri, .. } | MediaSource::Uri(uri) => {
             let decode = make("uridecodebin")?;
@@ -657,6 +682,72 @@ fn build_pipeline(
         }
     }
     Ok((pipeline, sink))
+}
+
+fn mjpeg_source(open: crate::OpenMjpeg) -> gst_app::AppSrc {
+    let src = gst_app::AppSrc::builder()
+        .caps(&gst::Caps::builder("multipart/x-mixed-replace").build())
+        .format(gst::Format::Time)
+        .is_live(true)
+        .do_timestamp(true)
+        .block(true)
+        .max_bytes(64 * 1024)
+        .build();
+    let start = Once::new();
+    src.set_callbacks(
+        gst_app::AppSrcCallbacks::builder()
+            .need_data(move |src, _| {
+                start.call_once(|| {
+                    let open = open.clone();
+                    let weak = src.downgrade();
+                    if thread::Builder::new()
+                        .name("gateway-mjpeg".into())
+                        .spawn(move || {
+                            let report = |detail: &str| {
+                                if let Some(src) = weak.upgrade() {
+                                    gst::element_error!(
+                                        src,
+                                        gst::ResourceError::Read,
+                                        ("{detail}")
+                                    );
+                                }
+                            };
+                            let mut reader = match open() {
+                                Ok(reader) => reader,
+                                Err(error) => return report(&error),
+                            };
+                            let mut buf = [0u8; 8192];
+                            while weak.upgrade().is_some() {
+                                let n = match reader.read(&mut buf) {
+                                    Ok(n) => n,
+                                    Err(_) => return report("Gateway video read failed."),
+                                };
+                                let Some(src) = weak.upgrade() else { break };
+                                if n == 0 {
+                                    let _ = src.end_of_stream();
+                                    break;
+                                }
+                                if src
+                                    .push_buffer(gst::Buffer::from_slice(buf[..n].to_vec()))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        })
+                        .is_err()
+                    {
+                        gst::element_error!(
+                            src,
+                            gst::ResourceError::OpenRead,
+                            ("Could not start gateway video reader.")
+                        );
+                    }
+                });
+            })
+            .build(),
+    );
+    src
 }
 
 /// Plays a decoded audio pad on the default output. Only the first audio pad is played.

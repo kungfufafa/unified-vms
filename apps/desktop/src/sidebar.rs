@@ -1,6 +1,6 @@
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use vms_application::{AppService, ProbeResult};
+use vms_application::ProbeResult;
 use vms_domain::{Channel, Device, DeviceId, DeviceProblem, GridSize, Vendor, VmsResult};
 use vms_media::AuthRefusal;
 
@@ -20,7 +20,7 @@ const SHORT_WINDOW_HEIGHT: f32 = 440.;
 /// was refused for, to count it. Talks to the device and the password store: call it off the
 /// UI thread.
 pub fn probe_counting_refusal(
-    app: &AppService,
+    app: &crate::backend::Backend,
     id: &DeviceId,
 ) -> (VmsResult<ProbeResult>, Option<String>) {
     let result = app.probe_device(id);
@@ -56,17 +56,7 @@ impl Root {
             _ => {}
         }
 
-        let (cams, ok_devs, total_devs, issues) = self.fleet_counts();
-        let pulse_text = crate::fleet::format_pulse_summary(cams, ok_devs, total_devs, issues);
-        let pulse_dot = if issues > 0 {
-            colors().danger
-        } else if total_devs > 0 && ok_devs == total_devs {
-            colors().ok
-        } else if ok_devs > 0 {
-            colors().warn
-        } else {
-            colors().muted
-        };
+        let (pulse_text, pulse_dot, issues) = self.fleet_pulse();
 
         let rail_btn = |id: &'static str,
                         path: &'static str,
