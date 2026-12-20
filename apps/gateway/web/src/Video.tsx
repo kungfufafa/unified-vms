@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, brands, cameraPath, request, type Channel, type Quality } from './api';
+import { Icon } from './Chrome';
 
 const hasVideo = (channel: Channel) => channel.enabled && channel.capabilities.live;
 
@@ -84,6 +85,7 @@ export function Wall({ channels, quality, columns, onFocus }: {
       }} />
       <CameraLabel channel={channel} state={!channel.enabled ? 'Disabled' : !hasVideo(channel) ? 'Unavailable' : states[channel.id] ?? 'Connecting'} />
     </button>)}
+    {Array.from({ length: Math.max(0, columns * columns - channels.length) }, (_, index) => <div className="tile empty-tile" key={`empty-${index}`}><Icon name="video" /><span>Select a camera from the drawer</span></div>)}
   </div>;
 }
 

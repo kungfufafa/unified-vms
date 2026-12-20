@@ -5,6 +5,15 @@ in-process mock devices), **Sim** (automated tests against `tools/vms-simulator`
 hardware). Nothing has been verified on real hardware yet. Pilot gate G1 (PRD §11) needs the hardware
 checklist below.
 
+## Gateway desktop client (Sim)
+
+`cargo test -p unified-vms gateway::tests` starts a real gateway on a loopback port and
+a simulated Hikvision recorder. It exercises desktop sign-in, scoped catalog visibility,
+server-side denials, and decoded live and recording playback from the gateway. For a manual
+check, set `UVMS_GATEWAY_URL` per the README and sign in with both an administrator and a
+limited operator. Confirm that the operator's visible cameras and enabled controls match the
+configured grants, then unset the variable and sign in to the separate standalone workspace.
+
 ## Automated tests (spec v2)
 Run on 2026-12-07 on macOS 27.2 (arm64) with rustc 1.99.1 and GStreamer 1.28.9 from Homebrew:
 

@@ -1,19 +1,21 @@
 //! Unified VMS desktop client.
 //!
-//! The UI only talks to `vms-application`; it never builds stream URIs or touches
-//! credentials itself. Slow device calls run on the background executor.
+//! The UI uses the desktop backend to reach the local application service or a
+//! gateway. Slow device and network calls run on the background executor.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod alarms;
 mod assets;
 mod audit_ui;
+mod backend;
 mod device_rules;
 mod device_tools;
 mod device_wizard;
 mod dialog;
 mod events;
 mod fleet;
+mod gateway;
 mod grid;
 mod inspector;
 mod label_qr;
@@ -223,14 +225,22 @@ fn main() {
             dir.display()
         ));
     }
-    let db =
-        Database::open(dir.join("vms.sqlite3")).unwrap_or_else(|e| fatal(format!("database: {e}")));
-    match db.fail_interrupted_exports() {
-        Ok(n) if n > 0 => tracing::warn!(count = n, "marked interrupted exports as failed"),
-        _ => {}
-    }
-    let app = Arc::new(AppService::new(db, vms_security::platform_store(&dir)));
-    tracing::info!(data_dir = %dir.display(), secrets = app.secret_backend(), "starting Unified VMS");
+    let app = match std::env::var("UVMS_GATEWAY_URL") {
+        Ok(address) => backend::Backend::Remote(Arc::new(
+            gateway::Gateway::new(&address).unwrap_or_else(|e| fatal(e.to_string())),
+        )),
+        Err(std::env::VarError::NotPresent) => {
+            let db = Database::open(dir.join("vms.sqlite3"))
+                .unwrap_or_else(|e| fatal(format!("database: {e}")));
+            match db.fail_interrupted_exports() {
+                Ok(n) if n > 0 => tracing::warn!(count = n, "marked interrupted exports as failed"),
+                _ => {}
+            }
+            Arc::new(AppService::new(db, vms_security::platform_store(&dir))).into()
+        }
+        Err(_) => fatal("UVMS_GATEWAY_URL is not valid text".into()),
+    };
+    tracing::info!(data_dir = %dir.display(), backend = app.secret_backend(), "starting Unified VMS");
     drop(startup);
 
     Application::new()

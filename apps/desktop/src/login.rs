@@ -173,6 +173,7 @@ pub fn inspect_password_rules(password: &str) -> PasswordCheck {
 impl Root {
     pub fn render_login(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bootstrap = self.bootstrap;
+        let remote = self.app.remote();
         let f = &self.login;
         let pw_text = f.pass.read(cx).text();
         let pw_check = inspect_password_rules(&pw_text);
@@ -315,10 +316,14 @@ impl Root {
                             }),
                     )
                     .child(
-                        hint(if bootstrap {
+                        hint(if let Some(gateway) = remote {
+                            format!("Sign in to gateway {}", gateway.origin())
+                        } else if bootstrap {
                             "Create the local IT / System owner account for this workstation."
+                                .into()
                         } else {
                             "Enter your local username and password to unlock workspace controls."
+                                .into()
                         })
                         .line_height(px(18.)),
                     ),
@@ -360,45 +365,48 @@ impl Root {
                             None,
                         ))
                     })
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.))
-                            .child(
-                                checkbox("login-remember", "Remember me", f.remember_me)
-                                    .debug_selector(|| "login-remember".into())
-                                    .when(!f.busy, |c| {
-                                        c.on_click(cx.listener(|this, _, _, cx| {
-                                            this.login.remember_me = !this.login.remember_me;
-                                            if !this.login.remember_me {
-                                                this.login.auto_login = false;
-                                                if !this.bootstrap {
-                                                    let _ = this.app.clear_remembered_login();
+                    .when(remote.is_none(), |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .child(
+                                    checkbox("login-remember", "Remember me", f.remember_me)
+                                        .debug_selector(|| "login-remember".into())
+                                        .when(!f.busy, |c| {
+                                            c.on_click(cx.listener(|this, _, _, cx| {
+                                                this.login.remember_me = !this.login.remember_me;
+                                                if !this.login.remember_me {
+                                                    this.login.auto_login = false;
+                                                    if !this.bootstrap {
+                                                        let _ = this.app.clear_remembered_login();
+                                                    }
                                                 }
-                                            }
-                                            cx.notify();
-                                        }))
-                                    }),
-                            )
-                            .child(
-                                checkbox("login-auto", "Auto sign-in", f.auto_login)
-                                    .debug_selector(|| "login-auto".into())
-                                    .when(!f.busy, |c| {
-                                        c.on_click(cx.listener(|this, _, _, cx| {
-                                            this.login.auto_login = !this.login.auto_login;
-                                            if this.login.auto_login {
-                                                this.login.remember_me = true;
-                                            } else if !this.bootstrap && this.login.remember_me {
-                                                let _ = this.app.set_auto_login(false);
-                                            }
-                                            cx.notify();
-                                        }))
-                                    }),
-                            ),
-                    ),
+                                                cx.notify();
+                                            }))
+                                        }),
+                                )
+                                .child(
+                                    checkbox("login-auto", "Auto sign-in", f.auto_login)
+                                        .debug_selector(|| "login-auto".into())
+                                        .when(!f.busy, |c| {
+                                            c.on_click(cx.listener(|this, _, _, cx| {
+                                                this.login.auto_login = !this.login.auto_login;
+                                                if this.login.auto_login {
+                                                    this.login.remember_me = true;
+                                                } else if !this.bootstrap && this.login.remember_me
+                                                {
+                                                    let _ = this.app.set_auto_login(false);
+                                                }
+                                                cx.notify();
+                                            }))
+                                        }),
+                                ),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -495,7 +503,7 @@ impl Root {
                                 .child(hint(
                                     "Sessions unlock controls for 12 hours. Forgotten passwords can be reset by an IT / System owner.",
                                 ))
-                                .child(
+                                .when(remote.is_none(), |d| d.child(
                                     text_button(
                                         "login-reset-workstation",
                                         "Forgot password? Reset this computer…",
@@ -507,7 +515,7 @@ impl Root {
                                             this.open_reset_workstation(window, cx)
                                         }))
                                     }),
-                                ),
+                                )),
                         ),
                 )
             });
@@ -686,10 +694,12 @@ impl Root {
                         app.bootstrap_admin(&user, &display, pass.expose())?;
                     }
                     let session = app.login(&user, pass.expose())?;
-                    if remember {
-                        let _ = app.set_remembered_login(&user, pass.expose(), auto_login);
-                    } else {
-                        let _ = app.clear_remembered_login();
+                    if app.remote().is_none() {
+                        if remember {
+                            let _ = app.set_remembered_login(&user, pass.expose(), auto_login);
+                        } else {
+                            let _ = app.clear_remembered_login();
+                        }
                     }
                     Ok(session)
                 })

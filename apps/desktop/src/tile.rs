@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use gpui::{RenderImage, Window};
-use vms_application::AppService;
 use vms_domain::{
     Action, ChannelId, DeviceProblem, FailureKind, SessionState, StreamQuality, TimeRange, Vendor,
     VmsError,
@@ -9,6 +8,7 @@ use vms_domain::{
 use vms_media::{AuthRefusal, Frame, LiveConfig, LiveSession, MediaSource};
 use vms_vendors::StreamDescriptor;
 
+use crate::backend::Backend;
 use crate::device_rules::Reopen;
 use crate::problem_text::stream_problem;
 
@@ -78,26 +78,34 @@ pub enum Want {
 
 /// The answer to a stream lookup.
 pub enum Lookup {
-    Stream(StreamDescriptor),
+    Stream(Stream),
     /// The user may play the camera's recordings but not watch it live.
     RecordingsOnly,
     Failed(VmsError),
 }
 
+pub struct Stream {
+    pub source: MediaSource,
+    pub user: Option<String>,
+    pub quality: StreamQuality,
+    pub range: Option<TimeRange>,
+}
+
+impl From<StreamDescriptor> for Stream {
+    fn from(d: StreamDescriptor) -> Self {
+        Self {
+            user: d.username.clone(),
+            quality: d.quality,
+            range: d.range,
+            source: media_source(d),
+        }
+    }
+}
+
 /// Looks up the stream for `want` on `channel`. It reads the device's password from the
 /// password store, which can be slow or show an OS prompt: call it off the UI thread.
-pub fn lookup(app: &AppService, channel: &ChannelId, want: Want) -> Lookup {
-    let result = match want {
-        Want::Live(quality) => app.live_stream(channel, quality).or_else(|e| {
-            if sub_falls_back(quality, &e) {
-                app.live_stream(channel, StreamQuality::Main)
-            } else {
-                Err(e)
-            }
-        }),
-        Want::Play(range) | Want::Resume(range) => app.playback_stream(channel, range),
-    };
-    match result {
+pub fn lookup(app: &Backend, channel: &ChannelId, want: Want) -> Lookup {
+    match app.stream(channel, want) {
         Ok(d) => Lookup::Stream(d),
         // Recording-only grants: the camera stays on the tile so playback works.
         Err(VmsError::PermissionDenied { .. })
@@ -153,7 +161,7 @@ impl Tile {
     pub fn start(
         &mut self,
         channel: (ChannelId, String),
-        d: StreamDescriptor,
+        d: Stream,
         mut cfg: LiveConfig,
         window: &mut Window,
     ) {
@@ -163,8 +171,8 @@ impl Tile {
         self.quality = Some(d.quality);
         self.playback = d.range;
         self.channel = Some(channel);
-        self.user = d.username.clone();
-        self.session = Some(LiveSession::start(media_source(d), cfg));
+        self.user = d.user;
+        self.session = Some(LiveSession::start(d.source, cfg));
     }
 
     /// Stops what the tile shows and waits for the lookup `generation` of `channel`'s stream;

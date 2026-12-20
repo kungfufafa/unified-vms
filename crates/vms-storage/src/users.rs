@@ -1,4 +1,4 @@
-use crate::{Database, bad_value, db_err, fk_err, ts, unique_err};
+use crate::{Database, bad_value, db_err, fk_err, parse_ts, ts, unique_err};
 use chrono::Utc;
 use rusqlite::{OptionalExtension, Row, params};
 use std::fmt;
@@ -134,6 +134,18 @@ impl Database {
         self.conn()
             .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
             .map_err(db_err)
+    }
+
+    pub fn user_created_at(&self, id: &UserId) -> VmsResult<chrono::DateTime<Utc>> {
+        self.conn()
+            .query_row(
+                "SELECT created_at FROM users WHERE id = ?1",
+                [id.as_str()],
+                |row| parse_ts(&row.get::<_, String>(0)?),
+            )
+            .optional()
+            .map_err(db_err)?
+            .ok_or_else(|| VmsError::not_found("user", id))
     }
 
     /// Replaces the user's grants; grants that name another user are ignored.

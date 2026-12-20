@@ -15,6 +15,7 @@ mod setup;
 #[cfg(test)]
 mod test_support;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -79,6 +80,7 @@ pub struct AppService {
     /// them puts back or deletes a password another one just saved, and imports run one at
     /// a time.
     device_passwords: Arc<Mutex<()>>,
+    alarm_credential_versions: Arc<Mutex<HashMap<DeviceId, u64>>>,
 }
 
 /// How long a sign-in may run on cached grants before revocations are picked up.
@@ -98,6 +100,7 @@ impl AppService {
             session: RwLock::new(None),
             session_checked: Mutex::new(None),
             device_passwords: Arc::new(Mutex::new(())),
+            alarm_credential_versions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -110,6 +113,7 @@ impl AppService {
             session: RwLock::new(None),
             session_checked: Mutex::new(None),
             device_passwords: Arc::clone(&self.device_passwords),
+            alarm_credential_versions: Arc::clone(&self.alarm_credential_versions),
         }
     }
 
@@ -448,6 +452,11 @@ impl AppService {
         self.db.lock().grants(id)
     }
 
+    pub fn user_created_at(&self, id: &UserId) -> VmsResult<chrono::DateTime<chrono::Utc>> {
+        self.authorize(Action::ManageUsers, &AccessTarget::global())?;
+        self.db.lock().user_created_at(id)
+    }
+
     /// Change a user's display name, role, disabled flag and grants (replacing all grants).
     pub fn update_user_access(&self, user: &User, grants: &[Grant]) -> VmsResult<()> {
         let admin = self.authorize(Action::ManageUsers, &AccessTarget::global())?;
@@ -585,10 +594,19 @@ impl AppService {
     /// Whether the signed-in user may do `action` everywhere (on the global target), for
     /// showing or hiding controls. A denial isn't audited; `false` without a session.
     pub fn can(&self, action: Action) -> bool {
+        self.can_at(action, &AccessTarget::global())
+    }
+
+    pub fn can_on_site(&self, id: &SiteId, action: Action) -> bool {
+        self.can_at(action, &AccessTarget::site(id.clone()))
+    }
+
+    fn can_at(&self, action: Action, target: &AccessTarget) -> bool {
         self.refresh_session();
-        self.session.read().as_ref().is_some_and(|s| {
-            vms_domain::is_allowed(&s.user, &s.grants, action, &AccessTarget::global())
-        })
+        self.session
+            .read()
+            .as_ref()
+            .is_some_and(|s| vms_domain::is_allowed(&s.user, &s.grants, action, target))
     }
 
     /// Whether `action` is allowed on channel `id`, without auditing a denial. `false` for a
@@ -746,8 +764,18 @@ impl AppService {
         f: impl FnOnce(&DeviceContext) -> VmsResult<T>,
     ) -> VmsResult<T> {
         let credential = self.saved_credential(device)?;
+        self.context_with_credential(device, skip_refused, credential.as_ref(), f)
+    }
+
+    fn context_with_credential<T>(
+        &self,
+        device: &Device,
+        skip_refused: bool,
+        credential: Option<&DeviceCredential>,
+        f: impl FnOnce(&DeviceContext) -> VmsResult<T>,
+    ) -> VmsResult<T> {
         if skip_refused
-            && let Some(credential) = &credential
+            && let Some(credential) = credential
             && {
                 let (host, port) = vms_vendors::media_endpoint(device);
                 vms_media::is_rejected(
@@ -762,10 +790,9 @@ impl AppService {
             return Err(VmsError::device(refusal.problem(), refusal.detail()));
         }
         let channels = self.db.lock().channels(&device.id)?;
-        let ctx =
-            DeviceContext::new(device, credential.as_ref(), &self.http).with_channels(&channels);
+        let ctx = DeviceContext::new(device, credential, &self.http).with_channels(&channels);
         let result = f(&ctx);
-        if let (Err(e), Some(credential)) = (&result, &credential)
+        if let (Err(e), Some(credential)) = (&result, credential)
             && refused_sign_in(e)
         {
             note_refused(device, credential);
@@ -1061,6 +1088,19 @@ impl AppService {
         self.audit(
             Some(&user),
             "live.snapshot",
+            id.as_str(),
+            AuditOutcome::Success,
+            file,
+        );
+        Ok(())
+    }
+
+    /// Authorizes a client to save its displayed frame without claiming a file was saved.
+    pub fn authorize_snapshot_request(&self, id: &ChannelId, file: &str) -> VmsResult<()> {
+        let (user, _, _) = self.channel_access(id, Action::Snapshot)?;
+        self.audit(
+            Some(&user),
+            "live.snapshot.request",
             id.as_str(),
             AuditOutcome::Success,
             file,

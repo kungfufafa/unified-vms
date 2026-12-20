@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use vms_domain::*;
 use vms_security::{DeviceCredential, redact_text};
 use vms_storage::{AuditOutcome, Database};
+use vms_vendors::alarms::alarms_supported;
 use vms_vendors::{DeviceContext, ProbeResult, ProbedChannel, RtspStatus, adapter_for};
 
 use crate::{AppService, note_accepted, note_refused, refused_sign_in, store_error};
@@ -382,20 +383,46 @@ impl AppService {
     ) -> VmsResult<()> {
         use std::sync::atomic::Ordering;
         use vms_vendors::alarms::AlarmTick;
-        let (device, channels) = {
-            let db = self.db.lock();
-            (db.device(id)?, db.channels(id)?)
-        };
-        let adapter = adapter_for(device.vendor);
         while !stop.load(Ordering::Relaxed) {
-            // The password is only held while the stream opens.
-            let mut stream = self.with_unrefused_context(&device, |ctx| adapter.alarms(ctx))?;
+            let (device, channels, credential, credential_version) = {
+                let _passwords = self.device_passwords.lock();
+                let (device, channels) = {
+                    let db = self.db.lock();
+                    (db.device(id)?, db.channels(id)?)
+                };
+                let credential = self.saved_credential(&device)?;
+                (
+                    device,
+                    channels,
+                    credential,
+                    self.alarm_credential_version(id),
+                )
+            };
+            let adapter = adapter_for(device.vendor);
+            let opened = self.context_with_credential(&device, true, credential.as_ref(), |ctx| {
+                adapter.alarms(ctx)
+            });
+            drop(credential);
+            let mut stream = opened?;
             on(AlarmWatch::Connected);
-            loop {
+            let changed = loop {
                 if stop.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                match stream.next_tick() {
+                let tick = stream.next_tick();
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let (current, current_channels) = {
+                    let db = self.db.lock();
+                    (db.device(id)?, db.channels(id)?)
+                };
+                if !same_alarm_input(&device, &channels, &current, &current_channels)
+                    || credential_version != self.alarm_credential_version(id)
+                {
+                    break true;
+                }
+                match tick {
                     AlarmTick::Alarm(event) => {
                         if let Some(channel) = channels.iter().find(|c| c.index == event.channel)
                             && self.can_on_channel(&channel.id, Action::ViewLive)
@@ -404,8 +431,12 @@ impl AppService {
                         }
                     }
                     AlarmTick::Idle => {}
-                    AlarmTick::Ended => break,
+                    AlarmTick::Ended => break false,
                 }
+            };
+            on(AlarmWatch::Disconnected);
+            if changed {
+                continue;
             }
             // A stream that broke right away must not turn into a busy loop.
             for _ in 0..50 {
@@ -416,6 +447,14 @@ impl AppService {
             }
         }
         Ok(())
+    }
+
+    fn alarm_credential_version(&self, id: &DeviceId) -> u64 {
+        self.alarm_credential_versions
+            .lock()
+            .get(id)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Recorders and cameras that answer a search of the local network within `wait`, with
@@ -480,6 +519,54 @@ impl AppService {
         }
     }
 
+    /// Refreshes paths on the existing cameras without importing device identity or capabilities.
+    pub fn refresh_stream_paths(&self, saved: &Device) -> VmsResult<Vec<Channel>> {
+        let id = &saved.id;
+        let (device, credential) = {
+            let _passwords = self.device_passwords.lock();
+            let found = self.db.lock().device(id);
+            let (_, device) = self.managed(found, |d| d.site_id.clone())?;
+            if !same_address(saved, &device) {
+                return Err(VmsError::Validation(DEVICE_CHANGED.into()));
+            }
+            let credential = self.saved_credential(&device)?;
+            (device, credential)
+        };
+        let channels = self.db.lock().channels(id)?;
+        let ctx =
+            DeviceContext::new(&device, credential.as_ref(), &self.http).with_channels(&channels);
+        // A refusal on an obsolete path says nothing about the other streams.
+        let probe = adapter_for(device.vendor).probe(&ctx)?;
+        let _passwords = self.device_passwords.lock();
+        let current = self.db.lock().device(id)?;
+        self.managed(Ok(current.clone()), |d| d.site_id.clone())?;
+        if !same_address(&device, &current)
+            || current.credential_ref != device.credential_ref
+            || self.saved_credential(&current)? != credential
+        {
+            return Err(VmsError::Validation(DEVICE_CHANGED.into()));
+        }
+        let verified = probe.rtsp == RtspStatus::Verified;
+        self.db.lock().write(|db| {
+            let mut channels = db.channels(id)?;
+            for channel in &mut channels {
+                if let Some(found) = probe
+                    .channels
+                    .iter()
+                    .find(|found| found.index == channel.index)
+                {
+                    let (live, sub) = refreshed_paths(channel, found, verified);
+                    if channel.live_path_override != live || channel.sub_path_override != sub {
+                        channel.live_path_override = live;
+                        channel.sub_path_override = sub;
+                        db.upsert_channel(channel)?;
+                    }
+                }
+            }
+            Ok(channels)
+        })
+    }
+
     /// Saves a device's name, site, address (host, ports, HTTPS) and time zone from
     /// `device`, and changes its saved password as `credential` says. The brand never
     /// changes, and what probes found (kind, model, serial, cameras…) is kept.
@@ -499,6 +586,25 @@ impl AppService {
         device: &Device,
         credential: CredentialChange,
         probe: Option<&ProbeResult>,
+    ) -> VmsResult<Vec<Channel>> {
+        self.update_device_inner(device, credential, probe, true)
+    }
+
+    /// Edits a device without probing or invalidating its saved capabilities.
+    pub fn update_device_preserving_capabilities(
+        &self,
+        device: &Device,
+        credential: CredentialChange,
+    ) -> VmsResult<Vec<Channel>> {
+        self.update_device_inner(device, credential, None, false)
+    }
+
+    fn update_device_inner(
+        &self,
+        device: &Device,
+        credential: CredentialChange,
+        probe: Option<&ProbeResult>,
+        clear_capabilities_on_move: bool,
     ) -> VmsResult<Vec<Channel>> {
         let _passwords = self.device_passwords.lock();
         let found = self.db.lock().device(&device.id);
@@ -569,7 +675,7 @@ impl AppService {
             match probe {
                 Some(probe) => Self::apply_probe(db, &row.id, &row, probe),
                 None => {
-                    if moved {
+                    if moved && clear_capabilities_on_move {
                         db.replace_capabilities_in(&row.id, &CapabilitySet::default())?;
                     }
                     db.channels(&row.id)
@@ -587,6 +693,21 @@ impl AppService {
         };
         if matches!(credential, CredentialChange::Remove) {
             self.forget_secret(&key);
+        }
+        let alarm_credential_changed = match &credential {
+            CredentialChange::Keep => false,
+            CredentialChange::Replace(new) => {
+                stored.credential_ref.as_ref() != Some(&key)
+                    || previous.as_ref().and_then(Option::as_ref) != Some(new)
+            }
+            CredentialChange::Remove => stored.credential_ref.is_some(),
+        };
+        if alarm_credential_changed && alarms_supported(stored.vendor) {
+            *self
+                .alarm_credential_versions
+                .lock()
+                .entry(stored.id.clone())
+                .or_default() += 1;
         }
         // A password the device refused stays refused through an edit that keeps it at the
         // same video address: video may sign in again with a new password, none, another
@@ -820,6 +941,18 @@ fn same_address(a: &Device, b: &Device) -> bool {
         && a.https == b.https
 }
 
+fn same_alarm_input(a: &Device, channels: &[Channel], b: &Device, current: &[Channel]) -> bool {
+    a.vendor == b.vendor
+        && same_host(a, b)
+        && a.http_port == b.http_port
+        && a.https == b.https
+        && a.credential_ref == b.credential_ref
+        && channels
+            .iter()
+            .map(|channel| (&channel.id, channel.index))
+            .eq(current.iter().map(|channel| (&channel.id, channel.index)))
+}
+
 /// After a connection check passed, live view, playback, export and recording searches may
 /// sign in to the device again: vms-media stops asking a device once it refused a password.
 /// A check passes once the device's sign-in accepted the password, so this holds whatever
@@ -874,17 +1007,28 @@ fn refreshed(current: &Channel, found: &ProbedChannel, verified: bool) -> Channe
     if validate_name(&channel.name).is_err() {
         channel.name = camera_name(found);
     }
-    channel.live_path_override = path_after_probe(
-        channel.live_path_override.take(),
-        &found.live_path,
-        verified && found.replaces_live_path,
-    );
-    channel.sub_path_override = path_after_probe(
-        channel.sub_path_override.take(),
-        &found.sub_path,
-        verified && found.replaces_sub_path,
-    );
+    (channel.live_path_override, channel.sub_path_override) =
+        refreshed_paths(current, found, verified);
     channel
+}
+
+fn refreshed_paths(
+    current: &Channel,
+    found: &ProbedChannel,
+    verified: bool,
+) -> (Option<String>, Option<String>) {
+    (
+        path_after_probe(
+            current.live_path_override.clone(),
+            &found.live_path,
+            verified && found.replaces_live_path,
+        ),
+        path_after_probe(
+            current.sub_path_override.clone(),
+            &found.sub_path,
+            verified && found.replaces_sub_path,
+        ),
+    )
 }
 
 /// A saved stream path after a probe: the probed one when it `replaces` the saved one (the
@@ -955,6 +1099,8 @@ fn rtsp_code(status: RtspStatus) -> &'static str {
 pub enum AlarmWatch {
     /// The device's alarm stream is open.
     Connected,
+    /// The device's alarm stream ended and will be reopened.
+    Disconnected,
     /// An alarm started on this camera.
     Alarm(ChannelId, vms_domain::AlarmKind),
 }
@@ -977,6 +1123,49 @@ mod tests {
     /// How long a paused password store call waits for another thread before it goes on.
     const PAUSE: Duration = Duration::from_millis(200);
 
+    #[test]
+    fn alarm_input_ignores_video_port_edits() {
+        let site = Site::new("Lab", "UTC").unwrap();
+        let device = Device::new(site.id, "Recorder", Vendor::Hikvision, "127.0.0.1");
+        let channels = [Channel::new(device.id.clone(), 1, "Lobby").unwrap()];
+        let mut edited = device.clone();
+        edited.rtsp_port = 8554;
+        assert!(same_alarm_input(&device, &channels, &edited, &channels));
+    }
+
+    #[test]
+    fn alarm_input_ignores_camera_labels_and_video_paths() {
+        let site = Site::new("Lab", "UTC").unwrap();
+        let device = Device::new(site.id, "Recorder", Vendor::Hikvision, "127.0.0.1");
+        let channel = Channel::new(device.id.clone(), 1, "Lobby").unwrap();
+        let mut edited = channel.clone();
+        edited.name = "Entrance".into();
+        edited.live_path_override = Some("/video".into());
+        assert!(same_alarm_input(&device, &[channel], &device, &[edited]));
+    }
+
+    #[test]
+    fn alarm_input_changes_when_a_camera_is_discovered() {
+        let site = Site::new("Lab", "UTC").unwrap();
+        let device = Device::new(site.id, "Recorder", Vendor::Hikvision, "127.0.0.1");
+        let channels = [Channel::new(device.id.clone(), 1, "Lobby").unwrap()];
+        let discovered = [
+            channels[0].clone(),
+            Channel::new(device.id.clone(), 2, "Gate").unwrap(),
+        ];
+        assert!(!same_alarm_input(&device, &channels, &device, &discovered));
+    }
+
+    #[test]
+    fn alarm_input_changes_when_the_alarm_endpoint_moves() {
+        let site = Site::new("Lab", "UTC").unwrap();
+        let device = Device::new(site.id, "Recorder", Vendor::Hikvision, "127.0.0.1");
+        let channels = [Channel::new(device.id.clone(), 1, "Lobby").unwrap()];
+        let mut edited = device.clone();
+        edited.http_port = 8080;
+        assert!(!same_alarm_input(&device, &channels, &edited, &channels));
+    }
+
     /// An EZVIZ camera's video port on loopback. It wants a Digest sign-in for DESCRIBE and
     /// then describes the stream paths it has at that moment.
     struct VideoPort {
@@ -986,6 +1175,10 @@ mod tests {
 
     impl VideoPort {
         fn start(paths: &[&'static str]) -> Self {
+            Self::start_with_refusal(paths, None)
+        }
+
+        fn start_with_refusal(paths: &[&'static str], refused: Option<&'static str>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let paths = Arc::new(Mutex::new(paths.to_vec()));
@@ -993,7 +1186,7 @@ mod tests {
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
                     let has = has.clone();
-                    std::thread::spawn(move || answer_rtsp(stream, &has));
+                    std::thread::spawn(move || answer_rtsp(stream, &has, refused));
                 }
             });
             Self { port, paths }
@@ -1006,7 +1199,7 @@ mod tests {
     }
 
     /// Answers RTSP requests on one connection until it closes.
-    fn answer_rtsp(stream: TcpStream, has: &Mutex<Vec<&'static str>>) {
+    fn answer_rtsp(stream: TcpStream, has: &Mutex<Vec<&'static str>>, refused: Option<&str>) {
         const SDP: &str = "v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n";
         let mut writer = stream.try_clone().unwrap();
         let mut reader = BufReader::new(stream);
@@ -1040,7 +1233,7 @@ mod tests {
                 .unwrap_or_default();
             let reply = if method == "OPTIONS" {
                 format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n")
-            } else if header("authorization").is_none() {
+            } else if header("authorization").is_none() || refused == Some(path.as_str()) {
                 format!(
                     "RTSP/1.0 401 Unauthorized\r\nCSeq: {cseq}\r\n\
                      WWW-Authenticate: Digest realm=\"cam\", nonce=\"5e7a1c\"\r\n\r\n"
@@ -1780,6 +1973,38 @@ mod tests {
             saved.sub_path_override.as_deref(),
             Some("/Streaming/Channels/102")
         );
+    }
+
+    #[test]
+    fn an_ezviz_path_refresh_refusal_does_not_block_other_streams() {
+        let svc = service();
+        let site = saved_site(&svc, "Rumah");
+        let original = VideoPort::start(&["/ch1/main", "/ch1/sub"]);
+        let moved = VideoPort::start_with_refusal(&["/ch1/sub"], Some("/ch1/main"));
+        let code = DeviceCredential::new("admin", "ABCDEF");
+        let mut camera = Device::new(site.id, "Teras", Vendor::Ezviz, "127.0.0.1");
+        camera.rtsp_port = original.port;
+        let probe = svc.test_device(&camera, Some(&code), None).unwrap();
+        let channels = svc
+            .add_device(None, &mut camera, Some(&code), &probe)
+            .unwrap();
+        camera.rtsp_port = moved.port;
+        svc.update_device_preserving_capabilities(&camera, CredentialChange::Replace(code.clone()))
+            .unwrap();
+        let saved = svc.db.lock().device(&camera.id).unwrap();
+
+        let error = svc.refresh_stream_paths(&saved).unwrap_err();
+        assert!(matches!(
+            error.device_problem(),
+            DeviceProblem::CredentialsRejected { .. }
+        ));
+        assert_eq!(svc.channels(&camera.id).unwrap(), channels);
+        assert!(!vms_media::is_rejected(
+            &saved.host,
+            moved.port,
+            &code.username,
+            code.password.expose()
+        ));
     }
 
     #[test]

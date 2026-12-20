@@ -637,6 +637,9 @@ impl Root {
     }
 
     pub fn open_reset_workstation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.app.remote().is_some() {
+            return;
+        }
         if self.screen == crate::root::Screen::Main {
             let is_owner = self
                 .app
