@@ -7361,6 +7361,7 @@ dependencies = [
 name = "unified-vms-gateway"
 version = "0.1.7"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "hex",
  "image",
@@ -7380,6 +7381,7 @@ dependencies = [
  "vms-simulator",
  "vms-storage",
  "vms-vendors",
+ "zeroize",
 ]
 
 [[package]]
@@ -7676,6 +7678,7 @@ dependencies = [
  "chrono",
  "hex",
  "rusqlite",
+ "serde",
  "sha2 0.10.9",
  "tempfile",
  "tracing",
@@ -7696,6 +7699,7 @@ dependencies = [
  "parking_lot",
  "pbkdf2",
  "rand 0.8.8",
+ "serde",
  "serde_json",
  "sha1",
  "sha2 0.10.9",

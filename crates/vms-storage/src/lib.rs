@@ -17,7 +17,10 @@ mod plan;
 mod snapshot;
 mod users;
 
-pub use audit::{AuditEvent, AuditOutcome, NewAuditEvent};
+pub use audit::{
+    AuditCategory, AuditEvent, AuditFilter, AuditOutcome, NewAuditEvent, audit_matches_category,
+    csv_escape, format_audit_csv,
+};
 pub use exports::{ExportJob, ExportState};
 pub use import::{
     Change, Counts, Decision, DeviceAddress, DeviceChange, DevicePlan, DroppedRefs, IdMap,

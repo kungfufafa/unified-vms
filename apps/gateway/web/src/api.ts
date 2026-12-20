@@ -17,7 +17,10 @@ export type Grant = {
   action: ActionName;
 };
 export type UserRecord = User & { disabled: boolean; created_at: string; grants: Grant[] };
-export type Permissions = { manage_devices: boolean; manage_users: boolean };
+export type Permissions = {
+  manage_devices: boolean; manage_users: boolean; view_audit: boolean;
+  manage_shared_layouts: boolean; import_setup: boolean; discover_devices: boolean;
+};
 export type AuthResult = { user: User; permissions: Permissions };
 export type Health = { authenticated: boolean; needs_bootstrap: boolean; user: User | null; permissions?: Permissions; version?: string };
 export type Site = { id: string; name: string; timezone: string };

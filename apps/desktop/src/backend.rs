@@ -6,19 +6,40 @@ use std::time::Duration;
 
 use vms_application::{
     AlarmWatch, AppService, CredentialChange, DeviceCredential, ExportOptions, ExportResult,
-    ImportOptions, ImportReport, OpenedSetup, ProbeResult, RememberedLogin, Session,
+    ImportOptions, ImportReport, ProbeResult, RememberedLogin, Session, SetupPreview, SetupSummary,
 };
 use vms_domain::*;
 use vms_media::MediaSource;
 use vms_storage::AuditEvent;
 
-use crate::gateway::{Gateway, range_path};
+use crate::gateway::{Gateway, SetupTicket, range_path};
 use crate::tile::{Stream, Want};
 
 #[derive(Clone)]
 pub enum Backend {
     Local(Arc<AppService>),
     Remote(Arc<Gateway>),
+}
+
+pub enum OpenedSetup {
+    Local(Box<vms_application::OpenedSetup>),
+    Remote(Box<SetupTicket>),
+}
+
+impl OpenedSetup {
+    pub fn summary(&self) -> &SetupSummary {
+        match self {
+            Self::Local(opened) => opened.summary(),
+            Self::Remote(opened) => &opened.summary,
+        }
+    }
+
+    pub fn preview(&self) -> &SetupPreview {
+        match self {
+            Self::Local(opened) => opened.preview(),
+            Self::Remote(opened) => &opened.preview,
+        }
+    }
 }
 
 pub struct WorkspaceCatalog {
@@ -102,7 +123,16 @@ impl Backend {
     pub fn can(&self, action: Action) -> bool {
         match self {
             Self::Local(app) => app.can(action),
-            Self::Remote(_) => false,
+            Self::Remote(gateway) => {
+                matches!(action, Action::ManageDevice | Action::ViewAudit) && gateway.can(action)
+            }
+        }
+    }
+
+    pub fn can_import_users(&self) -> bool {
+        match self {
+            Self::Local(app) => app.can(Action::ManageUsers),
+            Self::Remote(gateway) => gateway.can(Action::ManageUsers),
         }
     }
 
@@ -240,7 +270,114 @@ impl Backend {
     pub fn layouts(&self) -> VmsResult<Vec<SavedLayout>> {
         match self {
             Self::Local(app) => app.layouts(),
-            Self::Remote(_) => Ok(Vec::new()),
+            Self::Remote(gateway) => gateway.layouts(),
+        }
+    }
+
+    pub fn save_layout(&self, layout: &SavedLayout, create: bool) -> VmsResult<()> {
+        match self {
+            Self::Local(app) => app.save_layout(layout),
+            Self::Remote(gateway) => gateway.save_layout(layout, create),
+        }
+    }
+
+    pub fn delete_layout(&self, id: &LayoutId) -> VmsResult<()> {
+        match self {
+            Self::Local(app) => app.delete_layout(id),
+            Self::Remote(gateway) => gateway.delete_layout(id),
+        }
+    }
+
+    pub fn audit_events(&self, limit: usize) -> VmsResult<Vec<AuditEvent>> {
+        match self {
+            Self::Local(app) => app.audit_events(limit),
+            Self::Remote(gateway) => gateway.audit_events(limit),
+        }
+    }
+
+    pub fn verify_audit_chain(&self) -> VmsResult<usize> {
+        match self {
+            Self::Local(app) => app.verify_audit_chain(),
+            Self::Remote(gateway) => gateway.verify_audit_chain(),
+        }
+    }
+
+    pub fn open_setup(&self, file: &[u8], passphrase: &str) -> VmsResult<OpenedSetup> {
+        match self {
+            Self::Local(app) => app
+                .open_setup(file, passphrase)
+                .map(Box::new)
+                .map(OpenedSetup::Local),
+            Self::Remote(gateway) => gateway
+                .open_setup(file, passphrase)
+                .map(Box::new)
+                .map(OpenedSetup::Remote),
+        }
+    }
+
+    pub fn import_setup(
+        &self,
+        opened: &OpenedSetup,
+        options: &ImportOptions,
+    ) -> VmsResult<ImportReport> {
+        match (self, opened) {
+            (Self::Local(app), OpenedSetup::Local(opened)) => app.import_setup(opened, options),
+            (Self::Remote(gateway), OpenedSetup::Remote(opened)) => {
+                gateway.import_setup(opened, options)
+            }
+            _ => Err(VmsError::Validation("Open the setup file again.".into())),
+        }
+    }
+
+    pub fn secrets_ok(&self) -> VmsResult<()> {
+        match self {
+            Self::Local(app) => app.secrets_ok(),
+            Self::Remote(gateway) => gateway.secrets_ok(),
+        }
+    }
+
+    pub fn discover_devices(
+        &self,
+        wait: Duration,
+    ) -> VmsResult<Vec<vms_vendors::discovery::Discovered>> {
+        match self {
+            Self::Local(app) => app.discover_devices(wait),
+            Self::Remote(gateway) => gateway.discover_devices(),
+        }
+    }
+
+    pub fn probe_device(&self, id: &DeviceId) -> VmsResult<ProbeResult> {
+        match self {
+            Self::Local(app) => app.probe_device(id),
+            Self::Remote(gateway) => gateway.probe_device(id),
+        }
+    }
+
+    pub fn test_device(
+        &self,
+        device: &Device,
+        credential: Option<&DeviceCredential>,
+        existing: Option<&DeviceId>,
+    ) -> VmsResult<ProbeResult> {
+        match self {
+            Self::Local(app) => app.test_device(device, credential, existing),
+            Self::Remote(gateway) if existing.is_none() => gateway.test_device(device, credential),
+            Self::Remote(_) => Err(VmsError::Validation(
+                "Editing connections is not available in desktop gateway mode.".into(),
+            )),
+        }
+    }
+
+    pub fn add_device(
+        &self,
+        site: Option<&Site>,
+        device: &mut Device,
+        credential: Option<&DeviceCredential>,
+        probe: &ProbeResult,
+    ) -> VmsResult<Vec<Channel>> {
+        match self {
+            Self::Local(app) => app.add_device(site, device, credential, probe),
+            Self::Remote(gateway) => gateway.add_device(site, device, credential),
         }
     }
 
@@ -264,9 +401,6 @@ impl Backend {
         fn set_auto_login(auto_login: bool) -> ();
         fn clear_remembered_login() -> ();
         fn reset_workstation() -> ();
-        fn secrets_ok() -> ();
-        fn audit_events(limit: usize) -> Vec<AuditEvent>;
-        fn verify_audit_chain() -> usize;
         fn users() -> Vec<User>;
         fn user_grants(id: &UserId) -> Vec<Grant>;
         fn create_user(user: &User, password: &str, grants: &[Grant]) -> ();
@@ -277,17 +411,9 @@ impl Backend {
         fn save_channel(channel: &Channel) -> ();
         fn save_group(group: &CameraGroup) -> ();
         fn delete_group(id: &GroupId) -> ();
-        fn save_layout(layout: &SavedLayout) -> ();
-        fn delete_layout(id: &LayoutId) -> ();
         fn export_setup(opts: ExportOptions, password: &str, passphrase: &str) -> ExportResult;
-        fn open_setup(file: &[u8], passphrase: &str) -> OpenedSetup;
-        fn import_setup(opened: &OpenedSetup, opts: &ImportOptions) -> ImportReport;
-        fn discover_devices(wait: Duration) -> Vec<vms_vendors::discovery::Discovered>;
-        fn add_device(site: Option<&Site>, device: &mut Device, credential: Option<&DeviceCredential>, probe: &ProbeResult) -> Vec<Channel>;
         fn update_device(device: &Device, credential: CredentialChange, probe: Option<&ProbeResult>) -> Vec<Channel>;
-        fn test_device(device: &Device, credential: Option<&DeviceCredential>, existing: Option<&DeviceId>) -> ProbeResult;
         fn device_username(id: &DeviceId) -> Option<String>;
-        fn probe_device(id: &DeviceId) -> ProbeResult;
         fn reboot_device(id: &DeviceId) -> ();
         fn set_device_clock(id: &DeviceId) -> ();
         fn delete_device(id: &DeviceId) -> ();

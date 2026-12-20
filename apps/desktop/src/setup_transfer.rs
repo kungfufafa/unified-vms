@@ -20,13 +20,14 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use vms_application::{
     AccountOutcome, AccountRow, AddressChange, Counts, DeviceRow, ExportOptions, ImportOptions,
-    ImportReport, ImportStats, MAX_SETUP_FILE_BYTES, OpenedSetup, PasswordPlan, ProbeResult,
-    RowKind, SecretString, SetupCounts, SetupPreview, SiteCollision, SkipReason, SkippedRow,
+    ImportReport, ImportStats, MAX_SETUP_FILE_BYTES, PasswordPlan, ProbeResult, RowKind,
+    SecretString, SetupCounts, SetupPreview, SiteCollision, SkipReason, SkippedRow,
     canonical_passphrase, generate_passphrase, looks_like_setup_file, validate_setup_passphrase,
 };
 use vms_domain::{Action, Device, DeviceId, DeviceProblem, Role, Vendor, VmsError, VmsResult};
 
 use crate::assets::{ICON_CHECK, ICON_COPY, ICON_DOWNLOAD, ICON_GROUP, ICON_KEY, ICON_LOADER};
+use crate::backend::OpenedSetup;
 use crate::device_rules::{connections_changed, needs_new_password, reopen_after_check};
 use crate::dialog::{Dialog, DialogFrame};
 use crate::problem_text::{message, sentence};
@@ -1152,6 +1153,10 @@ impl Root {
 
     /// "Setup file" in the top bar (administrators): export or import.
     pub fn open_setup_chooser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.app.remote().is_some() {
+            self.open_import_setup(window, cx);
+            return;
+        }
         if !self.app.can(Action::ManageDevice) {
             return;
         }
@@ -1175,7 +1180,10 @@ impl Root {
     }
 
     pub fn open_export_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.app.can(Action::ManageDevice) || self.devices.is_empty() {
+        if self.app.remote().is_some()
+            || !self.app.can(Action::ManageDevice)
+            || self.devices.is_empty()
+        {
             return;
         }
         let owner = self
@@ -1666,7 +1674,7 @@ impl Root {
         if session != self.session_gen {
             return;
         }
-        let manage_users = self.app.can(Action::ManageUsers);
+        let manage_users = self.app.can_import_users();
         let Some(d) = self.import_mut() else { return };
         if d.job != Some((generation, Job::Open)) {
             return;

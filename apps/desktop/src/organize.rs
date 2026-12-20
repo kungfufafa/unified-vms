@@ -543,7 +543,7 @@ impl Root {
             for (i, c) in self.tile_slots().into_iter().enumerate() {
                 l.set_slot(i, c)?;
             }
-            self.app.save_layout(&l)
+            self.app.save_layout(&l, true)
         });
         match result {
             Ok(()) => {

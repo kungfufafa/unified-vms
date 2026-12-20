@@ -649,7 +649,7 @@ impl Root {
                 return;
             }
         }
-        match self.app.save_layout(&layout) {
+        match self.app.save_layout(&layout, false) {
             Ok(()) => {
                 self.reload_organize();
                 self.active_view = ActiveView::Layout { id, locked: true };

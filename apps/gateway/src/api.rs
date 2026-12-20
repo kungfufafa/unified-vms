@@ -12,7 +12,7 @@ use vms_vendors::{ProbeResult, ProbedChannel};
 use crate::{Gateway, auth, web};
 
 pub(crate) struct ApiError(u16, String);
-type Result<T> = std::result::Result<T, ApiError>;
+pub(crate) type Result<T> = std::result::Result<T, ApiError>;
 
 impl ApiError {
     pub(crate) fn new(status: u16, message: impl Into<String>) -> Self {
@@ -72,7 +72,14 @@ pub(crate) fn json_response(status: u16, body: impl Serialize) -> ResponseBox {
     .boxed()
 }
 
-fn json_body<T: DeserializeOwned>(request: &mut Request) -> Result<T> {
+pub(crate) fn json_body<T: DeserializeOwned>(request: &mut Request) -> Result<T> {
+    limited_json_body(request, 16 * 1024)
+}
+
+pub(crate) fn limited_json_body<T: DeserializeOwned>(
+    request: &mut Request,
+    max_body: u64,
+) -> Result<T> {
     let mime = auth::header(request, "Content-Type").unwrap_or("");
     if !mime
         .split(';')
@@ -81,14 +88,13 @@ fn json_body<T: DeserializeOwned>(request: &mut Request) -> Result<T> {
     {
         return Err(ApiError::new(415, "Expected application/json."));
     }
-    const MAX_BODY: u64 = 16 * 1024;
-    let mut bytes = Vec::new();
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
     request
         .as_reader()
-        .take(MAX_BODY + 1)
+        .take(max_body + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| ApiError::invalid("Could not read request body."))?;
-    if bytes.len() as u64 > MAX_BODY {
+    if bytes.len() as u64 > max_body {
         return Err(ApiError::new(413, "Request body is too large."));
     }
     serde_json::from_slice(&bytes).map_err(|_| ApiError::invalid("Invalid JSON request body."))
@@ -216,6 +222,9 @@ impl Gateway {
             .get(request)
             .ok_or(VmsError::Unauthenticated)?;
         let app = &session.app;
+        if let Some(response) = crate::parity::route(&session, request, &method, path, query) {
+            return response;
+        }
         match (&method, path) {
             (Method::Get, "/api/catalog") => catalog(app),
             (Method::Get, "/api/exports") => self.exports.list(app),
@@ -259,6 +268,7 @@ impl Gateway {
             }
             (Method::Post, "/api/devices" | "/api/devices/test") => {
                 let input: DeviceInput = json_body(request)?;
+                let new_site = input.new_site.clone();
                 let (mut device, credential, paths) = input.build()?;
                 let mut probe = app.test_device(&device, credential.as_ref(), None)?;
                 if let Some((main, sub)) = paths {
@@ -272,10 +282,12 @@ impl Gateway {
                 if path == "/api/devices/test" {
                     return Ok(json_response(200, probe_view(&probe)));
                 }
-                let channels = app.add_device(None, &mut device, credential.as_ref(), &probe)?;
+                let channels =
+                    app.add_device(new_site.as_ref(), &mut device, credential.as_ref(), &probe)?;
+                device.credential_ref = None;
                 Ok(json_response(
                     201,
-                    json!({ "device": device_view(&device), "channels": channels }),
+                    json!({ "device": device_view(&device), "record": device, "channels": channels }),
                 ))
             }
             (Method::Get, "/api/channels") => {
@@ -347,6 +359,10 @@ impl Gateway {
                 }
                 ["", "api", "devices", id] if method == Method::Put => {
                     self.update_device(app, &DeviceId::parse(id)?, request)
+                }
+                ["", "api", "devices", id, "probe"] if method == Method::Post => {
+                    let probe = app.probe_device(&DeviceId::parse(id)?)?;
+                    Ok(json_response(200, probe_view(&probe)))
                 }
                 ["", "api", "devices", id] if method == Method::Delete => {
                     let id = DeviceId::parse(id)?;
@@ -570,6 +586,10 @@ impl Gateway {
 fn permissions(app: &AppService) -> Value {
     json!({
         "manage_users": app.can(Action::ManageUsers),
+        "view_audit": app.can(Action::ViewAudit),
+        "manage_shared_layouts": app.can(Action::ManageDevice),
+        "import_setup": app.can(Action::ManageDevice),
+        "discover_devices": app.can(Action::ManageDevice),
         "manage_devices": app.can(Action::ManageDevice)
             || app.sites().unwrap_or_default().iter().any(|site| app.can_on_site(&site.id, Action::ManageDevice)),
     })
@@ -742,6 +762,7 @@ enum Mode {
 #[derive(Deserialize)]
 struct DeviceInput {
     site_id: SiteId,
+    new_site: Option<Site>,
     name: String,
     brand: Vendor,
     mode: Mode,
@@ -860,12 +881,13 @@ fn probe_view(probe: &ProbeResult) -> Value {
         .collect();
     json!({
         "kind": probe.kind, "name": probe.name, "model": probe.model, "channels": channels,
+        "firmware": probe.firmware, "serial": probe.serial, "device_time": probe.device_time, "probed_at": probe.probed_at,
         "capabilities": probe.capabilities.records(), "warnings": probe.warnings,
         "rtsp": format!("{:?}", probe.rtsp),
     })
 }
 
-fn parameter<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn parameter<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     query
         .split('&')
         .filter_map(|pair| pair.split_once('='))

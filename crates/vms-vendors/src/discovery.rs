@@ -7,6 +7,7 @@
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use vms_domain::Vendor;
 
 const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
@@ -14,7 +15,7 @@ const ONVIF_PORT: u16 = 3702;
 const SADP_PORT: u16 = 37020;
 
 /// A device that answered a search.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Discovered {
     /// IPv4 address of the device.
     pub address: String,

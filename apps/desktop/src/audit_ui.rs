@@ -5,40 +5,13 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use vms_storage::AuditEvent;
+pub(crate) use vms_storage::AuditCategory;
+use vms_storage::{AuditEvent, AuditFilter, format_audit_csv};
+#[cfg(test)]
+use vms_storage::{audit_matches_category, csv_escape};
 
 use crate::root::{Root, input};
 use crate::theme::*;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AuditCategory {
-    #[default]
-    All,
-    SignIn,
-    Device,
-    Video,
-    Users,
-}
-
-impl AuditCategory {
-    pub const ALL: [Self; 5] = [
-        Self::All,
-        Self::SignIn,
-        Self::Device,
-        Self::Video,
-        Self::Users,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::SignIn => "Sign-ins",
-            Self::Device => "Devices",
-            Self::Video => "Video",
-            Self::Users => "Users",
-        }
-    }
-}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ChainStatus {
@@ -71,65 +44,6 @@ impl AuditState {
             chain: ChainStatus::Unchecked,
         }
     }
-}
-
-/// Maps internal audit action identifiers into high-level filter categories.
-pub fn audit_matches_category(action: &str, category: AuditCategory) -> bool {
-    match category {
-        AuditCategory::All => true,
-        AuditCategory::SignIn => action.starts_with("auth.") || action == "user.bootstrap",
-        AuditCategory::Device => {
-            action.starts_with("device.")
-                || action.starts_with("site.")
-                || action.starts_with("channel.")
-                || action.starts_with("setup.")
-        }
-        AuditCategory::Video => {
-            action.contains("live")
-                || action.contains("playback")
-                || action.contains("recording")
-                || action.contains("export")
-                || action.contains("snapshot")
-                || action.contains("ptz")
-                || action.contains("talk")
-        }
-        AuditCategory::Users => {
-            action.starts_with("user.")
-                || action.starts_with("audit.")
-                || action.contains("permission")
-        }
-    }
-}
-
-/// Wraps and quotes a CSV cell value safely per RFC 4180.
-pub fn csv_escape(value: &str) -> String {
-    if value.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", value.replace('"', "\"\""))
-    } else {
-        value.to_string()
-    }
-}
-
-/// Serializes audit entries (with stored SHA-256 hash) into a UTF-8 CSV document.
-pub fn format_audit_csv(rows: &[&AuditEvent]) -> String {
-    let mut out = String::from("seq,timestamp_utc,username,action,target,outcome,detail,hash\n");
-    for e in rows {
-        let user = e.username.as_deref().unwrap_or("system");
-        let line = [
-            e.seq.to_string(),
-            e.at.to_rfc3339(),
-            csv_escape(user),
-            csv_escape(&e.action),
-            csv_escape(&e.target),
-            csv_escape(&e.outcome),
-            csv_escape(&e.detail),
-            csv_escape(&e.hash),
-        ]
-        .join(",");
-        out.push_str(&line);
-        out.push('\n');
-    }
-    out
 }
 
 fn format_timestamp(at: DateTime<Utc>, local: bool) -> String {
@@ -190,24 +104,14 @@ impl Root {
     }
 
     fn filtered_audit_rows(&self, cx: &Context<Self>) -> Vec<&AuditEvent> {
-        let q = self.audit_ui.search.read(cx).text().trim().to_lowercase();
-        let cat = self.audit_ui.category;
-        let failed_only = self.audit_ui.failed_only;
+        let filter = AuditFilter::new(
+            self.audit_ui.category,
+            self.audit_ui.failed_only,
+            &self.audit_ui.search.read(cx).text(),
+        );
         self.audit
             .iter()
-            .filter(|e| audit_matches_category(&e.action, cat))
-            .filter(|e| !failed_only || (e.outcome != "ok" && e.outcome != "success"))
-            .filter(|e| {
-                q.is_empty()
-                    || e.action.to_lowercase().contains(&q)
-                    || e.target.to_lowercase().contains(&q)
-                    || e.username
-                        .as_deref()
-                        .unwrap_or("system")
-                        .to_lowercase()
-                        .contains(&q)
-                    || e.detail.to_lowercase().contains(&q)
-            })
+            .filter(|event| filter.matches(event))
             .collect()
     }
 

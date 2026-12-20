@@ -20,25 +20,26 @@ function CameraLabel({ channel, state }: { channel: Channel; state: string }) {
   </div>;
 }
 
-export function Wall({ channels, quality, columns, onFocus }: {
-  channels: Channel[]; quality: Quality; columns: number; onFocus: (id: string) => void;
+export function Wall({ channels, quality, columns, onFocus, onSelect, selected }: {
+  channels: (Channel | null)[]; quality: Quality; columns: number; onFocus: (id: string) => void;
+  onSelect?: (index: number) => void; selected?: number;
 }) {
-  const images = useRef(new Map<string, HTMLImageElement>());
+  const images = useRef(new Map<number, HTMLImageElement>());
   const [states, setStates] = useState<Record<string, string>>({});
 
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    const previews = channels.flatMap(channel => {
-      const image = images.current.get(channel.id);
-      return hasVideo(channel) && image ? [{ channel, image }] : [];
+    const previews = channels.flatMap((channel, index) => {
+      const image = images.current.get(index);
+      return channel && hasVideo(channel) && image ? [{ channel, image, index }] : [];
     });
-    const urls = new Map<string, string>();
+    const urls = new Map<number, string>();
     let timer: number;
     const state = (id: string, label: string) => {
       if (!signal.aborted) setStates(previous => previous[id] === label ? previous : { ...previous, [id]: label });
     };
-    async function update({ channel, image }: typeof previews[number]) {
+    async function update({ channel, image, index }: typeof previews[number]) {
       const id = channel.id;
       try {
         const response = await request(cameraPath(id, 'stream.mjpeg', quality) + '&frames=1', { signal });
@@ -46,9 +47,9 @@ export function Wall({ channels, quality, columns, onFocus }: {
         if (signal.aborted) return;
         const url = URL.createObjectURL(frame);
         image.src = url;
-        const previous = urls.get(id);
+        const previous = urls.get(index);
         if (previous) URL.revokeObjectURL(previous);
-        urls.set(id, url);
+        urls.set(index, url);
         state(id, 'Playing');
       } catch {
         if (signal.aborted) return;
@@ -77,15 +78,21 @@ export function Wall({ channels, quality, columns, onFocus }: {
   }, [channels, quality]);
 
   return <div className={`wall wall-${columns}`}>
-    {channels.map(channel => <button type="button" className="tile" key={channel.id}
-      aria-label={`Open ${channel.name}`} onClick={() => onFocus(channel.id)}>
+    {Array.from({ length: columns * columns }, (_, index) => {
+      const channel = channels[index];
+      if (!channel) {
+        const empty = <><Icon name="video" /><span>Select a camera from the drawer</span></>;
+        return onSelect ? <button type="button" className="tile empty-tile" key={index} aria-pressed={selected === index} aria-label={`Select empty tile ${index + 1}`} onClick={() => onSelect(index)}>{empty}</button>
+          : <div className="tile empty-tile" key={index}>{empty}</div>;
+      }
+      return <button type="button" className="tile" key={index} aria-pressed={onSelect ? selected === index : undefined}
+      aria-label={`${onSelect ? 'Select tile for' : 'Open'} ${channel.name}`} onClick={() => onSelect ? onSelect(index) : onFocus(channel.id)}>
       <img alt="" ref={image => {
-        if (image) images.current.set(channel.id, image);
-        else images.current.delete(channel.id);
+        if (image) images.current.set(index, image);
+        else images.current.delete(index);
       }} />
       <CameraLabel channel={channel} state={!channel.enabled ? 'Disabled' : !hasVideo(channel) ? 'Unavailable' : states[channel.id] ?? 'Connecting'} />
-    </button>)}
-    {Array.from({ length: Math.max(0, columns * columns - channels.length) }, (_, index) => <div className="tile empty-tile" key={`empty-${index}`}><Icon name="video" /><span>Select a camera from the drawer</span></div>)}
+    </button>; })}
   </div>;
 }
 
