@@ -274,9 +274,34 @@ impl Gateway {
     }
 
     pub fn source(&self, path: &str) -> VmsResult<MediaSource> {
+        let uri = format!("{}{path}", self.origin);
+        let request_uri = uri.clone();
+        let cookie = self.cookie()?;
+        let http = self.http.clone();
         Ok(MediaSource::GatewayMjpeg {
-            uri: format!("{}{path}", self.origin),
-            cookie: self.cookie()?,
+            uri,
+            open: std::sync::Arc::new(move || {
+                let timeout = Some(Duration::from_secs(10));
+                let response = http
+                    .get(&request_uri)
+                    .header("Cookie", cookie.expose())
+                    .config()
+                    .timeout_global(None)
+                    .timeout_connect(timeout)
+                    .timeout_recv_response(timeout)
+                    .timeout_per_read(timeout)
+                    .timeout_per_write(timeout)
+                    .build()
+                    .call()
+                    .map_err(|_| "Could not reach gateway video.".to_string())?;
+                if !response.status().is_success() {
+                    return Err(format!(
+                        "Gateway video returned HTTP {}.",
+                        response.status().as_u16()
+                    ));
+                }
+                Ok(Box::new(response.into_body().into_reader()))
+            }),
         })
     }
 

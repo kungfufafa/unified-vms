@@ -1,8 +1,8 @@
 //! Per-tile live session worker: `Connecting -> Playing -> Stalled -> Reconnecting -> Offline`.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Once};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
@@ -599,20 +599,13 @@ fn build_pipeline(
             pipeline.add(&src).map_err(|e| e.to_string())?;
             src.link(&convert).map_err(|e| e.to_string())?;
         }
-        MediaSource::GatewayMjpeg { uri, cookie } => {
-            let src = make("souphttpsrc")?;
-            src.set_property("location", uri);
-            src.set_property("automatic-redirect", false);
-            src.set_property("do-timestamp", true);
-            src.set_property(
-                "cookies",
-                gst::glib::StrV::from(vec![cookie.expose().to_owned()]),
-            );
+        MediaSource::GatewayMjpeg { open, .. } => {
+            let src = mjpeg_source(open.clone());
             let demux = make("multipartdemux")?;
             demux.set_property("single-stream", true);
             let jpeg = make("jpegdec")?;
             pipeline
-                .add_many([&src, &demux, &jpeg])
+                .add_many([src.upcast_ref(), &demux, &jpeg])
                 .map_err(|e| e.to_string())?;
             src.link(&demux).map_err(|e| e.to_string())?;
             jpeg.link(&convert).map_err(|e| e.to_string())?;
@@ -689,6 +682,72 @@ fn build_pipeline(
         }
     }
     Ok((pipeline, sink))
+}
+
+fn mjpeg_source(open: crate::OpenMjpeg) -> gst_app::AppSrc {
+    let src = gst_app::AppSrc::builder()
+        .caps(&gst::Caps::builder("multipart/x-mixed-replace").build())
+        .format(gst::Format::Time)
+        .is_live(true)
+        .do_timestamp(true)
+        .block(true)
+        .max_bytes(64 * 1024)
+        .build();
+    let start = Once::new();
+    src.set_callbacks(
+        gst_app::AppSrcCallbacks::builder()
+            .need_data(move |src, _| {
+                start.call_once(|| {
+                    let open = open.clone();
+                    let weak = src.downgrade();
+                    if thread::Builder::new()
+                        .name("gateway-mjpeg".into())
+                        .spawn(move || {
+                            let report = |detail: &str| {
+                                if let Some(src) = weak.upgrade() {
+                                    gst::element_error!(
+                                        src,
+                                        gst::ResourceError::Read,
+                                        ("{detail}")
+                                    );
+                                }
+                            };
+                            let mut reader = match open() {
+                                Ok(reader) => reader,
+                                Err(error) => return report(&error),
+                            };
+                            let mut buf = [0u8; 8192];
+                            while weak.upgrade().is_some() {
+                                let n = match reader.read(&mut buf) {
+                                    Ok(n) => n,
+                                    Err(_) => return report("Gateway video read failed."),
+                                };
+                                let Some(src) = weak.upgrade() else { break };
+                                if n == 0 {
+                                    let _ = src.end_of_stream();
+                                    break;
+                                }
+                                if src
+                                    .push_buffer(gst::Buffer::from_slice(buf[..n].to_vec()))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        })
+                        .is_err()
+                    {
+                        gst::element_error!(
+                            src,
+                            gst::ResourceError::OpenRead,
+                            ("Could not start gateway video reader.")
+                        );
+                    }
+                });
+            })
+            .build(),
+    );
+    src
 }
 
 /// Plays a decoded audio pad on the default output. Only the first audio pad is played.

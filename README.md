@@ -89,7 +89,7 @@ supported operations, not identical feature sets on every client. Use the gatewa
 its supported administration and export controls, or standalone desktop for local operations.
 Gateway playback runs at normal speed for up to one hour per request; jump or select another
 point on the timeline to start a new playback request. Live and playback need the GStreamer
-`souphttpsrc`, `multipartdemux`, and `jpegdec` elements.
+`appsrc`, `multipartdemux`, and `jpegdec` elements.
 
 ## Quick start with a real device
 1. Start Unified VMS and create the first account with **Create administrator**. It becomes the

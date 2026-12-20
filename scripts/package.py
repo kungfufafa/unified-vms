@@ -28,7 +28,7 @@ WINDOWS_PLUGINS = [
     "libav", "nvcodec", "openh264", "pbtypes", "playback", "rtp", "rtpmanager", "rtsp",
     "tcp", "typefindfunctions", "udp", "videoconvertscale", "videofilter", "videoparsersbad",
     "videorate",
-    "soup", "multipart", "jpeg",
+    "multipart", "jpeg",
     # Sound in live view and talking to a device (G.711 both ways).
     "audioconvert", "audioresample", "alaw", "mulaw", "wasapi2",
 ]
@@ -39,7 +39,6 @@ MACOS_PLUGINS = [p for p in WINDOWS_PLUGINS if p not in ("d3d11", "d3d12", "nvco
 ]
 MACOS_TOOLS = ["gst-inspect-1.0", "gst-launch-1.0"]
 GST_FRAMEWORK = Path("/Library/Frameworks/GStreamer.framework/Versions/1.0")
-GIO_MODULES = Path("lib/gio/modules")
 # Visual C++ runtime DLLs may be redistributed app-locally.
 VC_RUNTIME = {"vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll"}
 
@@ -138,9 +137,6 @@ def package_windows(version, target, out, skip_installer=False):
     roots.append(shutil.copy2(gst / "libexec" / "gstreamer-1.0" / "gst-plugin-scanner.exe", scanner_dir))
     for t in WINDOWS_TOOLS:
         roots.append(shutil.copy2(gst_bin / t, stage / "bin"))
-    gio = stage / GIO_MODULES
-    gio.mkdir(parents=True)
-    roots.append(shutil.copy2(gst / GIO_MODULES / "libgioopenssl.dll", gio))
 
     available = {p.name.lower(): p for p in gst_bin.glob("*.dll")}
     system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
@@ -223,16 +219,6 @@ def bundle_gstreamer_macos(contents):
         for n in names:
             copied = Path(shutil.copy2(GST_FRAMEWORK / src / n, dest / sub / n))
             rpath[copied] = "@loader_path/../lib"
-    gio = next(
-        (p for p in (GST_FRAMEWORK / GIO_MODULES).glob("libgioopenssl.*")
-         if p.suffix in (".so", ".dylib")),
-        None,
-    )
-    if gio is None:
-        raise SystemExit("GStreamer.framework is missing the GIO OpenSSL TLS module")
-    (dest / GIO_MODULES).mkdir(parents=True)
-    module = Path(shutil.copy2(gio, dest / GIO_MODULES))
-    rpath[module] = "@loader_path/../.."
     (dest / "lib").mkdir(exist_ok=True)
     queue = list(rpath)
     while queue:
