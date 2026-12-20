@@ -1,0 +1,515 @@
+use std::net::IpAddr;
+use std::sync::{Mutex, RwLock};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use ureq::http::{Response, Uri};
+use vms_application::{SecretString, Session};
+use vms_domain::*;
+use vms_media::MediaSource;
+
+#[derive(Clone, Deserialize, PartialEq)]
+pub struct Catalog {
+    pub user: User,
+    pub sites: Vec<Site>,
+    pub devices: Vec<CatalogDevice>,
+    pub actions: Vec<Action>,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+pub struct CatalogDevice {
+    pub device: Device,
+    pub channels: Vec<CatalogChannel>,
+    pub capabilities: Vec<CapabilityRecord>,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+pub struct CatalogChannel {
+    pub channel: Channel,
+    pub actions: Vec<Action>,
+}
+
+#[derive(Deserialize)]
+pub struct AlarmStatus {
+    pub watching: bool,
+    pub events: Vec<Alarm>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Hash)]
+pub struct Alarm {
+    pub device_id: DeviceId,
+    pub channel_id: ChannelId,
+    pub kind: String,
+    pub received_at: DateTime<Utc>,
+}
+
+pub struct Gateway {
+    origin: String,
+    http: ureq::Agent,
+    session: RwLock<Option<(SecretString, Catalog)>>,
+    pub alarm_watch: Mutex<()>,
+}
+
+impl Gateway {
+    pub fn new(address: &str) -> VmsResult<Self> {
+        if address.contains('#') {
+            return Err(invalid_address());
+        }
+        let uri = address
+            .trim()
+            .parse::<Uri>()
+            .map_err(|_| invalid_address())?;
+        let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
+            return Err(invalid_address());
+        };
+        let host = authority.host().trim_matches(['[', ']']);
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if authority.as_str().contains('@')
+            || uri.path() != "/"
+            || uri.query().is_some()
+            || !(scheme == "https" || (scheme == "http" && loopback))
+        {
+            return Err(invalid_address());
+        }
+        let mut config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(25)));
+        if loopback {
+            config = config.proxy(None);
+        }
+        Ok(Self {
+            origin: format!("{scheme}://{authority}"),
+            http: config.build().into(),
+            session: RwLock::new(None),
+            alarm_watch: Mutex::new(()),
+        })
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    fn cookie(&self) -> VmsResult<SecretString> {
+        self.session
+            .read()
+            .ok()
+            .and_then(|state| state.as_ref().map(|(cookie, _)| cookie.clone()))
+            .ok_or(VmsError::Unauthenticated)
+    }
+
+    pub fn catalog(&self) -> VmsResult<Catalog> {
+        self.session
+            .read()
+            .ok()
+            .and_then(|state| state.as_ref().map(|(_, catalog)| catalog.clone()))
+            .ok_or(VmsError::Unauthenticated)
+    }
+
+    pub fn current_user(&self) -> Option<User> {
+        self.session
+            .read()
+            .ok()?
+            .as_ref()
+            .map(|(_, catalog)| catalog.user.clone())
+    }
+
+    pub fn can_on_channel(&self, id: &ChannelId, action: Action) -> bool {
+        self.session.read().ok().is_some_and(|state| {
+            state.as_ref().is_some_and(|(_, catalog)| {
+                catalog
+                    .devices
+                    .iter()
+                    .flat_map(|device| &device.channels)
+                    .any(|entry| &entry.channel.id == id && entry.actions.contains(&action))
+            })
+        })
+    }
+
+    pub fn login(&self, username: &str, password: &str) -> VmsResult<Session> {
+        let response = self.request(
+            "/api/auth/login",
+            None,
+            Some(json!({ "username": username, "password": password })),
+            None,
+        )?;
+        let cookie = response
+            .headers()
+            .get("Set-Cookie")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.split(';').next())
+            .and_then(|h| h.strip_prefix("uvms_session="))
+            .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or_else(|| VmsError::Protocol("Gateway did not issue a valid session.".into()))?;
+        let cookie = SecretString::new(format!("uvms_session={cookie}"));
+        let catalog: Catalog = match decode(self.request("/api/catalog", Some(&cookie), None, None))
+        {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                let _ = self.request("/api/auth/logout", Some(&cookie), Some(Value::Null), None);
+                return Err(error);
+            }
+        };
+        let user = catalog.user.clone();
+        *self
+            .session
+            .write()
+            .map_err(|_| VmsError::Unauthenticated)? = Some((cookie, catalog));
+        Ok(Session {
+            user,
+            grants: Vec::new(),
+        })
+    }
+
+    pub fn logout(&self) {
+        let Some((cookie, _)) = self.session.write().ok().and_then(|mut state| state.take()) else {
+            return;
+        };
+        let http = self.http.clone();
+        let url = format!("{}/api/auth/logout", self.origin);
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _ = http
+                .post(url)
+                .header("Cookie", cookie.expose())
+                .send_empty();
+        });
+    }
+
+    pub fn refresh(&self) -> VmsResult<bool> {
+        let cookie = self.cookie()?;
+        let new = decode(self.request("/api/catalog", Some(&cookie), None, None))?;
+        let mut state = self
+            .session
+            .write()
+            .map_err(|_| VmsError::Unauthenticated)?;
+        let Some((_, catalog)) = state.as_mut().filter(|(current, _)| current == &cookie) else {
+            return Ok(false);
+        };
+        let changed = *catalog != new;
+        *catalog = new;
+        Ok(changed)
+    }
+
+    fn request(
+        &self,
+        path: &str,
+        cookie: Option<&SecretString>,
+        data: Option<Value>,
+        action: Option<Action>,
+    ) -> VmsResult<Response<ureq::Body>> {
+        let url = format!("{}{path}", self.origin);
+        let auth = cookie.map(SecretString::expose).unwrap_or_default();
+        let response = match data {
+            Some(data) => self
+                .http
+                .post(url)
+                .header("Cookie", auth)
+                .header("Content-Type", "application/json")
+                .send(data.to_string()),
+            None => self.http.get(url).header("Cookie", auth).call(),
+        };
+        let mut response =
+            response.map_err(|_| VmsError::Network("Could not reach the gateway.".into()))?;
+        let status = response.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(response);
+        }
+        if status == 401 {
+            if let Ok(mut state) = self.session.write()
+                && state
+                    .as_ref()
+                    .is_some_and(|(active, _)| Some(active) == cookie)
+            {
+                *state = None;
+            }
+            return Err(VmsError::Unauthenticated);
+        }
+        if status == 403
+            && let Some(action) = action
+        {
+            return Err(VmsError::PermissionDenied {
+                action,
+                target: "gateway channel".into(),
+            });
+        }
+        #[derive(Deserialize)]
+        struct ErrorBody {
+            error: String,
+        }
+        let detail = serde_json::from_reader::<_, ErrorBody>(
+            response.body_mut().with_config().limit(4096).reader(),
+        )
+        .map(|body| vms_security::redact_text(&body.error))
+        .unwrap_or_else(|_| format!("Gateway returned HTTP {status}."));
+        Err(VmsError::Network(detail))
+    }
+
+    pub fn source(&self, path: &str) -> VmsResult<MediaSource> {
+        Ok(MediaSource::GatewayMjpeg {
+            uri: format!("{}{path}", self.origin),
+            cookie: self.cookie()?,
+        })
+    }
+
+    pub fn search(&self, id: &ChannelId, range: TimeRange) -> VmsResult<Vec<RecordingSpan>> {
+        decode(self.request(
+            &range_path(id, "recordings", range),
+            Some(&self.cookie()?),
+            None,
+            Some(Action::ViewRecording),
+        ))
+    }
+
+    pub fn ptz(&self, id: &ChannelId, mv: PtzMove) -> VmsResult<()> {
+        let direction = match mv {
+            PtzMove::UP => "up",
+            PtzMove::DOWN => "down",
+            PtzMove::LEFT => "left",
+            PtzMove::RIGHT => "right",
+            PtzMove::ZOOM_IN => "zoom_in",
+            PtzMove::ZOOM_OUT => "zoom_out",
+            _ => {
+                return Err(VmsError::Validation(
+                    "Gateway PTZ requires one direction.".into(),
+                ));
+            }
+        };
+        self.request(
+            &format!("/api/channels/{id}/ptz"),
+            Some(&self.cookie()?),
+            Some(json!({ "direction": direction, "action": "nudge" })),
+            Some(Action::Ptz),
+        )
+        .map(drop)
+    }
+
+    pub fn snapshot(&self, id: &ChannelId, file: &str) -> VmsResult<()> {
+        self.request(
+            &format!("/api/channels/{id}/snapshot"),
+            Some(&self.cookie()?),
+            Some(json!({ "file": file })),
+            Some(Action::Snapshot),
+        )
+        .map(drop)
+    }
+
+    pub fn alarms(&self, watch: Option<bool>) -> VmsResult<AlarmStatus> {
+        let path = if watch.is_some() {
+            "/api/alarms/watch"
+        } else {
+            "/api/alarms"
+        };
+        decode(self.request(
+            path,
+            Some(&self.cookie()?),
+            watch.map(|enabled| json!({ "enabled": enabled })),
+            Some(Action::ViewLive),
+        ))
+    }
+}
+
+pub fn range_path(id: &ChannelId, operation: &str, range: TimeRange) -> String {
+    format!(
+        "/api/channels/{id}/{operation}?start={}&end={}",
+        range
+            .start
+            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        range
+            .end
+            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+    )
+}
+
+fn decode<T: DeserializeOwned>(response: VmsResult<Response<ureq::Body>>) -> VmsResult<T> {
+    serde_json::from_reader(
+        response?
+            .body_mut()
+            .with_config()
+            .limit(16 * 1024 * 1024)
+            .reader(),
+    )
+    .map_err(|_| VmsError::Protocol("Gateway returned an invalid response.".into()))
+}
+
+fn invalid_address() -> VmsError {
+    VmsError::Validation("Use an HTTPS gateway origin (HTTP is allowed only on localhost).".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::Instant;
+
+    use tiny_http::Server;
+    use vms_application::{AppService, DeviceCredential};
+    use vms_media::{LiveConfig, LiveSession};
+    use vms_security::MemorySecretStore;
+    use vms_simulator::isapi::{IsapiConfig, IsapiServer};
+    use vms_storage::Database;
+
+    use super::*;
+    use crate::backend::Backend;
+    use crate::tile::Want;
+
+    #[test]
+    fn gateway_address_requires_tls_except_on_loopback() {
+        for origin in [
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "https://vms.example/",
+        ] {
+            assert!(Gateway::new(origin).is_ok(), "{origin}");
+        }
+        for origin in [
+            "http://vms.example",
+            "https://u:p@vms.example",
+            "https://vms.example/api",
+            "https://vms.example/?query",
+        ] {
+            assert!(Gateway::new(origin).is_err(), "{origin}");
+        }
+    }
+
+    #[test]
+    fn remote_desktop_uses_gateway_catalog_permissions_and_video() {
+        const ADMIN: &str = "Admin-password1!";
+        const VIEWER: &str = "Viewer-password2!";
+        const CAMERA: &str = "Camera-password3!";
+        vms_media::init().unwrap();
+        let rtsp = vms_simulator::SimServer::start(&vms_simulator::SimConfig {
+            port: 0,
+            cameras: 1,
+            width: 320,
+            height: 240,
+            credentials: Some(("camera".into(), CAMERA.into())),
+            replay_secs: Some(3),
+            ..Default::default()
+        })
+        .unwrap();
+        let isapi = IsapiServer::start(IsapiConfig {
+            port: 0,
+            cameras: 1,
+            username: "camera".into(),
+            password: CAMERA.into(),
+        })
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("gateway.sqlite3")).unwrap();
+        let app = AppService::new(db, Arc::new(MemorySecretStore::default()));
+        app.bootstrap_admin("admin", "Admin", ADMIN).unwrap();
+        app.login("admin", ADMIN).unwrap();
+        let site = Site::new("Gateway lab", "UTC").unwrap();
+        app.save_site(&site).unwrap();
+        let mut device = Device::new(
+            site.id.clone(),
+            "Gateway recorder",
+            Vendor::Hikvision,
+            "127.0.0.1",
+        );
+        device.http_port = isapi.port;
+        device.rtsp_port = rtsp.port;
+        let credential = DeviceCredential::new("camera", CAMERA);
+        let probe = app.test_device(&device, Some(&credential), None).unwrap();
+        let channel = app
+            .add_device(None, &mut device, Some(&credential), &probe)
+            .unwrap()
+            .remove(0);
+        let hidden_site = Site::new("Restricted", "UTC").unwrap();
+        app.save_site(&hidden_site).unwrap();
+        let viewer = User::new("viewer", "Viewer", Role::Operator).unwrap();
+        app.create_user(
+            &viewer,
+            VIEWER,
+            &[Grant {
+                user_id: viewer.id.clone(),
+                scope: Scope::Channel(channel.id.clone()),
+                action: Action::ViewLive,
+            }],
+        )
+        .unwrap();
+
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr());
+        let gateway = Arc::new(unified_vms_gateway::Gateway::new(
+            app.isolated_session(),
+            false,
+            dir.path(),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let server_worker = thread::spawn(move || {
+            while !worker_stop.load(Ordering::Relaxed) {
+                if let Some(request) = server.recv_timeout(Duration::from_millis(40)).unwrap() {
+                    let gateway = gateway.clone();
+                    thread::spawn(move || gateway.handle(request));
+                }
+            }
+        });
+
+        let client = Arc::new(Gateway::new(&url).unwrap());
+        assert_eq!(
+            client.login("viewer", ADMIN).unwrap_err(),
+            VmsError::Unauthenticated
+        );
+        client.login("viewer", VIEWER).unwrap();
+        let catalog = client.catalog().unwrap();
+        assert_eq!(catalog.sites.as_slice(), std::slice::from_ref(&site));
+        assert_eq!(catalog.devices[0].device.id, device.id);
+        assert!(catalog.devices[0].device.credential_ref.is_none());
+        assert_eq!(catalog.devices[0].channels[0].actions, [Action::ViewLive]);
+        let desktop = Backend::Remote(client.clone());
+        let range = TimeRange::new(
+            Utc::now() - chrono::Duration::seconds(20),
+            Utc::now() - chrono::Duration::seconds(17),
+        )
+        .unwrap();
+        assert!(matches!(
+            client.search(&channel.id, range),
+            Err(VmsError::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            client.ptz(&channel.id, PtzMove::UP),
+            Err(VmsError::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            client.snapshot(&channel.id, "test.jpg"),
+            Err(VmsError::PermissionDenied { .. })
+        ));
+        let denied = client.request(
+            &range_path(&channel.id, "playback.mjpeg", range),
+            Some(&client.cookie().unwrap()),
+            None,
+            Some(Action::ViewRecording),
+        );
+        assert!(matches!(denied, Err(VmsError::PermissionDenied { .. })));
+        let live = desktop
+            .stream(&channel.id, Want::Live(StreamQuality::Sub))
+            .unwrap();
+        assert!(live.user.is_none());
+        assert_frame(live.source);
+        assert!(client.alarms(None).unwrap().events.is_empty());
+        desktop.logout();
+        assert!(desktop.current_user().is_none());
+
+        desktop.login("admin", ADMIN).unwrap();
+        let playback = desktop.stream(&channel.id, Want::Play(range)).unwrap();
+        assert_frame(playback.source);
+        desktop.logout();
+        stop.store(true, Ordering::Relaxed);
+        server_worker.join().unwrap();
+    }
+
+    fn assert_frame(source: MediaSource) {
+        let session = LiveSession::start(source, LiveConfig::default());
+        let deadline = Instant::now() + Duration::from_secs(16);
+        while session.latest_frame().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(session.latest_frame().is_some(), "{:?}", session.stats());
+    }
+}

@@ -53,7 +53,7 @@ enum GrabError {
 /// and closed at its first picture. `Ok(None)` when no picture came in time; `Err` when the
 /// stream can't be asked for at all (no password, no permission, auth refusal), so the rest isn't tried.
 fn grab_frame(
-    app: &vms_application::AppService,
+    app: &crate::backend::Backend,
     channel: &ChannelId,
     at: chrono::DateTime<Utc>,
     end: chrono::DateTime<Utc>,
@@ -64,7 +64,7 @@ fn grab_frame(
         .preview_stream(channel, range)
         .map_err(|_| GrabError::Aborted)?;
     let session = vms_media::LiveSession::start(
-        crate::tile::media_source(stream),
+        stream,
         vms_media::LiveConfig {
             max_width: 320,
             max_height: 180,
@@ -1412,6 +1412,7 @@ impl Root {
             .when(playing, |d| {
                 let rate = tile.rate();
                 let range = tile.playback;
+                let standalone = self.app.remote().is_none();
                 d.child(
                     div()
                         .flex_none()
@@ -1424,7 +1425,7 @@ impl Root {
                                 .flex_wrap()
                                 .items_center()
                                 .gap(px(8.))
-                                .child(
+                                .when(standalone, |d| d.child(
                                     icon_label_button(
                                         "playback-pause",
                                         if paused {
@@ -1441,7 +1442,7 @@ impl Root {
                                             cx.notify();
                                         },
                                     )),
-                                )
+                                ))
                                 .child(segmented().children(JUMPS.map(|(secs, text, tip)| {
                                     toggle(("jump", (secs + 60) as usize), text, false)
                                         .h(px(26.))
@@ -1467,7 +1468,7 @@ impl Root {
                                             })),
                                     )
                                 })
-                                .child(segmented().children(SPEEDS.map(|(speed, text)| {
+                                .when(standalone, |d| d.child(segmented().children(SPEEDS.map(|(speed, text)| {
                                     toggle(
                                         ("speed", (speed * 100.) as usize),
                                         text,
@@ -1481,7 +1482,7 @@ impl Root {
                                             cx.notify();
                                         },
                                     ))
-                                }))),
+                                })))),
                         )
                         .when(tile.rate_refused(), |d| {
                             d.child(field_warning(

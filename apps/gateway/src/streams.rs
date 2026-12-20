@@ -10,7 +10,9 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tiny_http::{Response, ResponseBox};
 use vms_application::AppService;
-use vms_domain::{Action, Channel, ChannelId, FailureKind, SessionState, StreamQuality, VmsError};
+use vms_domain::{
+    Action, Channel, ChannelId, FailureKind, SessionState, StreamQuality, TimeRange, VmsError,
+};
 use vms_media::{Frame, LiveConfig, LiveSession, MediaSource};
 
 use crate::api::{ApiError, content};
@@ -21,7 +23,9 @@ const FRAME_WAIT: Duration = Duration::from_secs(10);
 const FRAME_INTERVAL: Duration = Duration::from_millis(83);
 pub(super) const MAX_STREAMS: usize = 48;
 const MAX_VIEWERS: usize = 36;
+const MAX_PLAYBACK_VIEWERS: usize = 8;
 const BOUNDARY: &str = "uvmsframe";
+const MULTIPART: &str = "multipart/x-mixed-replace; boundary=uvmsframe";
 type Key = (ChannelId, StreamQuality);
 type Result<T> = std::result::Result<T, ApiError>;
 
@@ -29,6 +33,7 @@ type Result<T> = std::result::Result<T, ApiError>;
 pub(crate) struct Pool {
     entries: Mutex<HashMap<Key, Arc<Slot>>>,
     viewers: Arc<AtomicUsize>,
+    playback_viewers: Arc<AtomicUsize>,
 }
 
 pub(super) struct Slot {
@@ -289,7 +294,7 @@ impl Pool {
         quality: StreamQuality,
         single: bool,
     ) -> Result<ResponseBox> {
-        let viewer = Viewer::claim(&self.viewers)?;
+        let viewer = Viewer::claim(&self.viewers, MAX_VIEWERS)?;
         let key = (id, quality);
         let (slot, stream) = self.get(&session.app, &key)?;
         let mut reader = Mjpeg {
@@ -310,7 +315,75 @@ impl Pool {
         let length = single.then_some(reader.part.get_ref().len());
         Ok(content(
             Response::new(200.into(), Vec::new(), reader, length, None),
-            &format!("multipart/x-mixed-replace; boundary={BOUNDARY}"),
+            MULTIPART,
+        )
+        .boxed())
+    }
+
+    pub(crate) fn playback(
+        &self,
+        session: Arc<SessionInfo>,
+        id: ChannelId,
+        range: TimeRange,
+        preview: bool,
+    ) -> Result<ResponseBox> {
+        let viewer = Viewer::claim(&self.playback_viewers, MAX_PLAYBACK_VIEWERS)?;
+        let d = if preview {
+            session.app.preview_stream(&id, range)?
+        } else {
+            session.app.playback_stream(&id, range)?
+        };
+        let source = if d.uri.starts_with("https://") {
+            MediaSource::Uri(d.uri)
+        } else {
+            MediaSource::Rtsp {
+                uri: d.uri,
+                username: d.username,
+                password: d.password,
+                prefer_tcp: d.prefer_tcp,
+            }
+        };
+        let stream = Stream {
+            live: Some(LiveSession::start(
+                source,
+                LiveConfig {
+                    max_width: if preview { 320 } else { 1280 },
+                    max_height: if preview { 180 } else { 720 },
+                    max_fps: Some(12),
+                    end_on_eos: true,
+                    ..LiveConfig::default()
+                },
+            )),
+            encoded: Mutex::new(None),
+            started: Instant::now(),
+            requested_uri: None,
+            uri: String::new(),
+            using_main: true,
+            stopped: AtomicBool::new(false),
+        };
+        let frame = stream
+            .wait_for_jpeg(None, || {
+                session.fresh() && session.app.can_on_channel(&id, Action::ViewRecording)
+            })
+            .ok_or_else(no_frame)?;
+        let duration = (range.end - range.start)
+            .to_std()
+            .map_err(|_| ApiError::invalid("Invalid playback range."))?;
+        let part = multipart(&frame, preview);
+        let size = preview.then_some(part.len());
+        let reader = Playback {
+            stream,
+            session,
+            id,
+            previous: frame.received_at,
+            end: Instant::now() + duration.min(Duration::from_secs(3600)),
+            part: Cursor::new(part),
+            preview,
+            _viewer: viewer,
+        };
+        Ok(content(
+            Response::new(200.into(), Vec::new(), reader, size, None),
+            MULTIPART,
         )
         .boxed())
     }
@@ -403,10 +476,10 @@ impl Drop for Stream {
 struct Viewer(Arc<AtomicUsize>);
 
 impl Viewer {
-    fn claim(viewers: &Arc<AtomicUsize>) -> Result<Self> {
-        if viewers.fetch_add(1, Ordering::Relaxed) >= MAX_VIEWERS {
+    fn claim(viewers: &Arc<AtomicUsize>, limit: usize) -> Result<Self> {
+        if viewers.fetch_add(1, Ordering::Relaxed) >= limit {
             viewers.fetch_sub(1, Ordering::Relaxed);
-            return Err(ApiError::new(503, "Too many live viewers."));
+            return Err(ApiError::new(503, "Too many stream viewers."));
         }
         Ok(Self(viewers.clone()))
     }
@@ -444,17 +517,7 @@ impl Mjpeg {
             self.next_frame()
         });
         let Some(jpeg) = jpeg else { return false };
-        let mut part = format!(
-            "--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
-            jpeg.bytes.len()
-        )
-        .into_bytes();
-        part.extend_from_slice(&jpeg.bytes);
-        part.extend_from_slice(b"\r\n");
-        if self.single {
-            part.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
-        }
-        self.part = Cursor::new(part);
+        self.part = Cursor::new(multipart(&jpeg, self.single));
         self.previous = Some(jpeg.received_at);
         self.last_sent = Instant::now();
         *self.slot.touched.lock() = self.last_sent;
@@ -491,6 +554,57 @@ impl Read for Mjpeg {
             && (self.single || !self.next_part())
         {
             return Ok(0);
+        }
+        self.part.read(buf)
+    }
+}
+
+fn multipart(frame: &Jpeg, single: bool) -> Vec<u8> {
+    let mut part = format!(
+        "--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+        frame.bytes.len()
+    )
+    .into_bytes();
+    part.extend_from_slice(&frame.bytes);
+    part.extend_from_slice(b"\r\n");
+    if single {
+        part.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    }
+    part
+}
+
+struct Playback {
+    stream: Stream,
+    session: Arc<SessionInfo>,
+    id: ChannelId,
+    previous: Instant,
+    end: Instant,
+    part: Cursor<Vec<u8>>,
+    preview: bool,
+    _viewer: Viewer,
+}
+
+impl Read for Playback {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.part.position() as usize >= self.part.get_ref().len() {
+            if self.preview {
+                return Ok(0);
+            }
+            let Some(frame) = self.stream.wait_for_jpeg(Some(self.previous), || {
+                Instant::now() < self.end
+                    && self.session.fresh()
+                    && self
+                        .session
+                        .app
+                        .can_on_channel(&self.id, Action::ViewRecording)
+            }) else {
+                return Ok(0);
+            };
+            self.previous = frame.received_at;
+            self.part = Cursor::new(multipart(&frame, false));
         }
         self.part.read(buf)
     }

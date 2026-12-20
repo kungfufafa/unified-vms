@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use vms_application::{AppService, CredentialChange, ProbeResult, RtspStatus, normalize_timezone};
+use vms_application::{CredentialChange, ProbeResult, RtspStatus, normalize_timezone};
 use vms_domain::{
     Action, Channel, ChannelId, Device, DeviceId, DeviceKind, DeviceProblem, Site, SiteId, Vendor,
     VmsError, VmsResult, validate_host, validate_name,
@@ -678,7 +678,12 @@ fn footnote(vendor: Vendor) -> Option<Div> {
 /// A single camera carries its device's name (as adding it does): when the device is
 /// renamed and its camera still has the old name, the camera follows. Runs with the save,
 /// off the UI thread.
-fn rename_single_camera(app: &AppService, stored: &Device, saved: &Device, channels: &[Channel]) {
+fn rename_single_camera(
+    app: &crate::backend::Backend,
+    stored: &Device,
+    saved: &Device,
+    channels: &[Channel],
+) {
     let [camera] = channels else {
         return;
     };

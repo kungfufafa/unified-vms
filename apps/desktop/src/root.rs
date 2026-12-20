@@ -4,13 +4,13 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use vms_application::AppService;
 use vms_domain::{
     Action, CameraGroup, CapabilitySet, Channel, ChannelId, Device, DeviceId, DeviceProblem,
     GridSize, GroupId, RecordingSpan, SavedLayout, SessionState, Site, SiteId, TimeRange,
 };
 use vms_storage::AuditEvent;
 
+use crate::backend::Backend;
 use crate::device_rules::Refusals;
 use crate::dialog::Dialog;
 use crate::location_rules::{ActiveView, DrawerTab};
@@ -156,7 +156,7 @@ pub struct Perms {
 }
 
 pub struct Root {
-    pub app: Arc<AppService>,
+    pub app: Backend,
     pub screen: Screen,
     /// No account exists yet: the sign-in card creates the first administrator.
     pub bootstrap: bool,
@@ -283,8 +283,43 @@ pub fn input(
 }
 
 impl Root {
-    pub fn new(app: Arc<AppService>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(app: impl Into<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let app = app.into();
         let bootstrap = app.needs_bootstrap().unwrap_or(false);
+        if let Some(gateway) = app.remote().cloned() {
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    let Ok(active) = this.update_in(cx, |root, _, _| {
+                        root.screen == Screen::Main && !root.closing
+                    }) else {
+                        break;
+                    };
+                    if !active {
+                        continue;
+                    }
+                    let client = gateway.clone();
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { client.refresh() })
+                        .await;
+                    if this
+                        .update_in(cx, |root, _, cx| {
+                            if root.screen == Screen::Main {
+                                if matches!(result, Ok(true)) {
+                                    root.reload();
+                                }
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         // The frame timer: repaints while video changes, reopens tiles whose sub stream
         // wasn't found (stream lookups never start from a render), and marks devices whose
         // saved password video was refused.
@@ -432,6 +467,9 @@ impl Root {
             return;
         }
         self.closing = true;
+        if self.app.remote().is_some() {
+            self.app.logout();
+        }
         crate::telemetry::begin_shutdown();
         self.session_gen += 1;
         self.update.task_gen += 1;
@@ -472,23 +510,12 @@ impl Root {
     }
 
     pub fn reload(&mut self) {
-        let result = (|| {
-            let sites = self.app.sites()?;
-            let devices = self.app.devices(None)?;
-            let mut channels = HashMap::new();
-            let mut capabilities = HashMap::new();
-            for d in &devices {
-                channels.insert(d.id.clone(), self.app.channels(&d.id)?);
-                capabilities.insert(d.id.clone(), self.app.capabilities(&d.id)?);
-            }
-            Ok::<_, vms_domain::VmsError>((sites, devices, channels, capabilities))
-        })();
-        match result {
-            Ok((s, d, c, caps)) => {
-                self.sites = s;
-                self.devices = d;
-                self.channels = c;
-                self.capabilities = caps;
+        match self.app.catalog() {
+            Ok(catalog) => {
+                self.sites = catalog.sites;
+                self.devices = catalog.devices;
+                self.channels = catalog.channels;
+                self.capabilities = catalog.capabilities;
                 self.device_health
                     .retain(|id, _| self.devices.iter().any(|d| &d.id == id));
                 self.device_checks

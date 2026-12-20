@@ -1675,7 +1675,7 @@ impl Root {
                                             ),
                                         )
                                     })
-                                    .when(!compact_tile && t.session.is_some() && t.playback.is_none(), |bar| {
+                                    .when(!compact_tile && t.session.is_some() && t.playback.is_none() && self.app.remote().is_none(), |bar| {
                                         let on = self.audio_tile == Some(i);
                                         bar.child(
                                             video_button(

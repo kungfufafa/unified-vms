@@ -1,6 +1,6 @@
 //! Alarms as they happen: one thread per recorder keeps its alarm stream open, and a new
 //! alarm shows as a banner over the window and in the list on the Events page.
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -40,6 +40,7 @@ pub struct AlarmRow {
 enum Msg {
     Watch(DeviceId, AlarmWatch),
     Down(DeviceId, String),
+    GatewayAlarm(crate::gateway::Alarm),
 }
 
 /// The alarm watch of the signed-in user. Dropping it stops its threads.
@@ -126,7 +127,7 @@ pub fn note_alarm(rows: &mut VecDeque<AlarmRow>, new: AlarmRow, max: usize) -> b
 /// Watches one recorder until `stop`: a watch that fails is tried again after [`RETRY`].
 /// A password the recorder refused isn't sent again by those tries.
 fn watch_device(
-    app: Arc<vms_application::AppService>,
+    app: crate::backend::Backend,
     id: DeviceId,
     stop: Arc<AtomicBool>,
     tx: Sender<Msg>,
@@ -153,19 +154,78 @@ fn watch_device(
     }
 }
 
+fn watch_gateway(
+    gateway: Arc<crate::gateway::Gateway>,
+    devices: Vec<DeviceId>,
+    stop: Arc<AtomicBool>,
+    tx: Sender<Msg>,
+) {
+    let Ok(_watch) = gateway.alarm_watch.lock() else {
+        return;
+    };
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut seen = HashSet::new();
+    let mut enabled = false;
+    while !stop.load(Ordering::Relaxed) {
+        match gateway.alarms((!enabled).then_some(true)) {
+            Ok(status) => {
+                if status.watching && !enabled {
+                    for id in &devices {
+                        let _ = tx.send(Msg::Watch(id.clone(), AlarmWatch::Connected));
+                    }
+                }
+                enabled = status.watching;
+                let mut current = HashSet::new();
+                for event in status.events.into_iter().rev() {
+                    if !seen.contains(&event) {
+                        let _ = tx.send(Msg::GatewayAlarm(event.clone()));
+                    }
+                    current.insert(event);
+                }
+                seen = current;
+            }
+            Err(error) => {
+                for id in &devices {
+                    let _ = tx.send(Msg::Down(id.clone(), error.to_string()));
+                }
+                enabled = false;
+            }
+        }
+        for _ in 0..10 {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    let _ = gateway.alarms(Some(false));
+}
+
 impl Root {
     fn start_alarm_watchers(&mut self, devices: Vec<DeviceId>) {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
         self.alarms.watched = devices.len();
         self.alarms.watched_ids = devices.clone();
-        for id in devices {
-            let (app, stop, tx) = (self.app.clone(), stop.clone(), tx.clone());
+        if let Some(gateway) = self.app.remote().cloned() {
+            let (stop, tx) = (stop.clone(), tx.clone());
             let spawned = std::thread::Builder::new()
-                .name("alarm-watch".into())
-                .spawn(move || watch_device(app, id, stop, tx));
+                .name("gateway-alarms".into())
+                .spawn(move || watch_gateway(gateway, devices, stop, tx));
             if spawned.is_err() {
-                self.alarms.watched = self.alarms.watched.saturating_sub(1);
+                self.alarms.watched = 0;
+            }
+        } else {
+            for id in devices {
+                let (app, stop, tx) = (self.app.clone(), stop.clone(), tx.clone());
+                let spawned = std::thread::Builder::new()
+                    .name("alarm-watch".into())
+                    .spawn(move || watch_device(app, id, stop, tx));
+                if spawned.is_err() {
+                    self.alarms.watched = self.alarms.watched.saturating_sub(1);
+                }
             }
         }
         self.alarms.stop = Some(stop);
@@ -218,7 +278,7 @@ impl Root {
         let eligible: Vec<DeviceId> = self
             .devices
             .iter()
-            .filter(|d| alarms_supported(d.vendor))
+            .filter(|d| self.alarm_device(d))
             .map(|d| d.id.clone())
             .collect();
         if eligible.is_empty() {
@@ -240,18 +300,26 @@ impl Root {
         let devices: Vec<DeviceId> = self
             .devices
             .iter()
-            .filter(|d| alarms_supported(d.vendor))
+            .filter(|d| self.alarm_device(d))
             .map(|d| d.id.clone())
             .collect();
         if devices.is_empty() {
-            self.set_status(
-                "No Hikvision or Dahua device on the local network to watch",
-                true,
-            );
+            self.set_status("No Hikvision or Dahua device available to watch", true);
             return cx.notify();
         }
         self.start_alarm_watchers(devices);
         cx.notify();
+    }
+
+    fn alarm_device(&self, device: &vms_domain::Device) -> bool {
+        alarms_supported(device.vendor)
+            && (self.app.remote().is_none()
+                || self.channels.get(&device.id).is_some_and(|channels| {
+                    channels.iter().any(|channel| {
+                        self.app
+                            .can_on_channel(&channel.id, vms_domain::Action::ViewLive)
+                    })
+                }))
     }
 
     /// Takes in what the watching threads reported and retires expired alarm toasts.
@@ -268,39 +336,26 @@ impl Root {
         for msg in msgs {
             changed = true;
             match msg {
+                Msg::GatewayAlarm(event) => {
+                    let Some(kind) = [
+                        AlarmKind::Motion,
+                        AlarmKind::LineCrossing,
+                        AlarmKind::Intrusion,
+                        AlarmKind::AlarmInput,
+                        AlarmKind::Tamper,
+                        AlarmKind::VideoLoss,
+                    ]
+                    .into_iter()
+                    .find(|kind| kind.label() == event.kind) else {
+                        continue;
+                    };
+                    self.push_alarm(event.channel_id, kind, event.received_at);
+                }
                 Msg::Watch(device, AlarmWatch::Connected) => {
                     self.alarms.down.retain(|(id, ..)| *id != device);
                 }
                 Msg::Watch(_, AlarmWatch::Alarm(channel, kind)) => {
-                    let Some(ch) = self.find_channel(&channel) else {
-                        continue;
-                    };
-                    let device = self
-                        .devices
-                        .iter()
-                        .find(|d| d.id == ch.device_id)
-                        .map(|d| d.name.clone())
-                        .unwrap_or_default();
-                    let now = Utc::now();
-                    let row = AlarmRow {
-                        channel,
-                        camera: ch.name.clone(),
-                        device,
-                        kind,
-                        first: now,
-                        last: now,
-                    };
-                    if note_alarm(&mut self.alarms.rows, row.clone(), MAX_ALARMS) {
-                        if self.page != Page::Events {
-                            self.alarms.unseen += 1;
-                        }
-                        push_alarm_toast(
-                            &mut self.alarms.toasts,
-                            row,
-                            Instant::now() + TOAST_TIME,
-                            MAX_TOASTS,
-                        );
-                    }
+                    self.push_alarm(channel, kind, Utc::now());
                 }
                 Msg::Down(device, why) => {
                     let name = self
@@ -316,6 +371,37 @@ impl Root {
         }
         if changed {
             cx.notify();
+        }
+    }
+
+    fn push_alarm(&mut self, channel: ChannelId, kind: AlarmKind, at: DateTime<Utc>) {
+        let Some(ch) = self.find_channel(&channel) else {
+            return;
+        };
+        let device = self
+            .devices
+            .iter()
+            .find(|d| d.id == ch.device_id)
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        let row = AlarmRow {
+            channel,
+            camera: ch.name,
+            device,
+            kind,
+            first: at,
+            last: at,
+        };
+        if note_alarm(&mut self.alarms.rows, row.clone(), MAX_ALARMS) {
+            if self.page != Page::Events {
+                self.alarms.unseen += 1;
+            }
+            push_alarm_toast(
+                &mut self.alarms.toasts,
+                row,
+                Instant::now() + TOAST_TIME,
+                MAX_TOASTS,
+            );
         }
     }
 

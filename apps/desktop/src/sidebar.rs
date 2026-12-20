@@ -1,6 +1,6 @@
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use vms_application::{AppService, ProbeResult};
+use vms_application::ProbeResult;
 use vms_domain::{Channel, Device, DeviceId, DeviceProblem, GridSize, Vendor, VmsResult};
 use vms_media::AuthRefusal;
 
@@ -20,7 +20,7 @@ const SHORT_WINDOW_HEIGHT: f32 = 440.;
 /// was refused for, to count it. Talks to the device and the password store: call it off the
 /// UI thread.
 pub fn probe_counting_refusal(
-    app: &AppService,
+    app: &crate::backend::Backend,
     id: &DeviceId,
 ) -> (VmsResult<ProbeResult>, Option<String>) {
     let result = app.probe_device(id);

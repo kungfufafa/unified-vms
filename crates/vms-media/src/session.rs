@@ -560,11 +560,6 @@ fn build_pipeline(
     let pipeline = gst::Pipeline::new();
     let convert = make("videoconvert")?;
     let scale = make("videoscale")?;
-    let rate = make("videorate")?;
-    if let Some(fps) = cfg.max_fps {
-        rate.set_property("max-rate", fps as i32);
-        rate.set_property("drop-only", true);
-    }
     let caps = gst::Caps::builder("video/x-raw")
         .field("format", "BGRA")
         .field("width", gst::IntRange::new(1, cfg.max_width.max(1) as i32))
@@ -581,10 +576,20 @@ fn build_pipeline(
         .sync(false)
         .build();
     pipeline
-        .add_many([&convert, &rate, &scale, sink.upcast_ref()])
+        .add_many([&convert, &scale, sink.upcast_ref()])
         .map_err(|e| e.to_string())?;
-    gst::Element::link_many([&convert, &rate, &scale, sink.upcast_ref()])
-        .map_err(|e| e.to_string())?;
+    if matches!(source, MediaSource::GatewayMjpeg { .. }) {
+        convert.link(&scale).map_err(|e| e.to_string())?;
+    } else {
+        let rate = make("videorate")?;
+        if let Some(fps) = cfg.max_fps {
+            rate.set_property("max-rate", fps as i32);
+            rate.set_property("drop-only", true);
+        }
+        pipeline.add(&rate).map_err(|e| e.to_string())?;
+        gst::Element::link_many([&convert, &rate, &scale]).map_err(|e| e.to_string())?;
+    }
+    scale.link(&sink).map_err(|e| e.to_string())?;
 
     match source {
         MediaSource::TestPattern { pattern } => {
@@ -593,6 +598,33 @@ fn build_pipeline(
             src.set_property_from_str("pattern", pattern);
             pipeline.add(&src).map_err(|e| e.to_string())?;
             src.link(&convert).map_err(|e| e.to_string())?;
+        }
+        MediaSource::GatewayMjpeg { uri, cookie } => {
+            let src = make("souphttpsrc")?;
+            src.set_property("location", uri);
+            src.set_property("automatic-redirect", false);
+            src.set_property("do-timestamp", true);
+            src.set_property(
+                "cookies",
+                gst::glib::StrV::from(vec![cookie.expose().to_owned()]),
+            );
+            let demux = make("multipartdemux")?;
+            demux.set_property("single-stream", true);
+            let jpeg = make("jpegdec")?;
+            pipeline
+                .add_many([&src, &demux, &jpeg])
+                .map_err(|e| e.to_string())?;
+            src.link(&demux).map_err(|e| e.to_string())?;
+            jpeg.link(&convert).map_err(|e| e.to_string())?;
+            let jpeg = jpeg.downgrade();
+            demux.connect_pad_added(move |_, pad| {
+                if let Some(jpeg) = jpeg.upgrade()
+                    && let Some(sink) = jpeg.static_pad("sink")
+                    && !sink.is_linked()
+                {
+                    let _ = pad.link(&sink);
+                }
+            });
         }
         MediaSource::Rtsp { uri, .. } | MediaSource::Uri(uri) => {
             let decode = make("uridecodebin")?;

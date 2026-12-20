@@ -66,6 +66,31 @@ The React frontend is embedded in the gateway binary, so building the Rust works
 require Node.js. After editing `apps/gateway/web`, run `npm ci && npm run build` there and commit
 the generated `apps/gateway/assets/{index.html,app.js,app.css}` alongside the source.
 
+### Connect the GPUI desktop app
+
+The desktop defaults to standalone mode. To use a gateway instead, launch it with the
+gateway's origin and sign in with a **server** account:
+
+```sh
+UVMS_GATEWAY_URL=https://vms.example.internal cargo run -p unified-vms
+```
+
+In PowerShell, set `$env:UVMS_GATEWAY_URL = 'https://vms.example.internal'` before launching.
+For a same-computer trial, `http://127.0.0.1:8080` is also accepted. Other hosts require HTTPS
+with a trusted certificate. Unset the variable and restart to return to standalone mode.
+
+Web (including mobile browsers) and remote desktop share the gateway catalog and permissions.
+Desktop can view the server's sites, devices and channels, watch live video and alarms, control
+PTZ, take snapshots, and search and play recordings where the account and device support it.
+Video travels through the gateway (MJPEG, without audio); the desktop does not need direct access
+to the cameras or their passwords. Remote desktop does not administer the catalog, users or
+workstation, or offer two-way talk, MP4 export, or saved layouts. Permissions grant access to
+supported operations, not identical feature sets on every client. Use the gateway web app for
+its supported administration and export controls, or standalone desktop for local operations.
+Gateway playback runs at normal speed for up to one hour per request; jump or select another
+point on the timeline to start a new playback request. Live and playback need the GStreamer
+`souphttpsrc`, `multipartdemux`, and `jpegdec` elements.
+
 ## Quick start with a real device
 1. Start Unified VMS and create the first account with **Create administrator**. It becomes the
    system owner. To bring the setup from another computer, choose "Moving from another computer?

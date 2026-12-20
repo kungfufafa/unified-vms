@@ -54,8 +54,14 @@ pub enum MediaSource {
     },
     /// Any URI GStreamer can open (e.g. `file:///` for exported clips).
     Uri(String),
+    GatewayMjpeg {
+        uri: String,
+        cookie: SecretString,
+    },
     /// Synthetic `videotestsrc` source for tests, benchmarks and demo mode.
-    TestPattern { pattern: String },
+    TestPattern {
+        pattern: String,
+    },
 }
 
 impl fmt::Debug for MediaSource {
@@ -76,6 +82,10 @@ impl fmt::Debug for MediaSource {
                 .debug_tuple("Uri")
                 .field(&vms_security::redact_uri(u))
                 .finish(),
+            Self::GatewayMjpeg { uri, .. } => f
+                .debug_struct("GatewayMjpeg")
+                .field("uri", &vms_security::redact_uri(uri))
+                .finish_non_exhaustive(),
             Self::TestPattern { pattern } => f
                 .debug_struct("TestPattern")
                 .field("pattern", pattern)

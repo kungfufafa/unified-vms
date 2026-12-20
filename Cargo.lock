@@ -7346,6 +7346,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-segmentation",
+ "unified-vms-gateway",
  "ureq",
  "vms-application",
  "vms-domain",
