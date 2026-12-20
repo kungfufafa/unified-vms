@@ -319,6 +319,7 @@ jobs:
         shell: pwsh
         run: |
           $stage = Get-ChildItem dist -Directory | Select-Object -First 1
+          $python = (Get-Command python -CommandType Application -ErrorAction Stop).Source
           $env:PATH = "$($stage.FullName)\bin;C:\Windows\System32;C:\Windows"
           Remove-Item Env:GSTREAMER_1_0_ROOT_MSVC_X86_64
           $env:GST_PLUGIN_SYSTEM_PATH_1_0 = "$($stage.FullName)\lib\gstreamer-1.0"
@@ -329,7 +330,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "bundled GStreamer is missing $e" }
           }
           $env:GIO_MODULE_DIR = "$($stage.FullName)\lib\gio\modules"
-          python scripts/smoke-gateway-https.py "$($stage.FullName)\bin\gst-launch-1.0.exe" "C:\Program Files\Git\usr\bin\openssl.exe"
+          & $python scripts/smoke-gateway-https.py "$($stage.FullName)\bin\gst-launch-1.0.exe" "C:\Program Files\Git\usr\bin\openssl.exe"
           if ($LASTEXITCODE -ne 0) { throw "bundled GStreamer HTTPS smoke test failed" }
           $setup = Get-ChildItem dist -Filter '*-windows-x86_64-setup.exe' | Select-Object -First 1
           if (-not $setup) { throw 'Windows installer *-setup.exe missing from dist' }
