@@ -56,17 +56,7 @@ impl Root {
             _ => {}
         }
 
-        let (cams, ok_devs, total_devs, issues) = self.fleet_counts();
-        let pulse_text = crate::fleet::format_pulse_summary(cams, ok_devs, total_devs, issues);
-        let pulse_dot = if issues > 0 {
-            colors().danger
-        } else if total_devs > 0 && ok_devs == total_devs {
-            colors().ok
-        } else if ok_devs > 0 {
-            colors().warn
-        } else {
-            colors().muted
-        };
+        let (pulse_text, pulse_dot, issues) = self.fleet_pulse();
 
         let rail_btn = |id: &'static str,
                         path: &'static str,
