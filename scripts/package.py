@@ -28,6 +28,7 @@ WINDOWS_PLUGINS = [
     "libav", "nvcodec", "openh264", "pbtypes", "playback", "rtp", "rtpmanager", "rtsp",
     "tcp", "typefindfunctions", "udp", "videoconvertscale", "videofilter", "videoparsersbad",
     "videorate",
+    "soup", "multipart", "jpeg",
     # Sound in live view and talking to a device (G.711 both ways).
     "audioconvert", "audioresample", "alaw", "mulaw", "wasapi2",
 ]
