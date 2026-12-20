@@ -535,7 +535,7 @@ impl Gateway {
             ..old.clone()
         };
         let old_channels = app.channels(id)?;
-        let channels = app.update_device(&updated, credential, None)?;
+        let channels = app.update_device_with_address_check(&updated, credential)?;
         let stored = find()?.ok_or_else(|| VmsError::not_found("device", id))?;
         if credential_changed
             || old.site_id != stored.site_id

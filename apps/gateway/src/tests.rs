@@ -285,6 +285,83 @@ fn catalog_edits_and_removals_are_scoped_and_validate_existing_records() {
 }
 
 #[test]
+fn device_address_edit_refreshes_capabilities_and_keeps_them_if_unreachable() {
+    use vms_domain::{CapabilityKind, CapabilityRecord, CapabilitySet, CapabilityStatus};
+
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let channel = f.add_channel(Vendor::Hikvision);
+    let mut db = Database::open(f.data_dir.join("vms.sqlite3")).unwrap();
+    let device = db.device(&channel.device_id).unwrap();
+    db.replace_capabilities(
+        &device.id,
+        &CapabilitySet::new(vec![CapabilityRecord::new(
+            CapabilityKind::Ptz,
+            CapabilityStatus::Supported,
+            "fixture",
+            chrono::Utc::now(),
+        )]),
+    )
+    .unwrap();
+    let ptz = || body(f.get("/api/channels", cookie), 200)[0]["capabilities"]["ptz"].clone();
+    let edit = |port| {
+        f.put(
+            &format!("/api/devices/{}", device.id),
+            json!({
+                "site_id": device.site_id,
+                "name": device.name,
+                "host": device.host,
+                "http_port": port,
+                "https": false,
+                "username": "camera-user",
+                "password": "fixture-password",
+            }),
+            cookie,
+        )
+    };
+    let recorder = Server::http("127.0.0.1:0").unwrap();
+    let port = recorder.server_addr().to_ip().unwrap().port();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    assert_eq!(ptz(), true);
+    assert_eq!(edit(closed_port).status(), 200);
+    assert_eq!(ptz(), true);
+
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            for (path, status, xml) in [
+                (
+                    "/ISAPI/System/deviceInfo",
+                    200,
+                    "<DeviceInfo><deviceType>NVR</deviceType></DeviceInfo>",
+                ),
+                (
+                    "/ISAPI/ContentMgmt/InputProxy/channels",
+                    200,
+                    "<InputProxyChannelList/>",
+                ),
+                ("/ISAPI/System/time", 404, ""),
+                ("/ISAPI/ContentMgmt/record/tracks", 404, ""),
+                ("/ISAPI/PTZCtrl/channels", 404, ""),
+            ] {
+                let request = recorder
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("did not receive {path}"));
+                assert_eq!(request.url(), path);
+                let response = tiny_http::Response::from_string(xml).with_status_code(status);
+                request.respond(response).unwrap();
+            }
+        });
+        assert_eq!(edit(port).status(), 200);
+        worker.join().unwrap();
+        assert_eq!(ptz(), false);
+    });
+}
+
+#[test]
 fn alarm_watch_reconnects_to_the_edited_device_address() {
     check_alarm_watch_edit("endpoint");
 }
@@ -302,22 +379,37 @@ fn alarm_watch_reconnects_when_the_channel_list_changes() {
 fn check_alarm_watch_edit(change: &str) {
     let original = Server::http("127.0.0.1:0").unwrap();
     let target = Server::http("127.0.0.1:0").unwrap();
-    let original_port = original.server_addr().to_ip().unwrap().port();
-    let target_port = target.server_addr().to_ip().unwrap().port();
     let f = Fixture::new();
     let login = f.bootstrap();
     let cookie = session(&login);
     let channel = f.add_channel(Vendor::Hikvision);
     let db = Database::open(f.data_dir.join("vms.sqlite3")).unwrap();
     let device = db.device(&channel.device_id).unwrap();
-    let edit = |port, video_port| {
-        f.put(
-        &format!("/api/devices/{}", device.id),
-        json!({"site_id":device.site_id, "name":device.name, "host":device.host, "http_port":port, "rtsp_port":video_port, "https":false, "username":"camera-user", "password":"fixture-password"}),
-        cookie,
-    )
+    let edit = |server: &Server, video_port| {
+        let port = server.server_addr().to_ip().unwrap().port();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let probe = server
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(probe.url(), "/ISAPI/System/deviceInfo");
+                probe.respond(tiny_http::Response::empty(404)).unwrap();
+            });
+            let payload = json!({
+                "site_id": device.site_id,
+                "name": device.name,
+                "host": device.host,
+                "http_port": port,
+                "rtsp_port": video_port,
+                "https": false,
+                "username": "camera-user",
+                "password": "fixture-password",
+            });
+            f.put(&format!("/api/devices/{}", device.id), payload, cookie)
+        })
     };
-    assert_eq!(edit(original_port, 554).status(), 200);
+    assert_eq!(edit(&original, 554).status(), 200);
     assert_eq!(
         f.post("/api/alarms/watch", json!({"enabled":true}), cookie)
             .status(),
@@ -343,9 +435,9 @@ fn check_alarm_watch_edit(change: &str) {
         .recv_timeout(Duration::from_secs(3))
         .unwrap()
         .unwrap();
-    assert_eq!(edit(original_port, 8554).status(), 200);
+    assert_eq!(edit(&original, 8554).status(), 200);
     if change == "endpoint" {
-        assert_eq!(edit(target_port, 8554).status(), 200);
+        assert_eq!(edit(&target, 8554).status(), 200);
     } else if change == "channels" {
         db.upsert_channel(&Channel::new(device.id.clone(), 2, "New camera").unwrap())
             .unwrap();

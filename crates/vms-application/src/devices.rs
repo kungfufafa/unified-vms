@@ -539,6 +539,26 @@ impl AppService {
         credential: CredentialChange,
         probe: Option<&ProbeResult>,
     ) -> VmsResult<Vec<Channel>> {
+        self.update_device_inner(device, credential, probe, false)
+    }
+
+    /// Edits a device, checking a new address before saving and keeping the last known
+    /// capabilities if that check fails.
+    pub fn update_device_with_address_check(
+        &self,
+        device: &Device,
+        credential: CredentialChange,
+    ) -> VmsResult<Vec<Channel>> {
+        self.update_device_inner(device, credential, None, true)
+    }
+
+    fn update_device_inner(
+        &self,
+        device: &Device,
+        credential: CredentialChange,
+        probe: Option<&ProbeResult>,
+        check_address: bool,
+    ) -> VmsResult<Vec<Channel>> {
         let _passwords = self.device_passwords.lock();
         let found = self.db.lock().device(&device.id);
         let (user, stored) = self.managed(found, |d| d.site_id.clone())?;
@@ -575,6 +595,12 @@ impl AppService {
         if let Some(name) = duplicate {
             return Err(already_added(&name));
         }
+        let checked = (moved && check_address).then(|| match &credential {
+            CredentialChange::Replace(new) => self.probe_draft(&updated, Some(new), Some(&stored)),
+            CredentialChange::Keep => self.probe_draft(&updated, None, Some(&stored)),
+            CredentialChange::Remove => self.probe_draft(&updated, None, None),
+        });
+        let probe = probe.or_else(|| checked.as_ref().and_then(|result| result.as_ref().ok()));
         // The new password goes in first; the old one is kept to put it back on failure.
         let previous = match &credential {
             CredentialChange::Replace(new) => {
@@ -608,7 +634,7 @@ impl AppService {
             match probe {
                 Some(probe) => Self::apply_probe(db, &row.id, &row, probe),
                 None => {
-                    if moved {
+                    if moved && !check_address {
                         db.replace_capabilities_in(&row.id, &CapabilitySet::default())?;
                     }
                     db.channels(&row.id)
@@ -653,6 +679,11 @@ impl AppService {
             }
         } else if probe.is_some() {
             lift_rejections(&updated);
+        }
+        if let (Some(Err(error)), CredentialChange::Replace(new)) = (&checked, &credential)
+            && refused_sign_in(error)
+        {
+            note_refused(&updated, new);
         }
         let detail = format!(
             "host={}->{} http_port={}->{} rtsp_port={}->{} https={}->{} credential={}",
