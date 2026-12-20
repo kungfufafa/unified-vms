@@ -880,7 +880,10 @@ fn same_alarm_input(a: &Device, channels: &[Channel], b: &Device, current: &[Cha
         && a.http_port == b.http_port
         && a.https == b.https
         && a.credential_ref == b.credential_ref
-        && channels == current
+        && channels
+            .iter()
+            .map(|channel| (&channel.id, channel.index))
+            .eq(current.iter().map(|channel| (&channel.id, channel.index)))
 }
 
 /// After a connection check passed, live view, playback, export and recording searches may
@@ -1050,6 +1053,17 @@ mod tests {
         let mut edited = device.clone();
         edited.rtsp_port = 8554;
         assert!(same_alarm_input(&device, &channels, &edited, &channels));
+    }
+
+    #[test]
+    fn alarm_input_ignores_camera_labels_and_video_paths() {
+        let site = Site::new("Lab", "UTC").unwrap();
+        let device = Device::new(site.id, "Recorder", Vendor::Hikvision, "127.0.0.1");
+        let channel = Channel::new(device.id.clone(), 1, "Lobby").unwrap();
+        let mut edited = channel.clone();
+        edited.name = "Entrance".into();
+        edited.live_path_override = Some("/video".into());
+        assert!(same_alarm_input(&device, &[channel], &device, &[edited]));
     }
 
     #[test]

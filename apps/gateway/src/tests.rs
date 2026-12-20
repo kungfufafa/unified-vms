@@ -351,6 +351,9 @@ fn check_alarm_watch_edit(change: &str) {
             .unwrap();
     }
     if change == "video" {
+        let mut renamed = channel.clone();
+        renamed.name = "Renamed camera".into();
+        db.upsert_channel(&renamed).unwrap();
         let (finish, hold) = std::sync::mpsc::channel();
         let response = thread::spawn(move || {
             use std::io::Write;
