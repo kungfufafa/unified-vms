@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use ureq::http::{Response, Uri};
+use ureq::tls::{RootCerts, TlsConfig};
 use vms_application::{SecretString, Session};
 use vms_domain::*;
 use vms_media::MediaSource;
@@ -75,6 +76,11 @@ impl Gateway {
             return Err(invalid_address());
         }
         let mut config = ureq::Agent::config_builder()
+            .tls_config(
+                TlsConfig::builder()
+                    .root_certs(RootCerts::PlatformVerifier)
+                    .build(),
+            )
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(25)));
