@@ -644,11 +644,11 @@ mod tests {
     fn a_full_desktop_grid_can_play_even_with_active_previews() {
         let pool = Pool::default();
         let previews: Vec<_> = (0..MAX_PREVIEW_VIEWERS)
-            .map(|_| pool.claim_playback(true).unwrap())
+            .map(|_| pool.claim_playback(true).ok().unwrap())
             .collect();
         assert!(pool.claim_playback(true).is_err());
         let mut tiles: Vec<_> = (0..vms_domain::GridSize::Sixteen.cells())
-            .map(|_| pool.claim_playback(false).unwrap())
+            .map(|_| pool.claim_playback(false).ok().unwrap())
             .collect();
         assert!(pool.claim_playback(false).is_err());
         tiles.pop();
