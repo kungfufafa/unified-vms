@@ -1,0 +1,33 @@
+[package]
+name = "unified-vms-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vms-domain.workspace = true
+vms-application.workspace = true
+vms-media.workspace = true
+vms-storage.workspace = true
+vms-security.workspace = true
+vms-vendors.workspace = true
+tiny_http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+hex.workspace = true
+image = { workspace = true, features = ["jpeg", "png"] }
+
+[dev-dependencies]
+ureq.workspace = true
+vms-simulator = { path = "../../tools/vms-simulator" }
+
+[lints]
+workspace = true

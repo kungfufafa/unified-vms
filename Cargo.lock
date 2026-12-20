@@ -7357,6 +7357,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "unified-vms-gateway"
+version = "0.1.7"
+dependencies = [
+ "chrono",
+ "hex",
+ "image",
+ "parking_lot",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "tiny_http",
+ "tracing",
+ "tracing-subscriber",
+ "ureq",
+ "uuid",
+ "vms-application",
+ "vms-domain",
+ "vms-media",
+ "vms-security",
+ "vms-simulator",
+ "vms-storage",
+ "vms-vendors",
+]
+
+[[package]]
 name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

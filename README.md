@@ -13,6 +13,7 @@ devices yet.
 ## Layout
 ```
 apps/desktop            GPUI client (binary `unified-vms`)
+apps/gateway            Browser and mobile client (binary `unified-vms-gateway`)
 crates/vms-domain       canonical model, invariants, RBAC, errors and device problems
 crates/vms-application  use cases: auth, RBAC, audit, device test/add/edit, live, recordings, setup file
 crates/vms-vendors      Hikvision ISAPI, Dahua CGI, EZVIZ and generic RTSP adapters, Digest HTTP client, RTSP check
@@ -28,6 +29,36 @@ tools/vms-simulator     test fixture: RTSP server with synthetic cameras and a m
 Prebuilt Windows, macOS and Linux packages are on the [Releases](https://github.com/kungfufafa/unified-vms/releases)
 page; setup steps per platform are in [`docs/INSTALL.md`](docs/INSTALL.md). Maintainers publish a release by
 pushing a `v*` tag, which runs `.github/workflows/release.yml`.
+
+## Web & Mobile Gateway
+
+Start the gateway on a computer that can reach your cameras, with the same GStreamer
+prerequisites as the desktop app:
+
+```sh
+cargo run -p unified-vms-gateway -- --listen 0.0.0.0:8080
+```
+
+Open `http://<gateway-computer-LAN-IP>:8080` on a phone or laptop on the same network. On
+the first run, create the administrator, then a site, and add devices. Use the live wall to
+filter cameras, take snapshots, and use PTZ or search recordings where the device supports them.
+Local and serial connections use the existing vendor adapters: Imou uses the device serial
+and safety code; a compatible LAN camera can also be added with its Generic RTSP path.
+Hikvision and EZVIZ serial connections require the corresponding vendor API domain and token.
+The 3×3 wall refreshes short live previews rather than keeping nine MJPEG connections open, so
+the browser always has connections available for controls.
+
+Use plain HTTP only on a trusted LAN: passwords, sessions and camera video are not encrypted.
+For ongoing access, initialize the first account on loopback before exposing the gateway, and use
+an HTTPS reverse proxy that preserves the Host header, does not buffer MJPEG, and forwards to the
+loopback gateway started with `--secure-cookies`. A browser can install the web app over HTTPS
+where supported. Do not expose the HTTP listener to the public internet.
+
+Without `--listen` (or `VMS_GATEWAY_LISTEN`), the gateway only listens on `127.0.0.1:8080`.
+It uses the normal Unified VMS data directory and platform password store unless overridden by
+`--data-dir` or `VMS_DATA_DIR`. For a trial without a persistent password store, use a
+separate data directory and add `--ephemeral-secrets`: the catalog persists, but saved device
+credentials are lost on restart.
 
 ## Quick start with a real device
 1. Start Unified VMS and create the first account with **Create administrator**. It becomes the

@@ -67,9 +67,9 @@ const SETTING_AUTO_LOGIN: &str = "auth.auto_login";
 pub const MAX_EXPORT: chrono::Duration = chrono::Duration::hours(1);
 
 pub struct AppService {
-    db: Mutex<Database>,
+    db: Arc<Mutex<Database>>,
     secrets: Arc<dyn SecretStore>,
-    http: HttpClient,
+    http: Arc<HttpClient>,
     session: RwLock<Option<Session>>,
     /// When the session's account and grants were last re-read; `None` forces a re-read.
     session_checked: Mutex<Option<Instant>>,
@@ -78,7 +78,7 @@ pub struct AppService {
     /// through the database write to putting a password back or deleting it. So none of
     /// them puts back or deletes a password another one just saved, and imports run one at
     /// a time.
-    device_passwords: Mutex<()>,
+    device_passwords: Arc<Mutex<()>>,
 }
 
 /// How long a sign-in may run on cached grants before revocations are picked up.
@@ -92,12 +92,24 @@ const SESSION_REFRESH: Duration = if cfg!(test) {
 impl AppService {
     pub fn new(db: Database, secrets: Arc<dyn SecretStore>) -> Self {
         Self {
-            db: Mutex::new(db),
+            db: Arc::new(Mutex::new(db)),
             secrets,
-            http: HttpClient::new(vms_vendors::DEFAULT_HTTP_TIMEOUT),
+            http: Arc::new(HttpClient::new(vms_vendors::DEFAULT_HTTP_TIMEOUT)),
             session: RwLock::new(None),
             session_checked: Mutex::new(None),
-            device_passwords: Mutex::new(()),
+            device_passwords: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Share the catalog and device resources, but start with no signed-in user.
+    pub fn isolated_session(&self) -> Self {
+        Self {
+            db: Arc::clone(&self.db),
+            secrets: Arc::clone(&self.secrets),
+            http: Arc::clone(&self.http),
+            session: RwLock::new(None),
+            session_checked: Mutex::new(None),
+            device_passwords: Arc::clone(&self.device_passwords),
         }
     }
 

@@ -1,0 +1,509 @@
+use std::io::Read;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use tiny_http::{Header, Method, Request, Response, ResponseBox, StatusCode};
+use vms_domain::*;
+use vms_vendors::{ProbeResult, ProbedChannel};
+
+use crate::{Gateway, auth, web};
+
+pub(crate) struct ApiError(u16, String);
+type Result<T> = std::result::Result<T, ApiError>;
+
+impl ApiError {
+    pub(crate) fn new(status: u16, message: impl Into<String>) -> Self {
+        Self(status, message.into())
+    }
+
+    fn invalid(message: &'static str) -> Self {
+        Self::new(400, message)
+    }
+
+    pub(crate) fn response(self) -> ResponseBox {
+        json_response(self.0, json!({ "error": self.1 }))
+    }
+}
+
+impl From<VmsError> for ApiError {
+    fn from(error: VmsError) -> Self {
+        let status = match &error {
+            VmsError::Unauthenticated => 401,
+            VmsError::PermissionDenied { .. } => 403,
+            VmsError::NotFound { .. } | VmsError::RecordingGap { .. } => 404,
+            VmsError::Validation(_) | VmsError::UnsupportedCapability { .. } => 400,
+            VmsError::ResourceLimit(_) => 503,
+            VmsError::Timeout(_) => 504,
+            VmsError::Storage(_) | VmsError::SecretStore(_) | VmsError::Internal(_) => 500,
+            _ => 502,
+        };
+        let detail = if status == 500 {
+            tracing::warn!(error = %vms_security::redact_text(&error.to_string()), "gateway operation failed");
+            "Gateway operation failed; check the server log.".into()
+        } else {
+            vms_security::redact_text(&error.to_string())
+        };
+        Self(status, detail)
+    }
+}
+
+pub(crate) fn with_header<R: Read>(response: Response<R>, name: &str, value: &str) -> Response<R> {
+    match Header::from_bytes(name, value) {
+        Ok(header) => response.with_header(header),
+        Err(_) => response,
+    }
+}
+
+pub(crate) fn content<R: Read>(response: Response<R>, mime: &str) -> Response<R> {
+    let response = with_header(response, "Content-Type", mime);
+    let response = with_header(response, "Cache-Control", "no-store");
+    with_header(response, "X-Content-Type-Options", "nosniff")
+}
+
+fn json_response(status: u16, body: impl Serialize) -> ResponseBox {
+    let data = serde_json::to_vec(&body).unwrap_or_else(|_| b"null".to_vec());
+    content(
+        Response::from_data(data).with_status_code(StatusCode(status)),
+        "application/json",
+    )
+    .boxed()
+}
+
+fn json_body<T: DeserializeOwned>(request: &mut Request) -> Result<T> {
+    let mime = auth::header(request, "Content-Type").unwrap_or("");
+    if !mime
+        .split(';')
+        .next()
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+    {
+        return Err(ApiError::new(415, "Expected application/json."));
+    }
+    const MAX_BODY: u64 = 16 * 1024;
+    let mut bytes = Vec::new();
+    request
+        .as_reader()
+        .take(MAX_BODY + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ApiError::invalid("Could not read request body."))?;
+    if bytes.len() as u64 > MAX_BODY {
+        return Err(ApiError::new(413, "Request body is too large."));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| ApiError::invalid("Invalid JSON request body."))
+}
+
+fn same_origin(request: &Request) -> bool {
+    if auth::header(request, "Sec-Fetch-Site") == Some("cross-site") {
+        return false;
+    }
+    auth::header(request, "Origin").is_none_or(|origin| {
+        let host = auth::header(request, "Host");
+        origin
+            .strip_prefix("https://")
+            .or_else(|| origin.strip_prefix("http://"))
+            .is_some_and(|origin_host| Some(origin_host) == host)
+    })
+}
+
+impl Gateway {
+    pub(crate) fn route(&self, request: &mut Request) -> Result<ResponseBox> {
+        let url = request.url().to_owned();
+        let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+        let method = request.method().clone();
+        if method == Method::Get
+            && let Some(asset) = web::asset(path)
+        {
+            return Ok(asset);
+        }
+        if !path.starts_with("/api/") {
+            return Err(ApiError::new(404, "Not found."));
+        }
+        if method != Method::Get && !same_origin(request) {
+            return Err(ApiError::new(403, "Cross-origin requests are not allowed."));
+        }
+        match (&method, path) {
+            (Method::Get, "/api/health") => {
+                let user = self
+                    .sessions
+                    .get(request)
+                    .and_then(|s| s.app.current_user());
+                return Ok(json_response(
+                    200,
+                    json!({
+                        "status": "ok",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "needs_bootstrap": self.app.needs_bootstrap()?,
+                        "authenticated": user.is_some(),
+                        "user": user,
+                    }),
+                ));
+            }
+            (Method::Post, "/api/bootstrap" | "/api/auth/login") => {
+                let input: Login = json_body(request)?;
+                let app = self.app.isolated_session();
+                let bootstrap = path == "/api/bootstrap";
+                if bootstrap {
+                    if !app.needs_bootstrap()? {
+                        return Err(ApiError::new(409, "An administrator already exists."));
+                    }
+                    let display_name = input
+                        .display_name
+                        .as_deref()
+                        .ok_or_else(|| ApiError::invalid("Display name is required."))?;
+                    app.bootstrap_admin(&input.username, display_name, &input.password)?;
+                }
+                let user = app.login(&input.username, &input.password)?.user;
+                self.sessions.revoke(request);
+                let token = self.sessions.issue(app);
+                let response =
+                    json_response(if bootstrap { 201 } else { 200 }, json!({ "user": user }));
+                return Ok(with_header(
+                    response,
+                    "Set-Cookie",
+                    &auth::cookie(Some(&token), self.secure_cookies),
+                ));
+            }
+            (Method::Post, "/api/auth/logout") => {
+                self.sessions.revoke(request);
+                return Ok(with_header(
+                    Response::empty(204),
+                    "Set-Cookie",
+                    &auth::cookie(None, self.secure_cookies),
+                )
+                .boxed());
+            }
+            _ => {}
+        }
+        let session = self
+            .sessions
+            .get(request)
+            .ok_or(VmsError::Unauthenticated)?;
+        let app = &session.app;
+        match (&method, path) {
+            (Method::Get, "/api/sites") => Ok(json_response(200, app.sites()?)),
+            (Method::Post, "/api/sites") => {
+                let input: SiteInput = json_body(request)?;
+                let site = Site::new(input.name, input.timezone)?;
+                app.save_site(&site)?;
+                Ok(json_response(201, site))
+            }
+            (Method::Get, "/api/devices") => {
+                let devices: Vec<_> = app.devices(None)?.iter().map(device_view).collect();
+                Ok(json_response(200, devices))
+            }
+            (Method::Post, "/api/devices" | "/api/devices/test") => {
+                let input: DeviceInput = json_body(request)?;
+                let (mut device, credential, paths) = input.build()?;
+                let mut probe = app.test_device(&device, credential.as_ref(), None)?;
+                if let Some((main, sub)) = paths {
+                    let channel = ProbedChannel::new(1, &device.name).with_live_path(main);
+                    probe.channels = vec![if let Some(sub) = sub {
+                        channel.with_sub_path(sub)
+                    } else {
+                        channel
+                    }];
+                }
+                if path == "/api/devices/test" {
+                    return Ok(json_response(200, probe_view(&probe)));
+                }
+                let channels = app.add_device(None, &mut device, credential.as_ref(), &probe)?;
+                Ok(json_response(
+                    201,
+                    json!({ "device": device_view(&device), "channels": channels }),
+                ))
+            }
+            (Method::Get, "/api/channels") => {
+                let sites = app.sites()?;
+                let mut out = Vec::new();
+                for device in app.devices(None)? {
+                    let capabilities = app.capabilities(&device.id)?;
+                    let site_name = sites
+                        .iter()
+                        .find(|site| site.id == device.site_id)
+                        .map(|site| &site.name);
+                    for channel in app.channels(&device.id)? {
+                        let usable =
+                            |kind| capabilities.status(kind, Some(channel.index)).is_usable();
+                        out.push(json!({
+                            "id": channel.id, "name": channel.name, "index": channel.index,
+                            "enabled": channel.enabled, "device_id": device.id, "device_name": device.name,
+                            "brand": brand(device.vendor), "site_id": device.site_id, "site_name": site_name,
+                            "capabilities": {
+                                "live": app.can_on_channel(&channel.id, Action::ViewLive),
+                                "snapshot": app.can_on_channel(&channel.id, Action::Snapshot),
+                                "ptz": usable(CapabilityKind::Ptz) && app.can_on_channel(&channel.id, Action::Ptz),
+                                "recordings": usable(CapabilityKind::RecordingSearch)
+                                    && app.can_on_channel(&channel.id, Action::ViewRecording),
+                            }
+                        }));
+                    }
+                }
+                Ok(json_response(200, out))
+            }
+            _ => match path.split('/').collect::<Vec<_>>().as_slice() {
+                ["", "api", "devices", id] if method == Method::Delete => {
+                    let id = DeviceId::parse(id)?;
+                    let channels = app.channels(&id)?;
+                    app.delete_device(&id)?;
+                    self.streams.remove(&channels);
+                    Ok(Response::empty(204).boxed())
+                }
+                ["", "api", "channels", id, operation] => {
+                    let id = ChannelId::parse(id)?;
+                    match (&method, *operation) {
+                        (Method::Get, "status" | "snapshot.jpg" | "stream.mjpeg") => {
+                            if !app.can_on_channel(&id, Action::ViewLive) {
+                                return Err(ApiError::new(
+                                    403,
+                                    "Live access is not available for this channel.",
+                                ));
+                            }
+                            let quality = quality(query)?;
+                            match *operation {
+                                "status" => {
+                                    Ok(json_response(200, self.streams.status(&id, quality)))
+                                }
+                                "snapshot.jpg" => self.streams.snapshot(app, id, quality),
+                                _ => self.streams.mjpeg(
+                                    session,
+                                    id,
+                                    quality,
+                                    parameter(query, "frames") == Some("1"),
+                                ),
+                            }
+                        }
+                        (Method::Get, "recordings") => {
+                            let range = TimeRange::new(
+                                timestamp(query, "start")?,
+                                timestamp(query, "end")?,
+                            )?;
+                            Ok(json_response(200, app.search_recordings(&id, range)?))
+                        }
+                        (Method::Post, "ptz") => {
+                            let input: PtzInput = json_body(request)?;
+                            let mv = input.direction.movement();
+                            match input.action {
+                                PtzAction::Start => app.ptz(&id, mv, true)?,
+                                PtzAction::Stop => app.ptz(&id, mv, false)?,
+                                PtzAction::Nudge => {
+                                    app.ptz_nudge(&id, mv, Duration::from_millis(250))?
+                                }
+                            }
+                            Ok(Response::empty(204).boxed())
+                        }
+                        _ => Err(ApiError::new(404, "Not found.")),
+                    }
+                }
+                _ => Err(ApiError::new(404, "Not found.")),
+            },
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Login {
+    username: String,
+    password: String,
+    display_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SiteInput {
+    name: String,
+    timezone: String,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    Local,
+    Serial,
+}
+
+#[derive(Deserialize)]
+struct DeviceInput {
+    site_id: SiteId,
+    name: String,
+    brand: Vendor,
+    mode: Mode,
+    host: String,
+    http_port: Option<u16>,
+    rtsp_port: Option<u16>,
+    #[serde(default)]
+    https: bool,
+    username: Option<String>,
+    password: Option<String>,
+    live_path: Option<String>,
+    sub_path: Option<String>,
+}
+
+type Paths = Option<(String, Option<String>)>;
+
+impl DeviceInput {
+    fn build(self) -> Result<(Device, Option<vms_application::DeviceCredential>, Paths)> {
+        let vendor = match (self.brand, self.mode) {
+            (Vendor::Dahua, Mode::Serial) => Vendor::DahuaEasy4ip,
+            (Vendor::Hikvision, Mode::Serial) => Vendor::HikConnect,
+            (Vendor::Ezviz, Mode::Serial) => Vendor::EzvizCloud,
+            (vendor, mode) if vendor.uses_serial() == matches!(mode, Mode::Serial) => vendor,
+            _ => {
+                return Err(ApiError::invalid(
+                    "This brand does not support that connection mode.",
+                ));
+            }
+        };
+        let mut device = Device::new(self.site_id, self.name, vendor, self.host);
+        device.https = self.https;
+        device.http_port = self.http_port.unwrap_or(if self.https { 443 } else { 80 });
+        device.rtsp_port = self.rtsp_port.unwrap_or(554);
+        let default_user = match vendor {
+            Vendor::Ezviz | Vendor::DahuaEasy4ip | Vendor::Imou => "admin",
+            Vendor::HikConnect => "isgp-team.hikcentralconnect.com",
+            Vendor::EzvizCloud => "isgpopen.ezvizlife.com",
+            _ => "",
+        };
+        let user = self
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|user| !user.is_empty());
+        let credential = match self.password.filter(|password| !password.is_empty()) {
+            Some(password) => Some(vms_application::DeviceCredential::new(
+                user.unwrap_or(default_user),
+                password,
+            )),
+            None if user.is_some() => {
+                return Err(ApiError::invalid("A password is required with a username."));
+            }
+            None => None,
+        };
+        let paths = if vendor == Vendor::GenericRtsp {
+            let main = self
+                .live_path
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| ApiError::invalid("A main RTSP path is required."))?;
+            validate_rtsp_path(&main)?;
+            let sub = self.sub_path.filter(|path| !path.is_empty());
+            if let Some(sub) = &sub {
+                validate_rtsp_path(sub)?;
+            }
+            Some((main, sub))
+        } else {
+            None
+        };
+        Ok((device, credential, paths))
+    }
+}
+
+fn brand(vendor: Vendor) -> Vendor {
+    match vendor {
+        Vendor::DahuaEasy4ip => Vendor::Dahua,
+        Vendor::HikConnect => Vendor::Hikvision,
+        Vendor::EzvizCloud => Vendor::Ezviz,
+        other => other,
+    }
+}
+
+fn device_view(device: &Device) -> Value {
+    json!({
+        "id": device.id, "site_id": device.site_id, "name": device.name,
+        "brand": brand(device.vendor), "vendor": device.vendor, "kind": device.kind,
+        "mode": if device.vendor.uses_serial() { "serial" } else { "local" },
+        "host": device.host, "http_port": device.http_port, "rtsp_port": device.rtsp_port,
+        "https": device.https, "model": device.model,
+    })
+}
+
+fn probe_view(probe: &ProbeResult) -> Value {
+    let channels: Vec<_> = probe
+        .channels
+        .iter()
+        .map(|ch| json!({ "index": ch.index, "name": ch.name }))
+        .collect();
+    json!({
+        "kind": probe.kind, "name": probe.name, "model": probe.model, "channels": channels,
+        "capabilities": probe.capabilities.records(), "warnings": probe.warnings,
+        "rtsp": format!("{:?}", probe.rtsp),
+    })
+}
+
+fn parameter<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find_map(|(key, value)| (key == name).then_some(value))
+}
+
+fn quality(query: &str) -> Result<StreamQuality> {
+    match parameter(query, "quality") {
+        None | Some("sub") => Ok(StreamQuality::Sub),
+        Some("main") => Ok(StreamQuality::Main),
+        _ => Err(ApiError::invalid("Quality must be main or sub.")),
+    }
+}
+
+fn timestamp(query: &str, name: &str) -> Result<DateTime<Utc>> {
+    let raw =
+        parameter(query, name).ok_or_else(|| ApiError::invalid("Start and end are required."))?;
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = bytes
+                .get(i + 1..i + 3)
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .and_then(|s| u8::from_str_radix(s, 16).ok())
+                .ok_or_else(|| ApiError::invalid("Invalid timestamp encoding."))?;
+            decoded.push(hex);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    std::str::from_utf8(&decoded)
+        .ok()
+        .and_then(|date| DateTime::parse_from_rfc3339(date).ok())
+        .map(|date| date.with_timezone(&Utc))
+        .ok_or_else(|| ApiError::invalid("Start and end must be RFC3339 timestamps."))
+}
+
+#[derive(Deserialize)]
+struct PtzInput {
+    direction: Direction,
+    action: PtzAction,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PtzAction {
+    Start,
+    Stop,
+    Nudge,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Direction {
+    Up,
+    Down,
+    Left,
+    Right,
+    ZoomIn,
+    ZoomOut,
+}
+
+impl Direction {
+    fn movement(self) -> PtzMove {
+        match self {
+            Self::Up => PtzMove::UP,
+            Self::Down => PtzMove::DOWN,
+            Self::Left => PtzMove::LEFT,
+            Self::Right => PtzMove::RIGHT,
+            Self::ZoomIn => PtzMove::ZOOM_IN,
+            Self::ZoomOut => PtzMove::ZOOM_OUT,
+        }
+    }
+}
