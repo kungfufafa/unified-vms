@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use vms_domain::*;
 use vms_security::{DeviceCredential, redact_text};
 use vms_storage::{AuditOutcome, Database};
+use vms_vendors::alarms::alarms_supported;
 use vms_vendors::{DeviceContext, ProbeResult, ProbedChannel, RtspStatus, adapter_for};
 
 use crate::{AppService, note_accepted, note_refused, refused_sign_in, store_error};
@@ -383,22 +384,32 @@ impl AppService {
         use std::sync::atomic::Ordering;
         use vms_vendors::alarms::AlarmTick;
         while !stop.load(Ordering::Relaxed) {
-            let (device, channels) = {
-                let db = self.db.lock();
-                (db.device(id)?, db.channels(id)?)
+            let (device, channels, credential, credential_version) = {
+                let _passwords = self.device_passwords.lock();
+                let (device, channels) = {
+                    let db = self.db.lock();
+                    (db.device(id)?, db.channels(id)?)
+                };
+                let credential = self.saved_credential(&device)?;
+                (
+                    device,
+                    channels,
+                    credential,
+                    self.alarm_credential_version(id),
+                )
             };
             let adapter = adapter_for(device.vendor);
-            // The password is only held while the stream opens.
-            let mut stream = self.with_unrefused_context(&device, |ctx| adapter.alarms(ctx))?;
+            let opened = self.context_with_credential(&device, true, credential.as_ref(), |ctx| {
+                adapter.alarms(ctx)
+            });
+            drop(credential);
+            let mut stream = opened?;
             on(AlarmWatch::Connected);
-            let moved = loop {
+            let changed = loop {
                 if stop.load(Ordering::Relaxed) {
                     return Ok(());
                 }
                 let tick = stream.next_tick();
-                if !same_address(&device, &self.db.lock().device(id)?) {
-                    break true;
-                }
                 match tick {
                     AlarmTick::Alarm(event) => {
                         if let Some(channel) = channels.iter().find(|c| c.index == event.channel)
@@ -408,11 +419,21 @@ impl AppService {
                         }
                     }
                     AlarmTick::Idle => {}
-                    AlarmTick::Ended => break false,
+                    AlarmTick::Ended => {}
+                }
+                let current = self.db.lock().device(id)?;
+                if !same_alarm_endpoint(&device, &current)
+                    || device.credential_ref != current.credential_ref
+                    || credential_version != self.alarm_credential_version(id)
+                {
+                    break true;
+                }
+                if tick == AlarmTick::Ended {
+                    break false;
                 }
             };
             on(AlarmWatch::Disconnected);
-            if moved {
+            if changed {
                 continue;
             }
             // A stream that broke right away must not turn into a busy loop.
@@ -424,6 +445,14 @@ impl AppService {
             }
         }
         Ok(())
+    }
+
+    fn alarm_credential_version(&self, id: &DeviceId) -> u64 {
+        self.alarm_credential_versions
+            .lock()
+            .get(id)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Recorders and cameras that answer a search of the local network within `wait`, with
@@ -595,6 +624,21 @@ impl AppService {
         };
         if matches!(credential, CredentialChange::Remove) {
             self.forget_secret(&key);
+        }
+        let alarm_credential_changed = match &credential {
+            CredentialChange::Keep => false,
+            CredentialChange::Replace(new) => {
+                stored.credential_ref.as_ref() != Some(&key)
+                    || previous.as_ref().and_then(Option::as_ref) != Some(new)
+            }
+            CredentialChange::Remove => stored.credential_ref.is_some(),
+        };
+        if alarm_credential_changed && alarms_supported(stored.vendor) {
+            *self
+                .alarm_credential_versions
+                .lock()
+                .entry(stored.id.clone())
+                .or_default() += 1;
         }
         // A password the device refused stays refused through an edit that keeps it at the
         // same video address: video may sign in again with a new password, none, another
@@ -826,6 +870,10 @@ fn same_address(a: &Device, b: &Device) -> bool {
         && web_port(a) == web_port(b)
         && a.rtsp_port == b.rtsp_port
         && a.https == b.https
+}
+
+fn same_alarm_endpoint(a: &Device, b: &Device) -> bool {
+    a.vendor == b.vendor && same_host(a, b) && a.http_port == b.http_port && a.https == b.https
 }
 
 /// After a connection check passed, live view, playback, export and recording searches may

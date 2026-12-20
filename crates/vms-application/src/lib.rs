@@ -15,6 +15,7 @@ mod setup;
 #[cfg(test)]
 mod test_support;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -79,6 +80,7 @@ pub struct AppService {
     /// them puts back or deletes a password another one just saved, and imports run one at
     /// a time.
     device_passwords: Arc<Mutex<()>>,
+    alarm_credential_versions: Arc<Mutex<HashMap<DeviceId, u64>>>,
 }
 
 /// How long a sign-in may run on cached grants before revocations are picked up.
@@ -98,6 +100,7 @@ impl AppService {
             session: RwLock::new(None),
             session_checked: Mutex::new(None),
             device_passwords: Arc::new(Mutex::new(())),
+            alarm_credential_versions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -110,6 +113,7 @@ impl AppService {
             session: RwLock::new(None),
             session_checked: Mutex::new(None),
             device_passwords: Arc::clone(&self.device_passwords),
+            alarm_credential_versions: Arc::clone(&self.alarm_credential_versions),
         }
     }
 
@@ -760,8 +764,18 @@ impl AppService {
         f: impl FnOnce(&DeviceContext) -> VmsResult<T>,
     ) -> VmsResult<T> {
         let credential = self.saved_credential(device)?;
+        self.context_with_credential(device, skip_refused, credential.as_ref(), f)
+    }
+
+    fn context_with_credential<T>(
+        &self,
+        device: &Device,
+        skip_refused: bool,
+        credential: Option<&DeviceCredential>,
+        f: impl FnOnce(&DeviceContext) -> VmsResult<T>,
+    ) -> VmsResult<T> {
         if skip_refused
-            && let Some(credential) = &credential
+            && let Some(credential) = credential
             && {
                 let (host, port) = vms_vendors::media_endpoint(device);
                 vms_media::is_rejected(
@@ -776,10 +790,9 @@ impl AppService {
             return Err(VmsError::device(refusal.problem(), refusal.detail()));
         }
         let channels = self.db.lock().channels(&device.id)?;
-        let ctx =
-            DeviceContext::new(device, credential.as_ref(), &self.http).with_channels(&channels);
+        let ctx = DeviceContext::new(device, credential, &self.http).with_channels(&channels);
         let result = f(&ctx);
-        if let (Err(e), Some(credential)) = (&result, &credential)
+        if let (Err(e), Some(credential)) = (&result, credential)
             && refused_sign_in(e)
         {
             note_refused(device, credential);
