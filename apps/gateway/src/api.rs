@@ -481,16 +481,20 @@ impl Gateway {
             &AccessTarget::site(old.site_id.clone()),
         )?;
         let input: DeviceUpdateInput = json_body(request)?;
+        let username = input
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|user| !user.is_empty());
+        let password = input.password.filter(|password| !password.is_empty());
+        if username.is_some() && password.is_none() {
+            return Err(ApiError::invalid("A password is required with a username."));
+        }
         let credential = if input.clear_credential {
             CredentialChange::Remove
-        } else if let Some(password) = input.password.filter(|password| !password.is_empty()) {
+        } else if let Some(password) = password {
             CredentialChange::Replace(DeviceCredential::new(
-                input
-                    .username
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|user| !user.is_empty())
-                    .unwrap_or_else(|| default_username(old.vendor)),
+                username.unwrap_or_else(|| default_username(old.vendor)),
                 password,
             ))
         } else {

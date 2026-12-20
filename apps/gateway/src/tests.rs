@@ -205,6 +205,16 @@ fn catalog_edits_and_removals_are_scoped_and_validate_existing_records() {
 
     let mut replace = edit.clone();
     replace["username"] = json!("camera-user");
+    for empty in [replace.clone(), {
+        let mut with_empty_password = replace.clone();
+        with_empty_password["password"] = json!("");
+        with_empty_password
+    }] {
+        assert_eq!(
+            body(f.put(&device_path, empty, &admin), 400)["error"],
+            "A password is required with a username."
+        );
+    }
     replace["password"] = json!(ACCOUNT);
     let replacement = body(f.put(&device_path, replace, &admin), 200);
     assert!(replacement["device"].get("credential_ref").is_none());
