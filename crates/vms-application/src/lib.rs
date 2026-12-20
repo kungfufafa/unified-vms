@@ -1068,6 +1068,19 @@ impl AppService {
         Ok(())
     }
 
+    /// Authorizes a client to save its displayed frame without claiming a file was saved.
+    pub fn authorize_snapshot_request(&self, id: &ChannelId, file: &str) -> VmsResult<()> {
+        let (user, _, _) = self.channel_access(id, Action::Snapshot)?;
+        self.audit(
+            Some(&user),
+            "live.snapshot.request",
+            id.as_str(),
+            AuditOutcome::Success,
+            file,
+        );
+        Ok(())
+    }
+
     /// Export a recording range to MP4 (PRD §4.8). Blocking; run it off the UI thread.
     /// The returned job reports `Completed`, `Failed` or `Cancelled`.
     pub fn export_recording(

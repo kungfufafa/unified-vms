@@ -363,7 +363,7 @@ impl Gateway {
                             {
                                 return Err(ApiError::invalid("Invalid snapshot file name."));
                             }
-                            app.snapshot_taken(&id, &file)?;
+                            app.authorize_snapshot_request(&id, &file)?;
                             Ok(Response::empty(204).boxed())
                         }
                         (Method::Post, "exports") => {

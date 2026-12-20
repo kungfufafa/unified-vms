@@ -97,8 +97,9 @@ impl Root {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    if app.remote().is_some() {
-                        app.snapshot_taken(&cid, &file)
+                    if let Some(gateway) = app.remote() {
+                        gateway
+                            .request_snapshot(&cid, &file)
                             .map_err(|_| "the gateway didn't allow the snapshot")?;
                     }
                     let bytes = encode_jpeg(&frame).ok_or("the picture couldn't be encoded")?;

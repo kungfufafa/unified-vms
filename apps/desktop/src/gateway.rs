@@ -286,7 +286,7 @@ impl Gateway {
         .map(drop)
     }
 
-    pub fn snapshot(&self, id: &ChannelId, file: &str) -> VmsResult<()> {
+    pub fn request_snapshot(&self, id: &ChannelId, file: &str) -> VmsResult<()> {
         self.request(
             &format!("/api/channels/{id}/snapshot"),
             Some(&self.cookie()?),
@@ -477,7 +477,7 @@ mod tests {
             Err(VmsError::PermissionDenied { .. })
         ));
         assert!(matches!(
-            client.snapshot(&channel.id, "test.jpg"),
+            client.request_snapshot(&channel.id, "test.jpg"),
             Err(VmsError::PermissionDenied { .. })
         ));
         let denied = client.request(
@@ -497,6 +497,10 @@ mod tests {
         assert!(desktop.current_user().is_none());
 
         desktop.login("admin", ADMIN).unwrap();
+        client.request_snapshot(&channel.id, "test.jpg").unwrap();
+        assert!(app.audit_events(100).unwrap().iter().any(|event| {
+            event.action == "live.snapshot.request" && event.detail == "test.jpg"
+        }));
         let playback = desktop.stream(&channel.id, Want::Play(range)).unwrap();
         assert_frame(playback.source);
         desktop.logout();

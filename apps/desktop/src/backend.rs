@@ -230,13 +230,6 @@ impl Backend {
         }
     }
 
-    pub fn snapshot_taken(&self, id: &ChannelId, file: &str) -> VmsResult<()> {
-        match self {
-            Self::Local(app) => app.snapshot_taken(id, file),
-            Self::Remote(gateway) => gateway.snapshot(id, file),
-        }
-    }
-
     pub fn groups(&self) -> VmsResult<Vec<CameraGroup>> {
         match self {
             Self::Local(app) => app.groups(),
@@ -301,5 +294,6 @@ impl Backend {
         fn export_recording(id: &ChannelId, range: TimeRange, dir: &Path, cancel: &AtomicBool) -> vms_storage::ExportJob;
         fn talk(id: &ChannelId, stop: &AtomicBool) -> ();
         fn watch_alarms(id: &DeviceId, stop: &AtomicBool, on: impl FnMut(AlarmWatch)) -> ();
+        fn snapshot_taken(id: &ChannelId, file: &str) -> ();
     }
 }
