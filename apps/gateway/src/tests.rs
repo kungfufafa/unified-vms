@@ -123,6 +123,69 @@ fn session(response: &Response<ureq::Body>) -> &str {
 }
 
 #[test]
+fn bootstrap_only_accepts_loopback_peers() {
+    use tiny_http::{Header, Method, TestRequest};
+
+    let f = Fixture::new();
+    let gateway = Gateway::new(f.app.isolated_session(), false);
+    let request = |addr: &str| {
+        TestRequest::new()
+            .with_method(Method::Post)
+            .with_path("/api/bootstrap")
+            .with_remote_addr(addr.parse().unwrap())
+            .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+            .with_header(Header::from_bytes("X-Forwarded-For", "127.0.0.1").unwrap())
+            .with_body(
+                r#"{"username":"admin","display_name":"Admin","password":"Admin-Password1"}"#,
+            )
+            .into()
+    };
+    let denied = gateway
+        .route(&mut request("192.0.2.10:2000"))
+        .err()
+        .unwrap();
+    assert_eq!(denied.response().status_code().0, 403);
+    assert!(f.app.needs_bootstrap().unwrap());
+    assert_eq!(
+        gateway
+            .route(&mut request("[::1]:2000"))
+            .ok()
+            .unwrap()
+            .status_code()
+            .0,
+        201
+    );
+}
+
+#[test]
+fn sign_in_rate_limit_is_per_ip_expires_and_resets_on_success() {
+    let limit = auth::LoginLimit::default();
+    let now = std::time::Instant::now();
+    let client = "192.0.2.10".parse().unwrap();
+    let other = "192.0.2.11".parse().unwrap();
+    for _ in 0..10 {
+        assert!(limit.reserve(client, now).is_some());
+    }
+    assert!(limit.reserve(client, now).is_none());
+    assert!(limit.reserve(other, now).is_some());
+    assert!(
+        limit
+            .reserve(client, now + Duration::from_secs(60))
+            .is_some()
+    );
+    let f = Fixture::new();
+    assert_eq!(f.bootstrap().status(), 201);
+    for _ in 0..9 {
+        assert_eq!(f.login("missing", "wrong password").status(), 401);
+    }
+    assert_eq!(f.login("admin", ACCOUNT).status(), 200);
+    for _ in 0..10 {
+        assert_eq!(f.login("missing", "wrong password").status(), 401);
+    }
+    assert_eq!(f.login("admin", ACCOUNT).status(), 429);
+}
+
+#[test]
 fn health_bootstrap_login_and_logout_isolate_users() {
     let f = Fixture::new();
     let health = body(f.get("/api/health", ""), 200);
@@ -264,6 +327,55 @@ fn sites_devices_and_channels_normal_empty_and_invalid() {
 }
 
 #[test]
+fn same_host_rtsp_cameras_are_distinguished_by_video_port() {
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let site = body(
+        f.post(
+            "/api/sites",
+            json!({"name":"Office","timezone":"UTC"}),
+            cookie,
+        ),
+        201,
+    );
+    let mut camera = json!({
+        "site_id":site["id"], "name":"Entrance", "brand":"generic_rtsp",
+        "mode":"local", "host":"127.0.0.1", "rtsp_port":8554, "live_path":"/live/main",
+    });
+    assert_eq!(f.post("/api/devices", camera.clone(), cookie).status(), 201);
+    camera["rtsp_port"] = json!(8555);
+    camera["name"] = json!("Back door");
+    assert_eq!(f.post("/api/devices", camera.clone(), cookie).status(), 201);
+    assert_eq!(f.post("/api/devices", camera, cookie).status(), 400);
+}
+
+#[test]
+fn full_pool_evicts_the_least_recently_used_idle_slot_first() {
+    let pool = streams::Pool::default();
+    let now = std::time::Instant::now();
+    let key = || (vms_domain::ChannelId::new(), vms_domain::StreamQuality::Sub);
+    let active = pool.slot(key(), now);
+    let idle_key = key();
+    let idle = Arc::downgrade(&pool.slot(idle_key, now + Duration::from_secs(1)));
+    let next_key = key();
+    let next = Arc::downgrade(&pool.slot(next_key.clone(), now + Duration::from_secs(2)));
+    for _ in 3..streams::MAX_STREAMS {
+        drop(pool.slot(key(), now + Duration::from_secs(3)));
+    }
+    drop(pool.slot(key(), now + Duration::from_secs(4)));
+    assert!(idle.upgrade().is_none());
+    assert!(next.upgrade().is_some());
+    assert_eq!(Arc::strong_count(&active), 2);
+    drop(pool.slot(next_key, now + Duration::from_secs(5)));
+    drop(pool.slot(key(), now + Duration::from_secs(6)));
+    assert!(
+        next.upgrade().is_some(),
+        "recently used slot must not be evicted"
+    );
+}
+
+#[test]
 fn serves_public_html_manifest_and_icon() {
     let f = Fixture::new();
     let mut html = f.get("/", "");
@@ -356,4 +468,17 @@ fn streams_simulated_camera_and_shares_session_with_snapshot() {
     let status = body(f.get(&path("status"), cookie), 200);
     assert_eq!(status["state"], "Playing");
     assert_eq!(status["stats"]["connects"], 1);
+
+    // An edit made outside the gateway must invalidate the existing pooled sub stream.
+    drop(stream);
+    f.app.login("admin", ACCOUNT).unwrap();
+    let mut channel: vms_domain::Channel =
+        serde_json::from_value(camera["channels"][0].clone()).unwrap();
+    channel.sub_path_override = Some("/ch1/main".into());
+    f.app.save_channel(&channel).unwrap();
+    let response = f.get(&(path("stream.mjpeg") + "&frames=1"), cookie);
+    let replaced = body(f.get(&path("status"), cookie), 200);
+    assert_eq!(response.status(), 200, "live session: {replaced}");
+    assert_eq!(replaced["state"], "Playing");
+    assert_eq!(replaced["stats"]["width"], 320);
 }

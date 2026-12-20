@@ -19,6 +19,7 @@ use vms_application::AppService;
 pub struct Gateway {
     app: AppService,
     sessions: auth::Sessions,
+    login_limit: auth::LoginLimit,
     streams: streams::Pool,
     secure_cookies: bool,
 }
@@ -28,6 +29,7 @@ impl Gateway {
         Self {
             app,
             sessions: auth::Sessions::default(),
+            login_limit: auth::LoginLimit::default(),
             streams: streams::Pool::default(),
             secure_cookies,
         }
@@ -59,6 +61,7 @@ impl Gateway {
     fn maintain(&self) {
         self.streams.reap();
         self.sessions.reap();
+        self.login_limit.reap();
     }
 
     pub fn handle(&self, mut request: Request) {

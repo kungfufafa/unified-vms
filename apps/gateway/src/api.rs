@@ -1,5 +1,5 @@
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -140,9 +140,18 @@ impl Gateway {
                 ));
             }
             (Method::Post, "/api/bootstrap" | "/api/auth/login") => {
+                let ip = request
+                    .remote_addr()
+                    .map(|address| address.ip().to_canonical());
+                let bootstrap = path == "/api/bootstrap";
+                if bootstrap && (!ip.is_some_and(|ip| ip.is_loopback()) || self.secure_cookies) {
+                    return Err(ApiError::new(
+                        403,
+                        "Bootstrap is only allowed from localhost; use the desktop app or connect from this machine",
+                    ));
+                }
                 let input: Login = json_body(request)?;
                 let app = self.app.isolated_session();
-                let bootstrap = path == "/api/bootstrap";
                 if bootstrap {
                     if !app.needs_bootstrap()? {
                         return Err(ApiError::new(409, "An administrator already exists."));
@@ -153,7 +162,31 @@ impl Gateway {
                         .ok_or_else(|| ApiError::invalid("Display name is required."))?;
                     app.bootstrap_admin(&input.username, display_name, &input.password)?;
                 }
-                let user = app.login(&input.username, &input.password)?.user;
+                let attempt = if bootstrap {
+                    None
+                } else {
+                    let ip = ip
+                        .ok_or_else(|| ApiError::new(403, "Cannot identify the client address."))?;
+                    let reservation =
+                        self.login_limit
+                            .reserve(ip, Instant::now())
+                            .ok_or_else(|| {
+                                ApiError::new(
+                                    429,
+                                    "Too many failed sign-in attempts. Try again in a minute.",
+                                )
+                            })?;
+                    Some((ip, reservation))
+                };
+                let result = app.login(&input.username, &input.password);
+                if let Some((ip, reservation)) = attempt {
+                    match &result {
+                        Ok(_) => self.login_limit.succeeded(ip),
+                        Err(VmsError::Unauthenticated) => {}
+                        Err(_) => self.login_limit.cancel(ip, reservation),
+                    }
+                }
+                let user = result?.user;
                 self.sessions.revoke(request);
                 let token = self.sessions.issue(app);
                 let response =
@@ -233,7 +266,7 @@ impl Gateway {
                                 "live": app.can_on_channel(&channel.id, Action::ViewLive),
                                 "snapshot": app.can_on_channel(&channel.id, Action::Snapshot),
                                 "ptz": usable(CapabilityKind::Ptz) && app.can_on_channel(&channel.id, Action::Ptz),
-                                "recordings": usable(CapabilityKind::RecordingSearch)
+                                "recordings": can_search_recordings(capabilities.status(CapabilityKind::RecordingSearch, Some(channel.index)), device.vendor)
                                     && app.can_on_channel(&channel.id, Action::ViewRecording),
                             }
                         }));
@@ -355,8 +388,12 @@ impl DeviceInput {
         };
         let mut device = Device::new(self.site_id, self.name, vendor, self.host);
         device.https = self.https;
-        device.http_port = self.http_port.unwrap_or(if self.https { 443 } else { 80 });
         device.rtsp_port = self.rtsp_port.unwrap_or(554);
+        device.http_port = if matches!(vendor, Vendor::GenericRtsp | Vendor::Ezviz) {
+            device.rtsp_port
+        } else {
+            self.http_port.unwrap_or(if self.https { 443 } else { 80 })
+        };
         let default_user = match vendor {
             Vendor::Ezviz | Vendor::DahuaEasy4ip | Vendor::Imou => "admin",
             Vendor::HikConnect => "isgp-team.hikcentralconnect.com",
@@ -402,6 +439,17 @@ fn brand(vendor: Vendor) -> Vendor {
         Vendor::HikConnect => Vendor::Hikvision,
         Vendor::EzvizCloud => Vendor::Ezviz,
         other => other,
+    }
+}
+
+fn can_search_recordings(status: CapabilityStatus, vendor: Vendor) -> bool {
+    match status {
+        CapabilityStatus::Supported | CapabilityStatus::Partial => true,
+        CapabilityStatus::Unsupported | CapabilityStatus::RequiresIntegration => false,
+        CapabilityStatus::Unknown => !matches!(
+            vendor,
+            Vendor::Ezviz | Vendor::GenericRtsp | Vendor::EzvizCloud | Vendor::HikConnect
+        ),
     }
 }
 

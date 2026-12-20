@@ -1,14 +1,54 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rand::RngCore;
 use tiny_http::Request;
 use vms_application::AppService;
 
 const COOKIE: &str = "uvms_session";
 const TTL: Duration = Duration::from_secs(12 * 60 * 60);
+const LOGIN_WINDOW: Duration = Duration::from_secs(60);
+const LOGIN_LIMIT: u8 = 10;
+
+#[derive(Default)]
+pub(crate) struct LoginLimit(Mutex<HashMap<IpAddr, (Instant, u8)>>);
+
+impl LoginLimit {
+    pub(crate) fn reserve(&self, ip: IpAddr, now: Instant) -> Option<Instant> {
+        let mut entries = self.0.lock();
+        let (start, attempts) = entries.entry(ip).or_insert((now, 0));
+        if now.duration_since(*start) >= LOGIN_WINDOW {
+            (*start, *attempts) = (now, 0);
+        }
+        if *attempts >= LOGIN_LIMIT {
+            return None;
+        }
+        *attempts += 1;
+        Some(*start)
+    }
+
+    pub(crate) fn succeeded(&self, ip: IpAddr) {
+        self.0.lock().remove(&ip);
+    }
+
+    pub(crate) fn cancel(&self, ip: IpAddr, reservation: Instant) {
+        if let Some((start, attempts)) = self.0.lock().get_mut(&ip)
+            && *start == reservation
+        {
+            *attempts = attempts.saturating_sub(1);
+        }
+    }
+
+    pub(crate) fn reap(&self) {
+        let now = Instant::now();
+        self.0
+            .lock()
+            .retain(|_, (start, _)| now.duration_since(*start) < LOGIN_WINDOW);
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Sessions(RwLock<HashMap<String, Arc<SessionInfo>>>);

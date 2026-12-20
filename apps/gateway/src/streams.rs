@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{self, Cursor, Read};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tiny_http::{Response, ResponseBox};
 use vms_application::AppService;
-use vms_domain::{Action, Channel, ChannelId, SessionState, StreamQuality, VmsError};
+use vms_domain::{Action, Channel, ChannelId, FailureKind, SessionState, StreamQuality, VmsError};
 use vms_media::{Frame, LiveConfig, LiveSession, MediaSource};
 
 use crate::api::{ApiError, content};
@@ -19,7 +19,7 @@ use crate::auth::SessionInfo;
 const IDLE: Duration = Duration::from_secs(60);
 const FRAME_WAIT: Duration = Duration::from_secs(10);
 const FRAME_INTERVAL: Duration = Duration::from_millis(83);
-const MAX_STREAMS: usize = 48;
+pub(super) const MAX_STREAMS: usize = 48;
 const MAX_VIEWERS: usize = 36;
 const BOUNDARY: &str = "uvmsframe";
 type Key = (ChannelId, StreamQuality);
@@ -31,15 +31,20 @@ pub(crate) struct Pool {
     viewers: Arc<AtomicUsize>,
 }
 
-struct Slot {
+pub(super) struct Slot {
     stream: Mutex<Option<Arc<Stream>>>,
     touched: Mutex<Instant>,
+    evicted: AtomicBool,
 }
 
 struct Stream {
     live: Option<LiveSession>,
     encoded: Mutex<Option<Jpeg>>,
     started: Instant,
+    requested_uri: Option<String>,
+    uri: String,
+    using_main: bool,
+    stopped: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -49,37 +54,111 @@ struct Jpeg {
 }
 
 impl Pool {
-    fn get(&self, app: &AppService, key: Key) -> Result<(Arc<Slot>, Arc<Stream>)> {
-        let slot = {
-            let mut entries = self.entries.lock();
-            if !entries.contains_key(&key) && entries.len() >= MAX_STREAMS {
-                return Err(ApiError::new(503, "Too many active camera sessions."));
+    pub(super) fn slot(&self, key: Key, now: Instant) -> Arc<Slot> {
+        let mut entries = self.entries.lock();
+        if let Some(slot) = entries.get(&key) {
+            *slot.touched.lock() = now;
+            return slot.clone();
+        }
+        if entries.len() >= MAX_STREAMS
+            && let Some(key) = entries
+                .iter()
+                .min_by_key(|(_, slot)| (Arc::strong_count(slot) > 1, *slot.touched.lock()))
+                .map(|(key, _)| key.clone())
+            && let Some(slot) = entries.remove(&key)
+        {
+            slot.evict();
+        }
+        let slot = Arc::new(Slot {
+            stream: Mutex::new(None),
+            touched: Mutex::new(now),
+            evicted: AtomicBool::new(false),
+        });
+        entries.insert(key, slot.clone());
+        slot
+    }
+
+    fn get(&self, app: &AppService, key: &Key) -> Result<(Arc<Slot>, Arc<Stream>)> {
+        let slot = self.slot(key.clone(), Instant::now());
+        let stream = slot.refresh(app, key)?;
+        Ok((slot, stream))
+    }
+}
+
+impl Slot {
+    fn evict(&self) {
+        self.evicted.store(true, Ordering::Release);
+        if let Some(guard) = self.stream.try_lock()
+            && let Some(stream) = guard.as_ref()
+        {
+            stream.stop();
+        }
+    }
+
+    fn refresh(&self, app: &AppService, key: &Key) -> Result<Arc<Stream>> {
+        let mut guard = self.stream.lock();
+        let current = guard.as_ref();
+        if self.evicted.load(Ordering::Acquire) {
+            if let Some(stream) = current {
+                stream.stop();
             }
-            Arc::clone(entries.entry(key.clone()).or_insert_with(|| {
-                Arc::new(Slot {
-                    stream: Mutex::new(None),
-                    touched: Mutex::new(Instant::now()),
-                })
-            }))
-        };
-        *slot.touched.lock() = Instant::now();
-        let mut guard = slot.stream.lock();
-        if let Some(stream) = &*guard
-            && !(stream.started.elapsed() > Duration::from_secs(15)
+            return Err(no_frame());
+        }
+        let should_restart = |stream: &Stream| {
+            stream.started.elapsed() > Duration::from_secs(15)
                 && stream
                     .live
                     .as_ref()
-                    .is_some_and(|live| live.state().is_terminal()))
+                    .is_some_and(|live| live.state().is_terminal())
+        };
+        // Active cloud URLs are short-lived signed tickets, not stable camera paths.
+        if let Some(stream) = current
+            && stream.uri.starts_with("https://")
+            && !stream.sub_missing()
+            && !should_restart(stream)
         {
-            return Ok((slot.clone(), stream.clone()));
+            return Ok(stream.clone());
         }
-        let descriptor = app.live_stream(&key.0, key.1).or_else(|error| {
-            if key.1 == StreamQuality::Sub && matches!(error, VmsError::Validation(_)) {
-                app.live_stream(&key.0, StreamQuality::Main)
-            } else {
-                Err(error)
+        let (descriptor, requested_uri, using_main) = match app.live_stream(&key.0, key.1) {
+            Ok(requested) => {
+                let requested_uri = Some(requested.uri.clone());
+                if key.1 == StreamQuality::Sub
+                    && current.is_some_and(|stream| {
+                        (stream.requested_uri == requested_uri
+                            || (stream.uri.starts_with("https://")
+                                && requested.uri.starts_with("https://")))
+                            && (stream.using_main || stream.sub_missing())
+                    })
+                {
+                    (
+                        app.live_stream(&key.0, StreamQuality::Main)?,
+                        requested_uri,
+                        true,
+                    )
+                } else {
+                    (requested, requested_uri, key.1 == StreamQuality::Main)
+                }
             }
-        })?;
+            Err(VmsError::Validation(_)) if key.1 == StreamQuality::Sub => {
+                (app.live_stream(&key.0, StreamQuality::Main)?, None, true)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(stream) = current
+            && stream.uri == descriptor.uri
+            && stream.requested_uri == requested_uri
+            && !should_restart(stream)
+            && stream.using_main == using_main
+        {
+            return Ok(stream.clone());
+        }
+        if self.evicted.load(Ordering::Acquire) {
+            return Err(no_frame());
+        }
+        if let Some(stream) = current {
+            stream.stop();
+        }
+        let uri = descriptor.uri.clone();
         let source = if descriptor.uri.starts_with("https://") {
             MediaSource::Uri(descriptor.uri)
         } else {
@@ -106,12 +185,22 @@ impl Pool {
             )),
             encoded: Mutex::new(None),
             started: Instant::now(),
+            requested_uri,
+            uri,
+            using_main,
+            stopped: AtomicBool::new(false),
         });
         *guard = Some(stream.clone());
         drop(guard);
-        Ok((slot, stream))
+        if self.evicted.load(Ordering::Acquire) {
+            stream.stop();
+            return Err(no_frame());
+        }
+        Ok(stream)
     }
+}
 
+impl Pool {
     pub(crate) fn reap(&self) {
         self.entries
             .lock()
@@ -122,11 +211,8 @@ impl Pool {
         let mut entries = self.entries.lock();
         for channel in channels {
             for quality in [StreamQuality::Sub, StreamQuality::Main] {
-                if let Some(slot) = entries.remove(&(channel.id.clone(), quality))
-                    && let Some(guard) = slot.stream.try_lock()
-                    && let Some(live) = guard.as_ref().and_then(|stream| stream.live.as_ref())
-                {
-                    live.request_stop();
+                if let Some(slot) = entries.remove(&(channel.id.clone(), quality)) {
+                    slot.evict();
                 }
             }
         }
@@ -167,8 +253,14 @@ impl Pool {
                 "Your account may not take snapshots of this camera.",
             ));
         }
-        let (slot, stream) = self.get(app, (id.clone(), quality))?;
-        let jpeg = stream.wait_for_jpeg(None, || true).ok_or_else(no_frame)?;
+        let key = (id.clone(), quality);
+        let (slot, stream) = self.get(app, &key)?;
+        let available = || !slot.evicted.load(Ordering::Acquire);
+        let jpeg = match stream.wait_for_jpeg(None, available) {
+            None if stream.sub_missing() => slot.refresh(app, &key)?.wait_for_jpeg(None, available),
+            jpeg => jpeg,
+        }
+        .ok_or_else(no_frame)?;
         if !app.can_on_channel(&id, Action::ViewLive) {
             return Err(ApiError::new(
                 403,
@@ -198,12 +290,13 @@ impl Pool {
         single: bool,
     ) -> Result<ResponseBox> {
         let viewer = Viewer::claim(&self.viewers)?;
-        let (slot, stream) = self.get(&session.app, (id.clone(), quality))?;
+        let key = (id, quality);
+        let (slot, stream) = self.get(&session.app, &key)?;
         let mut reader = Mjpeg {
             slot,
             stream,
             session,
-            id,
+            key,
             _viewer: viewer,
             part: Cursor::new(Vec::new()),
             previous: None,
@@ -231,6 +324,19 @@ fn no_frame() -> ApiError {
 }
 
 impl Stream {
+    fn sub_missing(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|live| missing_sub_stream(self.using_main, live.state()))
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(live) = &self.live {
+            live.request_stop();
+        }
+    }
+
     fn jpeg(&self, previous: Option<Instant>) -> Option<Jpeg> {
         let live = self.live.as_ref()?;
         if !live.state().is_healthy() {
@@ -262,7 +368,7 @@ impl Stream {
         mut allowed: impl FnMut() -> bool,
     ) -> Option<Jpeg> {
         let deadline = Instant::now() + FRAME_WAIT;
-        while Instant::now() < deadline && allowed() {
+        while Instant::now() < deadline && !self.stopped.load(Ordering::Acquire) && allowed() {
             if let Some(jpeg) = self.jpeg(previous) {
                 return Some(jpeg);
             }
@@ -273,6 +379,17 @@ impl Stream {
         }
         None
     }
+}
+
+fn missing_sub_stream(using_main: bool, state: SessionState) -> bool {
+    !using_main
+        && matches!(
+            state,
+            SessionState::Offline {
+                failure: FailureKind::NotFound,
+                ..
+            }
+        )
 }
 
 impl Drop for Stream {
@@ -305,7 +422,7 @@ struct Mjpeg {
     slot: Arc<Slot>,
     stream: Arc<Stream>,
     session: Arc<SessionInfo>,
-    id: ChannelId,
+    key: Key,
     _viewer: Viewer,
     part: Cursor<Vec<u8>>,
     previous: Option<Instant>,
@@ -319,16 +436,12 @@ impl Mjpeg {
         if self.previous.is_some() {
             thread::sleep(FRAME_INTERVAL.saturating_sub(self.last_sent.elapsed()));
         }
-        let jpeg = self.stream.wait_for_jpeg(self.previous, || {
-            if let Some((at, allowed)) = self.checked
-                && at.elapsed() < Duration::from_secs(1)
-            {
-                return allowed;
+        let jpeg = self.next_frame().or_else(|| {
+            if !self.session.fresh() || !self.stream.sub_missing() {
+                return None;
             }
-            let allowed =
-                self.session.fresh() && self.session.app.can_on_channel(&self.id, Action::ViewLive);
-            self.checked = Some((Instant::now(), allowed));
-            allowed
+            self.stream = self.slot.refresh(&self.session.app, &self.key).ok()?;
+            self.next_frame()
         });
         let Some(jpeg) = jpeg else { return false };
         let mut part = format!(
@@ -346,6 +459,26 @@ impl Mjpeg {
         self.last_sent = Instant::now();
         *self.slot.touched.lock() = self.last_sent;
         true
+    }
+
+    fn next_frame(&mut self) -> Option<Jpeg> {
+        self.stream.wait_for_jpeg(self.previous, || {
+            if self.slot.evicted.load(Ordering::Acquire) {
+                return false;
+            }
+            if let Some((at, allowed)) = self.checked
+                && at.elapsed() < Duration::from_secs(1)
+            {
+                return allowed;
+            }
+            let allowed = self.session.fresh()
+                && self
+                    .session
+                    .app
+                    .can_on_channel(&self.key.0, Action::ViewLive);
+            self.checked = Some((Instant::now(), allowed));
+            allowed
+        })
     }
 }
 
@@ -382,6 +515,21 @@ fn encode(frame: &Frame) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_missing_substream_is_eligible_for_main_fallback() {
+        let offline = |failure| SessionState::Offline {
+            failure,
+            detail: String::new(),
+        };
+        assert!(missing_sub_stream(false, offline(FailureKind::NotFound)));
+        assert!(!missing_sub_stream(true, offline(FailureKind::NotFound)));
+        assert!(!missing_sub_stream(
+            false,
+            offline(FailureKind::Authentication)
+        ));
+        assert!(!missing_sub_stream(false, SessionState::Playing));
+    }
 
     #[test]
     fn jpeg_converts_bgra_and_ignores_alpha() {

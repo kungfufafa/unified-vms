@@ -344,28 +344,57 @@
         const image = el("img");
         image.alt = "";
         image.hidden = true;
+        const continuous = allowed && !snapshotWall;
+        let retryTimer;
+        let recovering = false;
+        function openStream() {
+          image.src = "/api" + qualityPath(channel, "stream.mjpeg") + "&retry=" + Date.now();
+        }
+        function retryStream() {
+          if (!continuous || signal.aborted || retryTimer !== undefined) return;
+          retryTimer = setTimeout(() => {
+            retryTimer = undefined;
+            if (!signal.aborted) openStream();
+          }, 2000);
+        }
         image.onload = () => { image.hidden = false; };
-        image.onerror = () => { image.hidden = true; };
+        image.onerror = () => {
+          image.hidden = true;
+          retryStream();
+        };
+        const onStatus = status => {
+          if (!continuous) return;
+          if (status.state === "Playing" && recovering) {
+            recovering = false;
+            retryStream();
+          } else if (!image.hidden && status.state !== "Playing") {
+            recovering = true;
+          }
+        };
         viewport.append(el("span", label, "muted"), image);
         const meta = el("div", undefined, "tile-meta");
         const badge = el("small", allowed ? "Connecting" : label, "badge");
         meta.append(el("strong", channel.name), el("small", [brands[channel.brand], channel.site_name].filter(Boolean).join(" · ")), badge);
         article.append(viewport, meta);
         $("wall").append(article);
-        if (allowed && !snapshotWall) image.src = "/api" + qualityPath(channel, "stream.mjpeg");
-        return {channel, image, badge, allowed};
+        if (continuous) {
+          signal.addEventListener("abort", () => clearTimeout(retryTimer), {once:true});
+          openStream();
+        }
+        return {channel, image, badge, allowed, onStatus};
       }).filter(tile => tile.allowed);
       if (snapshotWall && tiles.length) refreshSnapshots(tiles, signal);
       if (tiles.length) refreshStatus(tiles, signal);
       if (focus) renderFocus(focus, signal);
     }
     async function refreshStatus(tiles, signal) {
-      for (const {channel, badge} of tiles) {
+      for (const {channel, badge, onStatus} of tiles) {
         if (signal.aborted) return;
         try {
           const status = await api(qualityPath(channel, "status"), {signal});
           badge.textContent = status.label;
           badge.classList.toggle("live", status.state === "Playing");
+          onStatus(status);
         } catch { if (!signal.aborted) badge.textContent = "Unavailable"; }
       }
       if (!signal.aborted) setTimeout(() => refreshStatus(tiles, signal), 2500);

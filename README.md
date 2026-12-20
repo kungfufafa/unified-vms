@@ -39,8 +39,9 @@ prerequisites as the desktop app:
 cargo run -p unified-vms-gateway -- --listen 0.0.0.0:8080
 ```
 
-Open `http://<gateway-computer-LAN-IP>:8080` on a phone or laptop on the same network. On
-the first run, create the administrator, then a site, and add devices. Use the live wall to
+On the gateway computer, first open `http://127.0.0.1:8080` to create the administrator.
+Then open `http://<gateway-computer-LAN-IP>:8080` on a phone or laptop on the same network,
+sign in, create a site, and add devices. Use the live wall to
 filter cameras, take snapshots, and use PTZ or search recordings where the device supports them.
 Local and serial connections use the existing vendor adapters: Imou uses the device serial
 and safety code; a compatible LAN camera can also be added with its Generic RTSP path.
@@ -51,7 +52,7 @@ the browser always has connections available for controls.
 Use plain HTTP only on a trusted LAN: passwords, sessions and camera video are not encrypted.
 For ongoing access, initialize the first account on loopback before exposing the gateway, and use
 an HTTPS reverse proxy that preserves the Host header, does not buffer MJPEG, and forwards to the
-loopback gateway started with `--secure-cookies`. A browser can install the web app over HTTPS
+loopback gateway started with `--secure-cookies` (which disables first-run setup). A browser can install the web app over HTTPS
 where supported. Do not expose the HTTP listener to the public internet.
 
 Without `--listen` (or `VMS_GATEWAY_LISTEN`), the gateway only listens on `127.0.0.1:8080`.
