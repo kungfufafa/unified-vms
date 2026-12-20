@@ -148,9 +148,46 @@ dialog::backdrop { background: #0a0d12b3; }
 .login { margin: clamp(2rem, 12vh, 7rem) auto 1rem; width: min(420px, calc(100% - 2rem)); }
 .login form { margin-top: 1rem; }
 .banner { padding: .6rem 1rem; background: var(--card); }
+.users-workspace { display: grid; grid-template-columns: minmax(200px, 270px) minmax(0, 1fr); align-items: start; gap: .8rem; }
+.user-roster > header, .user-editor-head { border-bottom: 1px solid var(--border); padding-bottom: .65rem; }
+.user-editor-head { flex-wrap: wrap; }
+.user-editor-head > div { flex: 1 1 10rem; min-width: 0; }
+.user-list { list-style: none; padding: 0 3px 3px; margin-bottom: 0; max-height: min(54dvh, 32rem); overflow-y: auto; }
+.user-list li + li { margin-top: .35rem; }
+.user-list button { display: flex; align-items: flex-start; gap: .6rem; text-align: left; width: 100%; padding: .55rem; }
+.user-avatar { display: grid; place-items: center; width: 2.25rem; height: 2.25rem; flex: none; border: 1px solid var(--border); border-radius: 6px; background: var(--selected); color: var(--accent-ink); font-weight: 700; }
+.user-summary { min-width: 0; overflow-wrap: anywhere; }
+.user-badges { display: flex; flex-wrap: wrap; gap: .3rem; margin-top: .25rem; }
+.user-badges span { border: 1px solid var(--border); border-radius: 4px; padding: 0 .3rem; font-size: .78rem; color: var(--text-2); }
+.user-badges .disabled-badge { color: var(--warn); }
+.user-roles { padding: 0; border: 0; margin: 0; min-width: 0; }
+.user-roles legend { padding: 0; margin-bottom: .3rem; }
+.user-notice { border: 1px solid var(--border); background: var(--bg-deep); border-radius: 6px; padding: .7rem; }
+.user-notice .eyebrow { margin: 0; }
+.camera-grants > .actions { margin-top: .45rem; }
+.camera-grant { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .35rem; padding: .15rem .35rem; border: 1px solid var(--border); background: var(--card); border-radius: 4px; overflow-wrap: anywhere; }
+.camera-grant button { min-height: 24px; padding: 0 .35rem; }
+.password-field { display: grid; gap: .3rem; min-width: 0; }
+.password-strength { display: grid; grid-template-columns: repeat(4, 1fr); gap: .25rem; }
+.password-strength span { height: 4px; border-radius: 2px; background: var(--border); }
+.password-strength .filled { background: var(--warn); }
+.password-strength.ready .filled { background: var(--ok); }
+.grant-scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: 6px; }
+.grant-matrix { width: 100%; border-collapse: collapse; background: var(--bg-deep); }
+.grant-matrix th, .grant-matrix td { padding: .35rem; border-bottom: 1px solid var(--border); text-align: center; }
+.grant-matrix thead { color: var(--muted); background: var(--raised); font-size: .75rem; }
+.grant-matrix th:first-child { text-align: left; min-width: 5rem; overflow-wrap: anywhere; }
+.grant-matrix tr:last-child > * { border-bottom: 0; }
+.grant-matrix input { width: 1.05rem; height: 1.05rem; margin: .25rem; vertical-align: middle; accent-color: var(--accent); }
+.user-save { justify-content: flex-end; }
+.user-success { color: var(--ok); }
 @media (max-width: 1050px) {
   .focus { grid-template-columns: minmax(0, 1fr); }
   .datetime-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (min-width: 768px) and (max-width: 980px), (max-width: 650px) {
+  .users-workspace { grid-template-columns: minmax(0, 1fr); }
+  .user-list { max-height: 13rem; }
 }
 @media (max-width: 767px) {
   .workspace { grid-template-columns: minmax(0, 1fr); }
@@ -165,6 +202,7 @@ dialog::backdrop { background: #0a0d12b3; }
   .content { padding: .65rem; }
 }
 @media (max-width: 639px) {
+  .user-name-row { grid-template-columns: minmax(0, 1fr); }
   .datetime-row { grid-template-columns: 1fr; }
   .datetime-row input { font-size: 16px; min-height: 40px; }
   .wall-3 .tile { min-height: 75px; }

@@ -448,6 +448,11 @@ impl AppService {
         self.db.lock().grants(id)
     }
 
+    pub fn user_created_at(&self, id: &UserId) -> VmsResult<chrono::DateTime<chrono::Utc>> {
+        self.authorize(Action::ManageUsers, &AccessTarget::global())?;
+        self.db.lock().user_created_at(id)
+    }
+
     /// Change a user's display name, role, disabled flag and grants (replacing all grants).
     pub fn update_user_access(&self, user: &User, grants: &[Grant]) -> VmsResult<()> {
         let admin = self.authorize(Action::ManageUsers, &AccessTarget::global())?;
@@ -585,10 +590,19 @@ impl AppService {
     /// Whether the signed-in user may do `action` everywhere (on the global target), for
     /// showing or hiding controls. A denial isn't audited; `false` without a session.
     pub fn can(&self, action: Action) -> bool {
+        self.can_at(action, &AccessTarget::global())
+    }
+
+    pub fn can_on_site(&self, id: &SiteId, action: Action) -> bool {
+        self.can_at(action, &AccessTarget::site(id.clone()))
+    }
+
+    fn can_at(&self, action: Action, target: &AccessTarget) -> bool {
         self.refresh_session();
-        self.session.read().as_ref().is_some_and(|s| {
-            vms_domain::is_allowed(&s.user, &s.grants, action, &AccessTarget::global())
-        })
+        self.session
+            .read()
+            .as_ref()
+            .is_some_and(|s| vms_domain::is_allowed(&s.user, &s.grants, action, target))
     }
 
     /// Whether `action` is allowed on channel `id`, without auditing a denial. `false` for a

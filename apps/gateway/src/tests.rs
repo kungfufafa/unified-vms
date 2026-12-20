@@ -84,6 +84,23 @@ impl Fixture {
             .unwrap()
     }
 
+    fn put(&self, path: &str, data: Value, cookie: &str) -> Response<ureq::Body> {
+        self.http
+            .put(format!("{}{path}", self.address))
+            .header("Cookie", cookie)
+            .header("Content-Type", "application/json")
+            .send(data.to_string())
+            .unwrap()
+    }
+
+    fn delete(&self, path: &str, cookie: &str) -> Response<ureq::Body> {
+        self.http
+            .delete(format!("{}{path}", self.address))
+            .header("Cookie", cookie)
+            .call()
+            .unwrap()
+    }
+
     fn bootstrap(&self) -> Response<ureq::Body> {
         self.post(
             "/api/bootstrap",
@@ -144,6 +161,295 @@ fn session(response: &Response<ureq::Body>) -> &str {
         .unwrap();
     assert!(cookie.contains("HttpOnly; SameSite=Lax; Path=/; Max-Age=43200"));
     cookie.split(';').next().unwrap()
+}
+
+#[test]
+fn catalog_edits_and_removals_are_scoped_and_validate_existing_records() {
+    let f = Fixture::new();
+    let anonymous = body(f.get("/api/health", ""), 200);
+    assert!(anonymous.get("permissions").is_none());
+    let bootstrap = f.bootstrap();
+    let admin = session(&bootstrap).to_string();
+    let all = json!({ "manage_users": true, "manage_devices": true });
+    assert_eq!(body(bootstrap, 201)["permissions"], all);
+    assert_eq!(body(f.get("/api/health", &admin), 200)["permissions"], all);
+
+    let channel = f.add_channel(Vendor::GenericRtsp);
+    let device = &body(f.get("/api/devices", &admin), 200)[0];
+    let site_id = device["site_id"].as_str().unwrap();
+    let site_path = format!("/api/sites/{site_id}");
+    let device_path = format!("/api/devices/{}", channel.device_id);
+    let rename = json!({"name":" Renamed site ", "timezone":"Asia/Jakarta"});
+    let edited = body(f.put(&site_path, rename.clone(), &admin), 200);
+    assert_eq!(edited["id"], site_id);
+    assert_eq!(edited["name"], "Renamed site");
+    assert_eq!(edited["timezone"], "Asia/Jakarta");
+    assert_eq!(f.delete(&site_path, &admin).status(), 400);
+    assert_eq!(
+        f.put(&site_path, json!({"name":"Site","timezone":"bad"}), &admin)
+            .status(),
+        400
+    );
+
+    let edit = json!({
+        "site_id":site_id, "name":" Updated recorder ", "host":"127.0.0.3",
+        "rtsp_port":8554, "http_port":1234, "https":false
+    });
+    let result = body(f.put(&device_path, edit.clone(), &admin), 200);
+    assert_eq!(result["device"]["id"], channel.device_id.as_str());
+    assert_eq!(result["device"]["name"], "Updated recorder");
+    assert_eq!(result["device"]["vendor"], "generic_rtsp");
+    assert_eq!(result["device"]["http_port"], 1234);
+    assert_eq!(result["device"]["rtsp_port"], 8554);
+    assert_eq!(result["channels"][0]["id"], channel.id.as_str());
+
+    let mut replace = edit.clone();
+    replace["username"] = json!("camera-user");
+    for empty in [replace.clone(), {
+        let mut with_empty_password = replace.clone();
+        with_empty_password["password"] = json!("");
+        with_empty_password
+    }] {
+        assert_eq!(
+            body(f.put(&device_path, empty, &admin), 400)["error"],
+            "A password is required with a username."
+        );
+    }
+    replace["password"] = json!(ACCOUNT);
+    let replacement = body(f.put(&device_path, replace, &admin), 200);
+    assert!(replacement["device"].get("credential_ref").is_none());
+    assert!(replacement["device"].get("password").is_none());
+    let mut moved = edit.clone();
+    moved["host"] = json!("127.0.0.4");
+    assert_eq!(f.put(&device_path, moved.clone(), &admin).status(), 400);
+    moved["clear_credential"] = json!(true);
+    assert_eq!(
+        body(f.put(&device_path, moved, &admin), 200)["device"]["host"],
+        "127.0.0.4"
+    );
+
+    let operator = json!({
+        "username":"op", "display_name":"Operator", "password":ACCOUNT, "role":"operator",
+        "grants":[{"site_id":site_id, "action":"view_live"}]
+    });
+    assert_eq!(f.post("/api/users", operator, &admin).status(), 201);
+    let login = f.login("op", ACCOUNT);
+    let op = session(&login).to_string();
+    assert_eq!(
+        body(login, 200)["permissions"],
+        json!({ "manage_users": false, "manage_devices": false })
+    );
+    assert_eq!(f.put(&site_path, rename.clone(), &op).status(), 403);
+    assert_eq!(f.delete(&site_path, &op).status(), 403);
+    assert_eq!(f.put(&device_path, edit.clone(), &op).status(), 403);
+    assert_eq!(f.delete(&device_path, &op).status(), 403);
+    assert_eq!(f.get("/api/users", &op).status(), 403);
+    assert_eq!(f.post("/api/users", json!({}), &op).status(), 403);
+    assert_eq!(
+        f.put(
+            &format!("/api/users/{}", vms_domain::UserId::new()),
+            json!({}),
+            &op
+        )
+        .status(),
+        403
+    );
+    assert_eq!(
+        f.post(
+            &format!("/api/users/{}/password", vms_domain::UserId::new()),
+            json!({}),
+            &op
+        )
+        .status(),
+        403
+    );
+
+    assert_eq!(f.delete(&device_path, &admin).status(), 204);
+    assert_eq!(f.put(&device_path, edit, &admin).status(), 404);
+    assert_eq!(f.delete(&site_path, &admin).status(), 204);
+    assert_eq!(f.put(&site_path, rename, &admin).status(), 404);
+    assert_eq!(body(f.get("/api/sites", &admin), 200), json!([]));
+    assert_eq!(body(f.get("/api/devices", &admin), 200), json!([]));
+}
+
+#[test]
+fn user_management_round_trips_grants_and_enforces_roles() {
+    const REPLACEMENT: &str = "Replacement-Password2";
+    let f = Fixture::new();
+    let bootstrap = f.bootstrap();
+    let owner = session(&bootstrap);
+    let owner_id = body(f.get("/api/health", owner), 200)["user"]["id"].clone();
+    let owner_path = format!("/api/users/{}", owner_id.as_str().unwrap());
+    let site = body(
+        f.post("/api/sites", json!({"name":"HQ","timezone":"UTC"}), owner),
+        201,
+    );
+    let site_id = &site["id"];
+    let existing = body(f.get("/api/users", owner), 200);
+    assert_eq!(existing.as_array().unwrap().len(), 1);
+    assert_eq!(existing[0]["grants"], json!([]));
+
+    let create = json!({
+        "username":"staff", "display_name":"Staff", "password":ACCOUNT, "role":"supervisor",
+        "grants":[{"site_id":site_id,"action":"export"}]
+    });
+    let staff = body(f.post("/api/users", create, owner), 201);
+    let staff_path = format!("/api/users/{}", staff["id"].as_str().unwrap());
+    assert_eq!(
+        staff["grants"][0]["scope"],
+        json!({"kind":"site","id":site_id})
+    );
+    assert_eq!(staff["grants"][0]["action"], "export");
+    assert!(chrono::DateTime::parse_from_rfc3339(staff["created_at"].as_str().unwrap()).is_ok());
+    assert!(staff.get("password").is_none() && staff.get("password_hash").is_none());
+
+    let camera = f.add_channel(Vendor::GenericRtsp);
+    let staff_id = vms_domain::UserId::parse(staff["id"].as_str().unwrap()).unwrap();
+    let mut db = Database::open(f.data_dir.join("vms.sqlite3")).unwrap();
+    let mut staff_grants = db.grants(&staff_id).unwrap();
+    staff_grants.push(vms_domain::Grant {
+        user_id: staff_id.clone(),
+        scope: vms_domain::Scope::Channel(camera.id.clone()),
+        action: vms_domain::Action::ViewLive,
+    });
+    db.set_grants(&staff_id, &staff_grants).unwrap();
+
+    let edit = json!({
+        "display_name":"Shift staff", "role":"operator", "disabled":false,
+        "grants":[{"site_id":site_id, "action":"view_recording"}]
+    });
+    let edited = body(f.put(&staff_path, edit.clone(), owner), 200);
+    assert_eq!(edited["username"], "staff");
+    assert_eq!(edited["display_name"], "Shift staff");
+    assert_eq!(edited["created_at"], staff["created_at"]);
+    assert!(
+        edited["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|grant| grant["action"] == "view_recording")
+    );
+    assert!(
+        edited["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|grant| grant["scope"] == json!({"kind":"channel","id":camera.id}))
+    );
+    let roster = body(f.get("/api/users", owner), 200);
+    assert!(roster.as_array().unwrap().contains(&edited));
+    let mut remove_exception = edit.clone();
+    remove_exception["remove_camera_grants"] =
+        json!([{"channel_id":camera.id, "action":"view_live"}]);
+    let after_removal = body(f.put(&staff_path, remove_exception, owner), 200);
+    assert_eq!(after_removal["grants"].as_array().unwrap().len(), 1);
+    assert_eq!(after_removal["grants"][0]["action"], "view_recording");
+    let staff_login = f.login("staff", ACCOUNT);
+    let staff_cookie = session(&staff_login);
+    assert_eq!(
+        f.put(&staff_path, json!({"grants":[]}), owner).status(),
+        400
+    );
+    assert_eq!(
+        f.post(
+            &format!("{staff_path}/password"),
+            json!({"password":"weak"}),
+            owner
+        )
+        .status(),
+        400
+    );
+    assert_eq!(f.get("/api/sites", staff_cookie).status(), 200);
+    assert_eq!(
+        f.post(
+            &format!("{staff_path}/password"),
+            json!({"password":REPLACEMENT}),
+            owner
+        )
+        .status(),
+        204
+    );
+    assert_eq!(f.get("/api/sites", staff_cookie).status(), 401);
+    assert_eq!(f.login("staff", ACCOUNT).status(), 401);
+    let replacement_login = f.login("staff", REPLACEMENT);
+    assert_eq!(replacement_login.status(), 200);
+    let replacement_cookie = session(&replacement_login);
+    let mut disable = edit.clone();
+    disable["disabled"] = json!(true);
+    assert_eq!(
+        body(f.put(&staff_path, disable, owner), 200)["disabled"],
+        true
+    );
+    assert_eq!(f.get("/api/sites", replacement_cookie).status(), 401);
+    assert_eq!(f.login("staff", REPLACEMENT).status(), 401);
+    assert_eq!(
+        f.put(
+            &owner_path,
+            json!({"display_name":"Admin","role":"administrator","disabled":false,"grants":[]}),
+            owner
+        )
+        .status(),
+        400
+    );
+    assert_eq!(
+        f.put(
+            &owner_path,
+            json!({"display_name":"Admin","role":"system_owner","disabled":true,"grants":[]}),
+            owner
+        )
+        .status(),
+        400
+    );
+
+    assert_eq!(f.post("/api/users", json!({
+        "username":"manager","display_name":"Manager","password":ACCOUNT,"role":"administrator","grants":[]
+    }), owner).status(), 201);
+    let login = f.login("manager", ACCOUNT);
+    let manager = session(&login);
+    assert_eq!(f.post("/api/users", json!({
+        "username":"owner2","display_name":"Owner Two","password":ACCOUNT,"role":"system_owner","grants":[]
+    }), manager).status(), 403);
+    let mut promotion = edit;
+    promotion["role"] = json!("system_owner");
+    assert_eq!(f.put(&staff_path, promotion, manager).status(), 403);
+    assert_eq!(
+        f.put(
+            &owner_path,
+            json!({"display_name":"Admin","role":"system_owner","disabled":false,"grants":[]}),
+            manager
+        )
+        .status(),
+        403
+    );
+    assert_eq!(
+        f.post(
+            &format!("{owner_path}/password"),
+            json!({"password":REPLACEMENT}),
+            manager
+        )
+        .status(),
+        403
+    );
+}
+
+#[test]
+fn self_password_reset_keeps_only_the_callers_session() {
+    let f = Fixture::new();
+    let bootstrap = f.bootstrap();
+    let caller = session(&bootstrap);
+    let sibling = f.login("admin", ACCOUNT);
+    let sibling = session(&sibling);
+    let id = body(f.get("/api/health", caller), 200)["user"]["id"].clone();
+    let path = format!("/api/users/{}/password", id.as_str().unwrap());
+
+    assert_eq!(f.get("/api/sites", sibling).status(), 200);
+    assert_eq!(
+        f.post(&path, json!({"password":"Replacement-Password2"}), caller)
+            .status(),
+        204
+    );
+    assert_eq!(f.get("/api/sites", caller).status(), 200);
+    assert_eq!(f.get("/api/sites", sibling).status(), 401);
 }
 
 #[test]

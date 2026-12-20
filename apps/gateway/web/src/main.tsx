@@ -1,21 +1,24 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
-import { api, brands, message, onSessionExpired, type Brand, type Channel, type Device, type Health, type Quality, type Site, type User } from './api';
+import { api, brands, message, onSessionExpired, type Brand, type Channel, type Device, type Health, type Permissions, type Quality, type Site, type User } from './api';
 import { DeviceForm, Management, SiteForm } from './Catalog';
+import { Users } from './Users';
 import { FocusVideo, Wall } from './Video';
 import { CameraTools, ExportsPanel, AlarmsPanel } from './Parity';
 import './style.css';
 
 type Layout = 1 | 2 | 3;
 type Theme = 'dark' | 'light';
-type View = 'live' | 'alarms' | 'exports' | 'manage';
-const views: Record<View, string> = { live: 'Live wall', alarms: 'Alarms', exports: 'Exports', manage: 'Devices & sites' };
+type View = 'live' | 'alarms' | 'exports' | 'manage' | 'users';
+type AuthResult = { user: User; permissions: Permissions };
+const views: Record<View, string> = { live: 'Live wall', alarms: 'Alarms', exports: 'Exports', manage: 'Devices & sites', users: 'Users' };
+type CatalogModal = { kind: 'site'; site?: Site; needsSite?: boolean } | { kind: 'device'; device?: Device };
 
 function ThemeButton({ theme, toggle }: { theme: Theme; toggle: () => void }) {
   return <button onClick={toggle} aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}>{theme === 'dark' ? '☼ Light' : '☾ Dark'}</button>;
 }
 
-function Auth({ health, notice, signedIn }: { health: Health | null; notice: string; signedIn: (user: User) => void }) {
+function Auth({ health, notice, signedIn }: { health: Health | null; notice: string; signedIn: (result: AuthResult) => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const setup = health?.needs_bootstrap;
@@ -24,7 +27,7 @@ function Auth({ health, notice, signedIn }: { health: Health | null; notice: str
     const data = Object.fromEntries(new FormData(event.currentTarget));
     setBusy(true);
     setError('');
-    try { signedIn((await api<{ user: User }>(setup ? '/bootstrap' : '/auth/login', { data, auth: false })).user); }
+    try { signedIn(await api<AuthResult>(setup ? '/bootstrap' : '/auth/login', { data, auth: false })); }
     catch (err) { setError(message(err)); }
     finally { setBusy(false); }
   }
@@ -41,7 +44,11 @@ function Auth({ health, notice, signedIn }: { health: Health | null; notice: str
   </main>;
 }
 
-function Workspace({ user, signOut, theme, toggleTheme }: { user: User; signOut: () => void; theme: Theme; toggleTheme: () => void }) {
+function Workspace({ user, permissions, signOut, theme, toggleTheme }: {
+  user: User; permissions?: Permissions; signOut: () => void; theme: Theme; toggleTheme: () => void;
+}) {
+  const canManageDevices = permissions?.manage_devices ?? false;
+  const canManageUsers = permissions?.manage_users ?? false;
   const [catalog, setCatalog] = useState<{ sites: Site[]; devices: Device[]; channels: Channel[] }>({ sites: [], devices: [], channels: [] });
   const [view, setView] = useState<View>('live');
   const [layout, setLayout] = useState<Layout>(2);
@@ -51,7 +58,7 @@ function Workspace({ user, signOut, theme, toggleTheme }: { user: User; signOut:
   const [brand, setBrand] = useState<Brand | 'all'>('all');
   const [siteId, setSite] = useState('');
   const [drawer, setDrawer] = useState(false);
-  const [modal, setModal] = useState<'site' | 'site-required' | 'device' | null>(null);
+  const [modal, setModal] = useState<CatalogModal | null>(null);
   const [retry, setRetry] = useState(0);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
@@ -80,7 +87,12 @@ function Workspace({ user, signOut, theme, toggleTheme }: { user: User; signOut:
   const selectView = (next: View) => { setView(next); setDrawer(false); if (next === 'live') setFocus(null); };
   const resetWall = () => { setPage(0); setFocus(null); setView('live'); };
   const saved = () => { setModal(null); void refresh().catch(err => setError(message(err))); };
-  const addDevice = () => setModal(sites.length ? 'device' : 'site-required');
+  const addDevice = () => setModal(sites.length ? { kind: 'device' } : { kind: 'site', needsSite: true });
+  async function removeSite(id: string) {
+    await api('/sites/' + encodeURIComponent(id), { method: 'DELETE' });
+    if (siteId === id) setSite('');
+    await refresh();
+  }
 
   return <div className="workspace">
     <header className="topbar">
@@ -114,7 +126,8 @@ function Workspace({ user, signOut, theme, toggleTheme }: { user: User; signOut:
     <aside id="sidebar" className={drawer ? 'sidebar open' : 'sidebar'} onKeyDown={event => { if (event.key === 'Escape') setDrawer(false); }}>
       <div className="sidebar-label">Workspace</div>
       <nav aria-label="Workspace">
-        {(Object.entries(views) as [View, string][]).map(([value, label]) => <button key={value} aria-current={view === value ? 'page' : undefined} onClick={() => selectView(value)}>{label}</button>)}
+        {(Object.entries(views) as [View, string][]).filter(([value]) => value !== 'users' || canManageUsers)
+          .map(([value, label]) => <button key={value} aria-current={view === value ? 'page' : undefined} onClick={() => selectView(value)}>{label}</button>)}
       </nav>
       <div className="sidebar-label">Camera sources</div>
       <label className="site-filter">Site<select aria-label="Filter by site" value={siteId} onChange={event => { setSite(event.target.value); resetWall(); }}>
@@ -136,7 +149,7 @@ function Workspace({ user, signOut, theme, toggleTheme }: { user: User; signOut:
         })}
         {!sites.length && <p className="muted">No sites configured.</p>}
       </div>
-      <button className="primary sidebar-add" onClick={() => { setDrawer(false); addDevice(); }}>+ Add device</button>
+      {canManageDevices && <button className="primary sidebar-add" onClick={() => { setDrawer(false); addDevice(); }}>+ Add device</button>}
     </aside>
     <main className="content">
       <div className="section-head view-heading">
@@ -152,14 +165,18 @@ function Workspace({ user, signOut, theme, toggleTheme }: { user: User; signOut:
       </div> : visible.length ? <Wall key={`${layout}:${current}:${quality}:${retry}:${brand}:${siteId}`}
         channels={visible} columns={layout} quality={quality} onFocus={openCamera} />
         : <div className="panel empty"><h2>{loading ? 'Loading cameras…' : 'No cameras match this view'}</h2>
-          {!loading && <p className="muted">Change the filters or add a device to start monitoring.</p>}</div>)}
+          {!loading && <p className="muted">{canManageDevices ? 'Change the filters or add a device to start monitoring.' : 'Change the filters to find available cameras.'}</p>}</div>)}
       {view === 'alarms' && <AlarmsPanel />}
       {view === 'exports' && <ExportsPanel />}
-      {view === 'manage' && <Management sites={sites} devices={devices} addSite={() => setModal('site')} addDevice={addDevice}
+      {view === 'manage' && <Management sites={sites} devices={devices} canManageDevices={canManageDevices}
+        addSite={() => setModal({ kind: 'site' })} addDevice={addDevice}
+        editSite={site => setModal({ kind: 'site', site })} editDevice={device => setModal({ kind: 'device', device })}
+        onRemoveSite={removeSite}
         onRemove={async id => { await api('/devices/' + encodeURIComponent(id), { method: 'DELETE' }); await refresh(); }} />}
+      {view === 'users' && canManageUsers && <Users actor={user} sites={sites} channels={channels} />}
     </main>
-    {(modal === 'site' || modal === 'site-required') && <SiteForm close={() => setModal(null)} saved={saved} needsSite={modal === 'site-required'} />}
-    {modal === 'device' && <DeviceForm sites={sites} close={() => setModal(null)} saved={saved} />}
+    {canManageDevices && modal?.kind === 'site' && <SiteForm site={modal.site} close={() => setModal(null)} saved={saved} needsSite={!!modal.needsSite} />}
+    {canManageDevices && modal?.kind === 'device' && <DeviceForm device={modal.device} sites={sites} close={() => setModal(null)} saved={saved} />}
   </div>;
 }
 
@@ -196,11 +213,11 @@ function App() {
   }
   if (health?.authenticated && health.user) return <>
     {notice && <p className="error banner" role="alert">{notice}</p>}
-    <Workspace user={health.user} signOut={() => void signOut()} theme={theme} toggleTheme={toggleTheme} />
+    <Workspace user={health.user} permissions={health.permissions} signOut={() => void signOut()} theme={theme} toggleTheme={toggleTheme} />
   </>;
   return <div className="auth-shell">
     <header className="topbar"><span className="wordmark"><img src="/icon.svg" alt="" />Unified VMS</span><ThemeButton theme={theme} toggle={toggleTheme} /></header>
-    <Auth health={health} notice={notice} signedIn={user => { setHealth({ authenticated: true, needs_bootstrap: false, user }); setNotice(''); }} />
+    <Auth health={health} notice={notice} signedIn={result => { setHealth({ authenticated: true, needs_bootstrap: false, ...result }); setNotice(''); }} />
   </div>;
 }
 
