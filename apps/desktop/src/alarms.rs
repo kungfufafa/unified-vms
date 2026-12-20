@@ -77,7 +77,7 @@ impl LiveAlarms {
         self.stop.is_some()
     }
 
-    fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) {
         if let Some(stop) = self.stop.take() {
             stop.store(true, Ordering::Relaxed);
         }

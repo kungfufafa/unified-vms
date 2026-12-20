@@ -171,17 +171,30 @@ impl Gateway {
     }
 
     pub fn logout(&self) {
-        let Some((cookie, _)) = self.session.write().ok().and_then(|mut state| state.take()) else {
-            return;
-        };
+        let _ = self.start_logout();
+    }
+
+    pub fn logout_before_close(&self) {
+        if let Some(done) = self.start_logout() {
+            let _ = done.recv_timeout(Duration::from_secs(2));
+        }
+    }
+
+    fn start_logout(&self) -> Option<std::sync::mpsc::Receiver<()>> {
+        let (cookie, _) = self.session.write().ok()?.take()?;
         let http = self.http.clone();
         let url = format!("{}/api/auth/logout", self.origin);
-        let _ = std::thread::Builder::new().spawn(move || {
-            let _ = http
-                .post(url)
-                .header("Cookie", cookie.expose())
-                .send_empty();
-        });
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _ = http
+                    .post(url)
+                    .header("Cookie", cookie.expose())
+                    .send_empty();
+                let _ = done.send(());
+            })
+            .ok()?;
+        Some(finished)
     }
 
     pub fn refresh(&self) -> VmsResult<bool> {
@@ -509,7 +522,12 @@ mod tests {
         }));
         let playback = desktop.stream(&channel.id, Want::Play(range)).unwrap();
         assert_frame(playback.source);
-        desktop.logout();
+        let cookie = client.cookie().unwrap();
+        client.logout_before_close();
+        assert!(matches!(
+            client.request("/api/catalog", Some(&cookie), None, None),
+            Err(VmsError::Unauthenticated)
+        ));
         stop.store(true, Ordering::Relaxed);
         server_worker.join().unwrap();
     }

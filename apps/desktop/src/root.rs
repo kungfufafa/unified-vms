@@ -467,8 +467,9 @@ impl Root {
             return;
         }
         self.closing = true;
-        if self.app.remote().is_some() {
-            self.app.logout();
+        if let Some(gateway) = self.app.remote() {
+            self.alarms.stop();
+            gateway.logout_before_close();
         }
         crate::telemetry::begin_shutdown();
         self.session_gen += 1;
