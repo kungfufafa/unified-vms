@@ -286,6 +286,7 @@ jobs:
           for e in hlsdemux curlhttpsrc tsdemux rtspsrc uridecodebin rtph264depay rtph265depay h264parse h265parse mp4mux filesink videoconvert videoscale videorate appsink avdec_h264 avdec_h265 vtdec souphttpsrc multipartdemux jpegdec; do
             "$gst/bin/gst-inspect-1.0" --exists "$e" || { echo "::error::bundled GStreamer is missing $e"; exit 1; }
           done
+          GIO_MODULE_DIR="$gst/lib/gio/modules" python3 scripts/smoke-gateway-https.py "$gst/bin/gst-launch-1.0"
           unset GST_PLUGIN_SYSTEM_PATH_1_0 GST_PLUGIN_SCANNER_1_0 GST_REGISTRY_1_0
           VMS_DATA_DIR="$RUNNER_TEMP/vms-smoke" "$app/Contents/MacOS/unified-vms" > "$RUNNER_TEMP/app.log" 2>&1 &
           pid=$!
@@ -327,6 +328,9 @@ jobs:
             & "$($stage.FullName)\bin\gst-inspect-1.0.exe" --exists $e
             if ($LASTEXITCODE -ne 0) { throw "bundled GStreamer is missing $e" }
           }
+          $env:GIO_MODULE_DIR = "$($stage.FullName)\lib\gio\modules"
+          python scripts/smoke-gateway-https.py "$($stage.FullName)\bin\gst-launch-1.0.exe" "C:\Program Files\Git\usr\bin\openssl.exe"
+          if ($LASTEXITCODE -ne 0) { throw "bundled GStreamer HTTPS smoke test failed" }
           $setup = Get-ChildItem dist -Filter '*-windows-x86_64-setup.exe' | Select-Object -First 1
           if (-not $setup) { throw 'Windows installer *-setup.exe missing from dist' }
           $hdr = [System.IO.File]::ReadAllBytes($setup.FullName)[0..1023]

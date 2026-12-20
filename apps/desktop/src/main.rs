@@ -90,9 +90,10 @@ fn use_bundled_gstreamer(data_dir: &std::path::Path) {
     else {
         return;
     };
-    let (plugins, scanner) = if cfg!(windows) {
+    let (prefix, plugins, scanner) = if cfg!(windows) {
         let prefix = exe_dir.join("..");
         (
+            prefix.clone(),
             prefix.join("lib").join("gstreamer-1.0"),
             prefix
                 .join("libexec")
@@ -102,20 +103,27 @@ fn use_bundled_gstreamer(data_dir: &std::path::Path) {
     } else if cfg!(target_os = "macos") {
         let prefix = exe_dir.join("../Frameworks/GStreamer");
         (
+            prefix.clone(),
             prefix.join("plugins"),
             prefix.join("libexec").join("gst-plugin-scanner"),
         )
     } else {
         return;
     };
-    if !plugins.is_dir() || std::env::var_os("GST_PLUGIN_SYSTEM_PATH_1_0").is_some() {
+    if !plugins.is_dir() {
         return;
     }
     // SAFETY: called at the start of `main`, before any other thread exists.
     unsafe {
-        std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", &plugins);
-        std::env::set_var("GST_PLUGIN_SCANNER_1_0", scanner);
-        std::env::set_var("GST_REGISTRY_1_0", data_dir.join("gstreamer-registry.bin"));
+        let gio = prefix.join("lib").join("gio").join("modules");
+        if gio.is_dir() && std::env::var_os("GIO_MODULE_DIR").is_none() {
+            std::env::set_var("GIO_MODULE_DIR", gio);
+        }
+        if std::env::var_os("GST_PLUGIN_SYSTEM_PATH_1_0").is_none() {
+            std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", &plugins);
+            std::env::set_var("GST_PLUGIN_SCANNER_1_0", scanner);
+            std::env::set_var("GST_REGISTRY_1_0", data_dir.join("gstreamer-registry.bin"));
+        }
     }
 }
 
