@@ -155,10 +155,7 @@ function UserEditor({ actor, record, sites, channels, onSaved, onCancel }: {
         <legend className="eyebrow">Role</legend>
         <div className="actions">
           {(Object.keys(roles) as Role[]).filter(value => value !== 'system_owner' || actorIsOwner || record?.role === value).map(value =>
-            <button key={value} type="button" aria-pressed={value === role} onClick={() => {
-              setRole(value);
-              setGrants(previous => previous.filter(grant => allowed(value, grant.action)));
-            }}>{roles[value]}</button>)}
+            <button key={value} type="button" aria-pressed={value === role} onClick={() => setRole(value)}>{roles[value]}</button>)}
         </div>
       </fieldset>
       {record && <label className="check"><input type="checkbox" checked={disabled} disabled={locked || isSelf}
