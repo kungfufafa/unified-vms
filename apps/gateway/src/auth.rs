@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 use rand::RngCore;
 use tiny_http::Request;
 use vms_application::AppService;
+use vms_domain::UserId;
 
 const COOKIE: &str = "uvms_session";
 const TTL: Duration = Duration::from_secs(12 * 60 * 60);
@@ -56,17 +58,25 @@ pub(crate) struct Sessions(RwLock<HashMap<String, Arc<SessionInfo>>>);
 pub(crate) struct SessionInfo {
     pub(crate) app: Arc<AppService>,
     pub(crate) alarms: crate::alarms::Hub,
+    user_id: UserId,
     expires: Instant,
+    revoked: AtomicBool,
 }
 
 impl SessionInfo {
     pub(crate) fn fresh(&self) -> bool {
-        Instant::now() < self.expires
+        !self.revoked.load(Ordering::Acquire) && Instant::now() < self.expires
+    }
+
+    fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+        self.alarms.stop();
+        self.app.logout();
     }
 }
 
 impl Sessions {
-    pub(crate) fn issue(&self, app: AppService) -> String {
+    pub(crate) fn issue(&self, app: AppService, user_id: UserId) -> String {
         let mut bytes = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut bytes);
         let token = hex::encode(bytes);
@@ -75,7 +85,9 @@ impl Sessions {
             Arc::new(SessionInfo {
                 app: Arc::new(app),
                 alarms: crate::alarms::Hub::default(),
+                user_id,
                 expires: Instant::now() + TTL,
+                revoked: AtomicBool::new(false),
             }),
         );
         token
@@ -87,11 +99,23 @@ impl Sessions {
     }
 
     pub(crate) fn revoke(&self, request: &Request) {
-        if let Some(token) = token(request)
-            && let Some(session) = self.0.write().remove(token)
-        {
-            session.alarms.stop();
-            session.app.logout();
+        let removed = token(request).and_then(|token| self.0.write().remove(token));
+        if let Some(session) = removed {
+            session.revoke();
+        }
+    }
+
+    pub(crate) fn revoke_user(&self, user_id: &UserId, except_token: Option<&str>) {
+        let removed: Vec<_> = self
+            .0
+            .write()
+            .extract_if(|token, session| {
+                &session.user_id == user_id && Some(token.as_str()) != except_token
+            })
+            .map(|(_, session)| session)
+            .collect();
+        for session in removed {
+            session.revoke();
         }
     }
 
@@ -100,7 +124,7 @@ impl Sessions {
     }
 }
 
-fn token(request: &Request) -> Option<&str> {
+pub(crate) fn token(request: &Request) -> Option<&str> {
     if let Some(value) = header(request, "Authorization") {
         let (scheme, token) = value.split_once(' ')?;
         return scheme.eq_ignore_ascii_case("Bearer").then_some(token);

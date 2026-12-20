@@ -334,6 +334,8 @@ fn user_management_round_trips_grants_and_enforces_roles() {
     let after_removal = body(f.put(&staff_path, remove_exception, owner), 200);
     assert_eq!(after_removal["grants"].as_array().unwrap().len(), 1);
     assert_eq!(after_removal["grants"][0]["action"], "view_recording");
+    let staff_login = f.login("staff", ACCOUNT);
+    let staff_cookie = session(&staff_login);
     assert_eq!(
         f.put(&staff_path, json!({"grants":[]}), owner).status(),
         400
@@ -347,6 +349,7 @@ fn user_management_round_trips_grants_and_enforces_roles() {
         .status(),
         400
     );
+    assert_eq!(f.get("/api/sites", staff_cookie).status(), 200);
     assert_eq!(
         f.post(
             &format!("{staff_path}/password"),
@@ -356,14 +359,18 @@ fn user_management_round_trips_grants_and_enforces_roles() {
         .status(),
         204
     );
+    assert_eq!(f.get("/api/sites", staff_cookie).status(), 401);
     assert_eq!(f.login("staff", ACCOUNT).status(), 401);
-    assert_eq!(f.login("staff", REPLACEMENT).status(), 200);
+    let replacement_login = f.login("staff", REPLACEMENT);
+    assert_eq!(replacement_login.status(), 200);
+    let replacement_cookie = session(&replacement_login);
     let mut disable = edit.clone();
     disable["disabled"] = json!(true);
     assert_eq!(
         body(f.put(&staff_path, disable, owner), 200)["disabled"],
         true
     );
+    assert_eq!(f.get("/api/sites", replacement_cookie).status(), 401);
     assert_eq!(f.login("staff", REPLACEMENT).status(), 401);
     assert_eq!(
         f.put(
@@ -413,6 +420,26 @@ fn user_management_round_trips_grants_and_enforces_roles() {
         .status(),
         403
     );
+}
+
+#[test]
+fn self_password_reset_keeps_only_the_callers_session() {
+    let f = Fixture::new();
+    let bootstrap = f.bootstrap();
+    let caller = session(&bootstrap);
+    let sibling = f.login("admin", ACCOUNT);
+    let sibling = session(&sibling);
+    let id = body(f.get("/api/health", caller), 200)["user"]["id"].clone();
+    let path = format!("/api/users/{}/password", id.as_str().unwrap());
+
+    assert_eq!(f.get("/api/sites", sibling).status(), 200);
+    assert_eq!(
+        f.post(&path, json!({"password":"Replacement-Password2"}), caller)
+            .status(),
+        204
+    );
+    assert_eq!(f.get("/api/sites", caller).status(), 200);
+    assert_eq!(f.get("/api/sites", sibling).status(), 401);
 }
 
 #[test]

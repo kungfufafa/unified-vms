@@ -189,7 +189,7 @@ impl Gateway {
                 let user = result?.user;
                 let permissions = permissions(&app);
                 self.sessions.revoke(request);
-                let token = self.sessions.issue(app);
+                let token = self.sessions.issue(app, user.id.clone());
                 let response = json_response(
                     if bootstrap { 201 } else { 200 },
                     json!({ "user": user, "permissions": permissions }),
@@ -362,6 +362,7 @@ impl Gateway {
                         .find(|user| user.id == id)
                         .ok_or_else(|| VmsError::not_found("user", &id))?;
                     let input: UserUpdateInput = json_body(request)?;
+                    let disabling = !existing.disabled && input.disabled;
                     let updated = User {
                         display_name: input.display_name.trim().into(),
                         role: input.role,
@@ -386,13 +387,22 @@ impl Gateway {
                         }));
                     }
                     app.update_user_access(&updated, &grants)?;
+                    if disabling {
+                        self.sessions.revoke_user(&id, None);
+                    }
                     Ok(json_response(200, user_record(app, updated)?))
                 }
                 ["", "api", "users", id, "password"] if method == Method::Post => {
-                    app.authorize(Action::ManageUsers, &AccessTarget::global())?;
+                    let actor = app.authorize(Action::ManageUsers, &AccessTarget::global())?;
                     let id = UserId::parse(id)?;
                     let input: PasswordInput = json_body(request)?;
                     app.reset_user_password(&id, &input.password)?;
+                    let except_token = if actor.id == id {
+                        auth::token(request)
+                    } else {
+                        None
+                    };
+                    self.sessions.revoke_user(&id, except_token);
                     Ok(Response::empty(204).boxed())
                 }
                 ["", "api", "channels", id, operation] => {
