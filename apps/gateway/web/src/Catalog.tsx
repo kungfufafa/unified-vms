@@ -1,11 +1,17 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { api, brands, message, type Brand, type Device, type Site } from './api';
+import { BrandCard, BrandMark, Icon, nativeBrands } from './Chrome';
 
 export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => { ref.current?.showModal(); }, []);
+  useEffect(() => {
+    const dialog = ref.current;
+    dialog?.showModal();
+    // React's autoFocus runs before showModal; opening the dialog otherwise focuses Close.
+    dialog?.querySelector<HTMLElement>('[autofocus], input:not([type="hidden"]), select')?.focus();
+  }, []);
   return <dialog ref={ref} aria-label={title} onCancel={onClose}>
-    <h2>{title}</h2>{children}
+    <header className="dialog-header"><h2>{title}</h2><button type="button" className="icon-button" aria-label={`Close ${title}`} onClick={onClose}><Icon name="x" /></button></header><div className="dialog-body">{children}</div>
   </dialog>;
 }
 
@@ -35,9 +41,11 @@ export function SiteForm({ site, close, saved, needsSite }: { site?: Site; close
   </Modal>;
 }
 
-export function DeviceForm({ device, sites, close, saved }: { device?: Device; sites: Site[]; close: () => void; saved: () => void }) {
-  const [brand, setBrand] = useState<Brand>(device?.brand ?? 'dahua');
-  const [mode, setMode] = useState(device?.mode ?? 'local');
+export function DeviceForm({ device, sites, close, saved, initialBrand }: { device?: Device; sites: Site[]; close: () => void; saved: () => void; initialBrand?: Brand }) {
+  const [brand, setBrand] = useState<Brand>(device?.brand ?? initialBrand ?? 'hikvision');
+  const [mode, setMode] = useState<Device['mode']>(device?.mode ?? (initialBrand === 'imou' ? 'serial' : 'local'));
+  const [step, setStep] = useState<'brand' | 'connect' | 'review'>(device || initialBrand ? 'connect' : 'brand');
+  const [review, setReview] = useState<{ data: Record<string, unknown>; channels: { name?: string }[] } | null>(null);
   const [https, setHttps] = useState(device?.https ?? false);
   const [clearCredential, setClearCredential] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -53,7 +61,6 @@ export function DeviceForm({ device, sites, close, saved }: { device?: Device; s
   }
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const test = (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'test';
     const fields = new FormData(event.currentTarget);
     const data: Record<string, unknown> = Object.fromEntries(fields);
     for (const port of ['http_port', 'rtsp_port']) data[port] = fields.get(port) ? Number(fields.get(port)) : undefined;
@@ -61,17 +68,32 @@ export function DeviceForm({ device, sites, close, saved }: { device?: Device; s
     data.https = device ? https : web && https;
     if (device) data.clear_credential = clearCredential;
     setBusy(true);
-    setFeedback({ error: false, text: test ? 'Testing connection…' : device ? 'Saving…' : 'Checking and saving…' });
+    setFeedback({ error: false, text: device ? 'Saving…' : 'Testing connection…' });
     try {
-      const target = device ? '/devices/' + encodeURIComponent(device.id) : test ? '/devices/test' : '/devices';
-      const result = await api<{ channels: unknown[]; rtsp?: string }>(target, { method: device ? 'PUT' : 'POST', data });
-      if (test) setFeedback({ error: false, text: `Found ${result.channels.length} channel(s). Video: ${result.rtsp ?? 'not checked'}.` });
-      else saved();
+      if (device) {
+        await api('/devices/' + encodeURIComponent(device.id), { method: 'PUT', data });
+        saved();
+      } else {
+        const result = await api<{ channels: { name?: string }[]; rtsp?: string }>('/devices/test', { data });
+        setReview({ data, channels: result.channels });
+        setFeedback({ error: false, text: `Found ${result.channels.length} channel(s). Video: ${result.rtsp ?? 'not checked'}.` });
+        setStep('review');
+      }
     } catch (err) { setFeedback({ error: true, text: message(err) }); }
     finally { setBusy(false); }
   }
+  async function save() {
+    if (!review || busy) return;
+    setBusy(true); setFeedback({ error: false, text: 'Checking and saving…' });
+    try { await api('/devices', { data: review.data }); saved(); }
+    catch (err) { setFeedback({ error: true, text: message(err) }); }
+    finally { setBusy(false); }
+  }
   return <Modal title={device ? 'Edit device' : 'Add device'} onClose={close}>
-    <form onSubmit={submit}>
+    {!device && <div className="wizard-steps">{(['brand', 'connect', 'review'] as const).map((value, index) => <span key={value} className={step === value ? 'active' : ''}><span className="step-number">{index + 1}</span>{value[0].toUpperCase() + value.slice(1)}</span>)}</div>}
+    {step === 'brand' && <><p className="muted">Choose the brand of your recorder or camera.</p><div className="brand-grid">{nativeBrands.map(value => <BrandCard key={value} brand={value} onClick={() => { changeBrand(value); setStep('connect'); }} />)}</div><div className="actions"><button onClick={() => { changeBrand('generic_rtsp'); setStep('connect'); }}>Generic RTSP</button><button onClick={close}>Cancel</button></div></>}
+    <form onSubmit={submit} hidden={step !== 'connect'}>
+      <fieldset disabled={busy}>
       <label>Name<input name="name" defaultValue={device?.name} required maxLength={120} /></label>
       <div className="form-row">
         <label>Site<select name="site_id" defaultValue={device?.site_id} required>{sites.map(site => <option key={site.id} value={site.id}>{site.name}</option>)}</select></label>
@@ -98,14 +120,16 @@ export function DeviceForm({ device, sites, close, saved }: { device?: Device; s
         onChange={event => setClearCredential(event.target.checked)} /> Clear saved credentials</label>}
       {generic && !device && <div className="form-row"><label>Main RTSP path<input name="live_path" placeholder="/live/main" required /></label>
         <label>Sub RTSP path (optional)<input name="sub_path" placeholder="/live/sub" /></label></div>}
+      </fieldset>
       {!device && <p className="muted">{cloud ? 'Use a vendor-issued access token.' : brand === 'imou' ? 'For compatible Imou LAN streams, choose RTSP.' : generic ? 'Use a path starting with /, without a hostname or credentials.' : serial ? 'The device must be online with P2P enabled.' : 'The gateway must be able to reach the device on your network.'}</p>}
       {feedback.text && <p className={feedback.error ? 'error' : 'muted'} role={feedback.error ? 'alert' : 'status'}>{feedback.text}</p>}
       <div className="actions">
-        {!device && <button type="submit" value="test" disabled={busy}>Test connection</button>}
-        <button type="submit" value="save" className="primary" disabled={busy}>Save device</button>
+        {!device && <button type="button" disabled={busy} onClick={() => setStep('brand')}>Back</button>}
+        <button type="submit" className="primary" disabled={busy}>{device ? 'Save device' : busy ? 'Testing connection…' : 'Test connection & review'}</button>
         <button type="button" onClick={close}>Cancel</button>
       </div>
     </form>
+    {step === 'review' && review && <section className="review"><BrandMark brand={brand} /><h2>Review device</h2><dl><dt>Name</dt><dd>{String(review.data.name)}</dd><dt>Address</dt><dd>{String(review.data.host)}</dd><dt>Channels</dt><dd>{review.channels.length}</dd></dl><p className={feedback.error ? 'error' : 'muted'} role={feedback.error ? 'alert' : 'status'}>{feedback.text}</p><div className="actions"><button disabled={busy} onClick={() => setStep('connect')}>Back</button><button className="primary" disabled={busy} onClick={() => void save()}>{busy ? 'Saving device…' : 'Add device'}</button><button onClick={close}>Cancel</button></div></section>}
   </Modal>;
 }
 

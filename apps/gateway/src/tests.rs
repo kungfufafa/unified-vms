@@ -1003,6 +1003,42 @@ fn serves_public_html_react_bundle_manifest_and_icon() {
 }
 
 #[test]
+fn serves_shared_gpui_artwork_before_authentication() {
+    let f = Fixture::new();
+    for (path, mime, signature) in [
+        ("/brand/logo.png", "image/png", &b"\x89PNG"[..]),
+        (
+            "/brand/auth-control-room.jpg",
+            "image/jpeg",
+            &b"\xff\xd8\xff"[..],
+        ),
+        (
+            "/brand/auth-uvms-vault.jpg",
+            "image/jpeg",
+            &b"\xff\xd8\xff"[..],
+        ),
+        ("/brand/ezviz-dark.png", "image/png", &b"\x89PNG"[..]),
+        ("/brand/ezviz-light.png", "image/png", &b"\x89PNG"[..]),
+        ("/brand/hikvision-dark.svg", "image/svg+xml", &b"<svg"[..]),
+        ("/brand/hikvision-light.svg", "image/svg+xml", &b"<svg"[..]),
+        ("/brand/dahua-dark.svg", "image/svg+xml", &b"<svg"[..]),
+        ("/brand/dahua-light.svg", "image/svg+xml", &b"<svg"[..]),
+        ("/brand/imou-dark.svg", "image/svg+xml", &b"<svg"[..]),
+        ("/brand/imou-light.svg", "image/svg+xml", &b"<svg"[..]),
+    ] {
+        let mut asset = f.get(path, "");
+        assert_eq!(asset.status(), 200, "{path}");
+        assert_eq!(asset.headers()["content-type"], mime, "{path}");
+        let bytes = asset.body_mut().read_to_vec().unwrap();
+        assert!(
+            bytes.windows(signature.len()).any(|part| part == signature),
+            "{path}"
+        );
+    }
+    assert_eq!(f.get("/brand/missing.svg", "").status(), 404);
+}
+
+#[test]
 fn streams_simulated_camera_and_shares_session_with_snapshot() {
     let simulator = vms_simulator::SimServer::start(&vms_simulator::SimConfig {
         port: 0,
