@@ -8,6 +8,11 @@ pub(crate) fn asset(path: &str) -> Option<ResponseBox> {
             include_str!("../assets/index.html"),
             "text/html; charset=utf-8",
         ),
+        "/app.js" => (
+            include_str!("../assets/app.js"),
+            "application/javascript; charset=utf-8",
+        ),
+        "/app.css" => (include_str!("../assets/app.css"), "text/css; charset=utf-8"),
         "/manifest.webmanifest" => (
             include_str!("../assets/manifest.webmanifest"),
             "application/manifest+json",
@@ -17,5 +22,5 @@ pub(crate) fn asset(path: &str) -> Option<ResponseBox> {
     };
     let response = content(Response::from_string(data), mime);
     Some(with_header(response, "Content-Security-Policy",
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'").boxed())
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'").boxed())
 }

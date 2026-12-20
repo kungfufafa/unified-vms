@@ -42,7 +42,8 @@ cargo run -p unified-vms-gateway -- --listen 0.0.0.0:8080
 On the gateway computer, first open `http://127.0.0.1:8080` to create the administrator.
 Then open `http://<gateway-computer-LAN-IP>:8080` on a phone or laptop on the same network,
 sign in, create a site, and add devices. Use the live wall to
-filter cameras, take snapshots, and use PTZ or search recordings where the device supports them.
+filter cameras, take snapshots, and use PTZ, live alarms, recording search, and MP4 export where
+the device supports them. Talk uses the browser's microphone and requires HTTPS or localhost.
 Local and serial connections use the existing vendor adapters: Imou uses the device serial
 and safety code; a compatible LAN camera can also be added with its Generic RTSP path.
 Hikvision and EZVIZ serial connections require the corresponding vendor API domain and token.
@@ -60,6 +61,10 @@ It uses the normal Unified VMS data directory and platform password store unless
 `--data-dir` or `VMS_DATA_DIR`. For a trial without a persistent password store, use a
 separate data directory and add `--ephemeral-secrets`: the catalog persists, but saved device
 credentials are lost on restart.
+
+The React frontend is embedded in the gateway binary, so building the Rust workspace does not
+require Node.js. After editing `apps/gateway/web`, run `npm ci && npm run build` there and commit
+the generated `apps/gateway/assets/{index.html,app.js,app.css}` alongside the source.
 
 ## Quick start with a real device
 1. Start Unified VMS and create the first account with **Create administrator**. It becomes the

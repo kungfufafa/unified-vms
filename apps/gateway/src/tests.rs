@@ -1,4 +1,5 @@
 use std::io::{BufRead, BufReader, Read};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -7,9 +8,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tiny_http::Server;
 use ureq::{Agent, http::Response};
-use vms_domain::{Role, User};
+use vms_domain::{Channel, Device, Role, Site, TimeRange, User, Vendor};
 use vms_security::MemorySecretStore;
-use vms_storage::Database;
+use vms_storage::{Database, ExportJob, ExportState};
 
 use super::*;
 
@@ -21,13 +22,16 @@ struct Fixture {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     http: Agent,
+    data_dir: PathBuf,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let db = Database::open_in_memory().unwrap();
+        let data_dir = std::env::temp_dir().join(format!("uvms-gateway-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&data_dir).unwrap();
+        let db = Database::open(data_dir.join("vms.sqlite3")).unwrap();
         let app = AppService::new(db, Arc::new(MemorySecretStore::default()));
-        let gateway = Arc::new(Gateway::new(app.isolated_session(), false));
+        let gateway = Arc::new(Gateway::new(app.isolated_session(), false, &data_dir));
         let server = Server::http("127.0.0.1:0").unwrap();
         let address = format!("http://{}", server.server_addr());
         let stop = Arc::new(AtomicBool::new(false));
@@ -51,6 +55,7 @@ impl Fixture {
             stop,
             worker: Some(worker),
             http,
+            data_dir,
         }
     }
 
@@ -94,6 +99,24 @@ impl Fixture {
             "",
         )
     }
+
+    fn add_channel(&self, vendor: Vendor) -> Channel {
+        let db = Database::open(self.data_dir.join("vms.sqlite3")).unwrap();
+        let site = Site::new(format!("{} test site", vendor.as_str()), "UTC").unwrap();
+        db.upsert_site(&site).unwrap();
+        let host = if vendor == Vendor::GenericRtsp {
+            "127.0.0.2"
+        } else {
+            "127.0.0.1"
+        };
+        let mut device = Device::new(site.id, "Test recorder", vendor, host);
+        device.http_port = 1;
+        device.rtsp_port = 1;
+        db.upsert_device(&device).unwrap();
+        let channel = Channel::new(device.id, 1, "Test camera").unwrap();
+        db.upsert_channel(&channel).unwrap();
+        channel
+    }
 }
 
 impl Drop for Fixture {
@@ -102,6 +125,7 @@ impl Drop for Fixture {
         if let Some(worker) = self.worker.take() {
             worker.join().unwrap();
         }
+        let _ = std::fs::remove_dir_all(&self.data_dir);
     }
 }
 
@@ -127,7 +151,7 @@ fn bootstrap_only_accepts_loopback_peers() {
     use tiny_http::{Header, Method, TestRequest};
 
     let f = Fixture::new();
-    let gateway = Gateway::new(f.app.isolated_session(), false);
+    let gateway = Gateway::new(f.app.isolated_session(), false, &f.data_dir);
     let request = |addr: &str| {
         TestRequest::new()
             .with_method(Method::Post)
@@ -296,7 +320,8 @@ fn sites_devices_and_channels_normal_empty_and_invalid() {
     assert_eq!(channels[0]["brand"], "generic_rtsp");
     assert_eq!(
         channels[0]["capabilities"],
-        json!({"live": true,"snapshot": true,"ptz": false,"recordings": false})
+        json!({"live": true,"snapshot": true,"ptz": false,"recordings": false,
+              "export": false, "alarms_supported": false, "talk_supported": false})
     );
     let status = format!("/api/channels/{id}/status");
     assert_eq!(body(f.get(&status, cookie), 200)["state"], "Idle");
@@ -324,6 +349,267 @@ fn sites_devices_and_channels_normal_empty_and_invalid() {
         .unwrap();
     assert_eq!(deleted.status(), 204);
     assert_eq!(body(f.get("/api/channels", cookie), 200), json!([]));
+}
+
+#[test]
+fn export_filename_validation() {
+    for name in ["camera-01_20260102T000000Z.mp4", "a.b.mp4", "0.mp4"] {
+        assert!(exports::valid_filename(name), "{name}");
+    }
+    for name in [
+        "",
+        ".mp4",
+        "a.MP4",
+        "a.mp4.json",
+        "a..b.mp4",
+        "../a.mp4",
+        "a/b.mp4",
+        "a\\b.mp4",
+        "%2fa.mp4",
+        "a\".mp4",
+        "é.mp4",
+        "a b.mp4",
+    ] {
+        assert!(!exports::valid_filename(name), "{name}");
+    }
+}
+
+#[test]
+fn export_creation_list_and_download_check_access() {
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let channel = f.add_channel(Vendor::GenericRtsp);
+    let create = format!("/api/channels/{}/exports", channel.id);
+    let start = "2026-01-02T00:00:00Z";
+    let end = "2026-01-02T00:01:00Z";
+    let valid = json!({"start": start, "end": end});
+    assert_eq!(f.post(&create, valid.clone(), "").status(), 401);
+    assert_eq!(f.get("/api/exports", "").status(), 401);
+    assert_eq!(body(f.get("/api/exports", cookie), 200), json!([]));
+    assert_eq!(
+        f.post(&create, json!({"start":"bad","end":end}), cookie)
+            .status(),
+        400
+    );
+    assert_eq!(
+        f.post(&create, json!({"start":end,"end":start}), cookie)
+            .status(),
+        400
+    );
+    assert_eq!(
+        f.post(
+            &create,
+            json!({"start":start,"end":"2026-01-02T02:00:00Z"}),
+            cookie
+        )
+        .status(),
+        400
+    );
+    assert_eq!(f.post(&create, valid.clone(), cookie).status(), 502);
+    assert_eq!(f.get("/api/exports/invalid..mp4", cookie).status(), 400);
+    assert_eq!(f.get("/api/exports/missing.mp4", cookie).status(), 404);
+
+    let range = TimeRange::new(start.parse().unwrap(), end.parse().unwrap()).unwrap();
+    let mut job = ExportJob::new(channel.id, None, range);
+    job.state = ExportState::Completed;
+    let name = format!("Test_camera_20260102T000000Z_{}.mp4", job.id);
+    let dir = f.data_dir.join("exports");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(&name);
+    std::fs::write(&file, b"fixture").unwrap();
+    std::fs::write(dir.join("untracked.mp4"), b"ignored").unwrap();
+    job.output_path = Some(file.display().to_string());
+    Database::open(f.data_dir.join("vms.sqlite3"))
+        .unwrap()
+        .save_export_job(&job)
+        .unwrap();
+    let url = format!("/api/exports/{name}");
+    let listed = body(f.get("/api/exports", cookie), 200);
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["name"], name);
+    assert_eq!(listed[0]["bytes"], 7);
+    assert_eq!(listed[0]["download_url"], url);
+    assert!(listed[0]["modified_at"].is_string());
+    let mut download = f.get(&url, cookie);
+    assert_eq!(download.status(), 200);
+    assert_eq!(download.headers()["Content-Type"], "video/mp4");
+    assert_eq!(
+        download.headers()["Content-Disposition"],
+        format!("attachment; filename=\"{name}\"")
+    );
+    assert_eq!(download.body_mut().read_to_string().unwrap(), "fixture");
+    assert_eq!(f.get(&url, "").status(), 401);
+
+    f.app.login("admin", ACCOUNT).unwrap();
+    let viewer = User::new("viewer", "Viewer", Role::Operator).unwrap();
+    f.app.create_user(&viewer, "Viewer-Password2", &[]).unwrap();
+    let login = f.login("viewer", "Viewer-Password2");
+    let viewer = session(&login);
+    assert_eq!(f.post(&create, valid, viewer).status(), 403);
+    assert_eq!(body(f.get("/api/exports", viewer), 200), json!([]));
+    assert_eq!(f.get(&url, viewer).status(), 404);
+}
+
+#[test]
+fn export_post_creates_a_downloadable_clip_from_a_simulated_recorder() {
+    use vms_simulator::isapi::{IsapiConfig, IsapiServer};
+
+    vms_media::init().unwrap();
+    let rtsp = vms_simulator::SimServer::start(&vms_simulator::SimConfig {
+        port: 0,
+        cameras: 1,
+        width: 320,
+        height: 240,
+        credentials: Some(("viewer".into(), "Sim-pass-123".into())),
+        replay_secs: Some(3),
+        ..Default::default()
+    })
+    .unwrap();
+    let isapi = IsapiServer::start(IsapiConfig {
+        port: 0,
+        cameras: 1,
+        username: "viewer".into(),
+        password: "Sim-pass-123".into(),
+    })
+    .unwrap();
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let site = body(
+        f.post("/api/sites", json!({"name":"Lab","timezone":"UTC"}), cookie),
+        201,
+    );
+    let recorder = body(
+        f.post(
+            "/api/devices",
+            json!({
+                "site_id":site["id"], "name":"Simulator", "brand":"hikvision", "mode":"local",
+                "host":"127.0.0.1", "http_port":isapi.port, "rtsp_port":rtsp.port,
+                "username":"viewer", "password":"Sim-pass-123",
+            }),
+            cookie,
+        ),
+        201,
+    );
+    let channel = recorder["channels"][0]["id"].as_str().unwrap();
+    let now = chrono::Utc::now();
+    let start = now - chrono::Duration::seconds(20);
+    let end = start + chrono::Duration::seconds(3);
+    let export = body(
+        f.post(
+            &format!("/api/channels/{channel}/exports"),
+            json!({"start":start,"end":end}),
+            cookie,
+        ),
+        200,
+    );
+    let filename = export["filename"].as_str().unwrap();
+    assert!(exports::valid_filename(filename));
+    assert_eq!(export["sha256"].as_str().unwrap().len(), 64);
+    let bytes = export["bytes"].as_u64().unwrap();
+    assert!(bytes > 1_000);
+    let mut file = f.get(export["download_url"].as_str().unwrap(), cookie);
+    assert_eq!(file.status(), 200);
+    assert_eq!(
+        std::io::copy(&mut file.body_mut().as_reader(), &mut std::io::sink()).unwrap(),
+        bytes
+    );
+}
+
+#[test]
+fn alarm_endpoints_report_supported_devices_and_handle_empty_watches() {
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let enabled = json!({"enabled":true});
+    let empty = json!({"supported_devices": [], "events": [], "watching": false});
+    assert_eq!(f.get("/api/alarms", "").status(), 401);
+    assert_eq!(
+        f.post("/api/alarms/watch", enabled.clone(), "").status(),
+        401
+    );
+    assert_eq!(body(f.get("/api/alarms", cookie), 200), empty);
+    assert_eq!(
+        body(f.post("/api/alarms/watch", enabled, cookie), 200),
+        empty
+    );
+    assert_eq!(
+        f.post("/api/alarms/watch", json!({"enabled":"true"}), cookie)
+            .status(),
+        400
+    );
+    let channel = f.add_channel(Vendor::Hikvision);
+    let active = body(
+        f.post("/api/alarms/watch", json!({"enabled":true}), cookie),
+        200,
+    );
+    assert_eq!(
+        active["supported_devices"][0]["id"],
+        channel.device_id.as_str()
+    );
+    let status = body(
+        f.post("/api/alarms/watch", json!({"enabled":false}), cookie),
+        200,
+    );
+    assert_eq!(
+        status["supported_devices"][0]["id"],
+        channel.device_id.as_str()
+    );
+    assert_eq!(status["watching"], false);
+    assert_eq!(status["events"], json!([]));
+    let channels = body(f.get("/api/channels", cookie), 200);
+    assert_eq!(channels[0]["capabilities"]["alarms_supported"], true);
+    assert_eq!(channels[0]["capabilities"]["talk_supported"], true);
+}
+
+#[test]
+fn talk_endpoints_report_idle_and_reject_unknown_or_unsupported_channels() {
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let generic = f.add_channel(Vendor::GenericRtsp);
+    let supported = f.add_channel(Vendor::Hikvision);
+    let talk =
+        |channel: &Channel, operation| format!("/api/channels/{}/talk/{operation}", channel.id);
+    let idle = json!({"active":false,"channel_id":null});
+    assert_eq!(f.get("/api/talk/status", "").status(), 401);
+    assert_eq!(
+        f.post(&talk(&supported, "stop"), Value::Null, "").status(),
+        401
+    );
+    assert_eq!(body(f.get("/api/talk/status", cookie), 200), idle);
+    assert_eq!(
+        f.post(&talk(&generic, "start"), Value::Null, cookie)
+            .status(),
+        400
+    );
+    assert_eq!(
+        f.post(
+            &format!("/api/channels/{}/talk/start", uuid::Uuid::new_v4()),
+            Value::Null,
+            cookie
+        )
+        .status(),
+        404
+    );
+    assert_eq!(
+        body(f.post(&talk(&supported, "start"), Value::Null, cookie), 200),
+        json!({"active":true,"channel_id":supported.id})
+    );
+    assert_eq!(
+        body(f.post(&talk(&supported, "stop"), Value::Null, cookie), 200),
+        json!({"active":false})
+    );
+    assert_eq!(body(f.get("/api/talk/status", cookie), 200), idle);
+    let response = f
+        .http
+        .post(format!("{}{}", f.address, talk(&supported, "audio")))
+        .header("Cookie", cookie)
+        .header("Content-Type", "application/octet-stream")
+        .send(&[0x55u8; 160][..])
+        .unwrap();
+    assert_eq!(response.status(), 409);
 }
 
 #[test]
@@ -376,17 +662,23 @@ fn full_pool_evicts_the_least_recently_used_idle_slot_first() {
 }
 
 #[test]
-fn serves_public_html_manifest_and_icon() {
+fn serves_public_html_react_bundle_manifest_and_icon() {
     let f = Fixture::new();
     let mut html = f.get("/", "");
     assert_eq!(html.status(), 200);
     assert_eq!(html.headers()["content-type"], "text/html; charset=utf-8");
-    assert!(
-        html.body_mut()
-            .read_to_string()
-            .unwrap()
-            .contains("id=\"wall\"")
-    );
+    let html = html.body_mut().read_to_string().unwrap();
+    assert!(html.contains("id=\"root\""));
+    for (path, mime) in [
+        ("/app.js", "application/javascript; charset=utf-8"),
+        ("/app.css", "text/css; charset=utf-8"),
+    ] {
+        assert!(html.contains(path));
+        let mut asset = f.get(path, "");
+        assert_eq!(asset.status(), 200);
+        assert_eq!(asset.headers()["content-type"], mime);
+        assert!(!asset.body_mut().read_to_string().unwrap().is_empty());
+    }
     let manifest = f.get("/manifest.webmanifest", "");
     assert_eq!(
         manifest.headers()["content-type"],

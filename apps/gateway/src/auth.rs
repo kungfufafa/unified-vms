@@ -54,7 +54,8 @@ impl LoginLimit {
 pub(crate) struct Sessions(RwLock<HashMap<String, Arc<SessionInfo>>>);
 
 pub(crate) struct SessionInfo {
-    pub(crate) app: AppService,
+    pub(crate) app: Arc<AppService>,
+    pub(crate) alarms: crate::alarms::Hub,
     expires: Instant,
 }
 
@@ -72,7 +73,8 @@ impl Sessions {
         self.0.write().insert(
             token.clone(),
             Arc::new(SessionInfo {
-                app,
+                app: Arc::new(app),
+                alarms: crate::alarms::Hub::default(),
                 expires: Instant::now() + TTL,
             }),
         );
@@ -88,6 +90,7 @@ impl Sessions {
         if let Some(token) = token(request)
             && let Some(session) = self.0.write().remove(token)
         {
+            session.alarms.stop();
             session.app.logout();
         }
     }

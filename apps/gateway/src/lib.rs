@@ -1,18 +1,23 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod alarms;
 mod api;
 mod auth;
+mod exports;
 mod streams;
+mod talk;
 #[cfg(test)]
 mod tests;
 mod web;
 
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use tiny_http::{Request, Server};
 use vms_application::AppService;
 
@@ -21,16 +26,22 @@ pub struct Gateway {
     sessions: auth::Sessions,
     login_limit: auth::LoginLimit,
     streams: streams::Pool,
+    exports: exports::Exports,
+    alarm_workers: Arc<Mutex<usize>>,
+    talk: talk::Manager,
     secure_cookies: bool,
 }
 
 impl Gateway {
-    pub fn new(app: AppService, secure_cookies: bool) -> Self {
+    pub fn new(app: AppService, secure_cookies: bool, data_dir: &Path) -> Self {
         Self {
             app,
             sessions: auth::Sessions::default(),
             login_limit: auth::LoginLimit::default(),
             streams: streams::Pool::default(),
+            exports: exports::Exports::new(data_dir.join("exports")),
+            alarm_workers: Arc::default(),
+            talk: talk::Manager::default(),
             secure_cookies,
         }
     }

@@ -993,6 +993,31 @@ impl AppService {
     /// talk lasts: run it off the UI thread. A password the device refused before isn't
     /// sent, and the password is only held while the line opens and closes.
     pub fn talk(&self, id: &ChannelId, stop: &std::sync::atomic::AtomicBool) -> VmsResult<()> {
+        self.talk_with_source(id, stop, |codec| {
+            let mic = vms_media::MicCapture::start(codec).map_err(VmsError::Media)?;
+            Ok(move || {
+                mic.pull(Duration::from_millis(200))
+                    .map_err(VmsError::Media)
+            })
+        })
+    }
+
+    pub fn can_talk(&self, id: &ChannelId) -> VmsResult<bool> {
+        let (_, _, device) = self.channel_access(id, Action::ViewLive)?;
+        Ok(talk_supported(device.vendor))
+    }
+
+    /// Sends G.711 sound from a caller-supplied source instead of the local microphone.
+    /// The source must return promptly so the stop flag and time limit can be observed.
+    pub fn talk_with_source<P>(
+        &self,
+        id: &ChannelId,
+        stop: &std::sync::atomic::AtomicBool,
+        open_source: impl FnOnce(TalkCodec) -> VmsResult<P>,
+    ) -> VmsResult<()>
+    where
+        P: FnMut() -> VmsResult<Option<Vec<u8>>>,
+    {
         use std::sync::atomic::Ordering;
         let (user, channel, device) = self.channel_access(id, Action::ViewLive)?;
         let adapter = adapter_for(device.vendor);
@@ -1005,12 +1030,14 @@ impl AppService {
             "",
         );
         let talked = (|| {
-            let mic = vms_media::MicCapture::start(line.codec).map_err(VmsError::Media)?;
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let mut pull = open_source(line.codec)?;
             let until = Instant::now() + TALK_LIMIT;
             while !stop.load(Ordering::Relaxed) && Instant::now() < until {
-                if let Some(sound) = mic
-                    .pull(Duration::from_millis(200))
-                    .map_err(VmsError::Media)?
+                if let Some(sound) = pull()?
+                    && !stop.load(Ordering::Relaxed)
                 {
                     line.send(&sound).map_err(|_| {
                         VmsError::device(
@@ -1125,6 +1152,21 @@ impl AppService {
             &detail,
         );
         Ok(job)
+    }
+
+    /// Completed exports are visible only while the caller may export from that channel.
+    pub fn downloadable_export(&self, id: &ExportId) -> VmsResult<Option<vms_storage::ExportJob>> {
+        let job = self.db.lock().export_job(id);
+        match job {
+            Ok(job)
+                if job.state == vms_storage::ExportState::Completed
+                    && self.can_on_channel(&job.channel_id, Action::Export) =>
+            {
+                Ok(Some(job))
+            }
+            Ok(_) | Err(VmsError::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Save channel settings (name, area, RTSP path overrides).

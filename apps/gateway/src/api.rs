@@ -18,7 +18,7 @@ impl ApiError {
         Self(status, message.into())
     }
 
-    fn invalid(message: &'static str) -> Self {
+    pub(crate) fn invalid(message: &'static str) -> Self {
         Self::new(400, message)
     }
 
@@ -62,7 +62,7 @@ pub(crate) fn content<R: Read>(response: Response<R>, mime: &str) -> Response<R>
     with_header(response, "X-Content-Type-Options", "nosniff")
 }
 
-fn json_response(status: u16, body: impl Serialize) -> ResponseBox {
+pub(crate) fn json_response(status: u16, body: impl Serialize) -> ResponseBox {
     let data = serde_json::to_vec(&body).unwrap_or_else(|_| b"null".to_vec());
     content(
         Response::from_data(data).with_status_code(StatusCode(status)),
@@ -214,6 +214,18 @@ impl Gateway {
             .ok_or(VmsError::Unauthenticated)?;
         let app = &session.app;
         match (&method, path) {
+            (Method::Get, "/api/exports") => self.exports.list(app),
+            (Method::Get, "/api/alarms") => session.alarms.status(app),
+            (Method::Get, "/api/talk/status") => Ok(self.talk.status(&session)),
+            (Method::Post, "/api/alarms/watch") => {
+                let input: AlarmInput = json_body(request)?;
+                if input.enabled {
+                    session.alarms.start(app, &self.alarm_workers)?;
+                } else {
+                    session.alarms.stop();
+                }
+                session.alarms.status(app)
+            }
             (Method::Get, "/api/sites") => Ok(json_response(200, app.sites()?)),
             (Method::Post, "/api/sites") => {
                 let input: SiteInput = json_body(request)?;
@@ -258,16 +270,24 @@ impl Gateway {
                     for channel in app.channels(&device.id)? {
                         let usable =
                             |kind| capabilities.status(kind, Some(channel.index)).is_usable();
+                        let live = app.can_on_channel(&channel.id, Action::ViewLive);
+                        let recordings = can_search_recordings(
+                            capabilities
+                                .status(CapabilityKind::RecordingSearch, Some(channel.index)),
+                            device.vendor,
+                        );
                         out.push(json!({
                             "id": channel.id, "name": channel.name, "index": channel.index,
                             "enabled": channel.enabled, "device_id": device.id, "device_name": device.name,
                             "brand": brand(device.vendor), "site_id": device.site_id, "site_name": site_name,
                             "capabilities": {
-                                "live": app.can_on_channel(&channel.id, Action::ViewLive),
+                                "live": live,
                                 "snapshot": app.can_on_channel(&channel.id, Action::Snapshot),
                                 "ptz": usable(CapabilityKind::Ptz) && app.can_on_channel(&channel.id, Action::Ptz),
-                                "recordings": can_search_recordings(capabilities.status(CapabilityKind::RecordingSearch, Some(channel.index)), device.vendor)
-                                    && app.can_on_channel(&channel.id, Action::ViewRecording),
+                                "export": recordings && app.can_on_channel(&channel.id, Action::Export),
+                                "alarms_supported": live && vms_application::alarms_supported(device.vendor),
+                                "talk_supported": live && vms_application::talk_supported(device.vendor),
+                                "recordings": recordings && app.can_on_channel(&channel.id, Action::ViewRecording),
                             }
                         }));
                     }
@@ -275,6 +295,18 @@ impl Gateway {
                 Ok(json_response(200, out))
             }
             _ => match path.split('/').collect::<Vec<_>>().as_slice() {
+                ["", "api", "channels", id, "talk", operation] if method == Method::Post => {
+                    let id = ChannelId::parse(id)?;
+                    match *operation {
+                        "start" => self.talk.start(&session, id),
+                        "stop" => Ok(self.talk.stop(&session, &id)),
+                        "audio" => self.talk.audio(request, &session, &id),
+                        _ => Err(ApiError::new(404, "Not found.")),
+                    }
+                }
+                ["", "api", "exports", filename] if method == Method::Get => {
+                    self.exports.download(app, filename)
+                }
                 ["", "api", "devices", id] if method == Method::Delete => {
                     let id = DeviceId::parse(id)?;
                     let channels = app.channels(&id)?;
@@ -313,6 +345,11 @@ impl Gateway {
                             )?;
                             Ok(json_response(200, app.search_recordings(&id, range)?))
                         }
+                        (Method::Post, "exports") => {
+                            let input: ExportInput = json_body(request)?;
+                            self.exports
+                                .create(app, &id, TimeRange::new(input.start, input.end)?)
+                        }
                         (Method::Post, "ptz") => {
                             let input: PtzInput = json_body(request)?;
                             let mv = input.direction.movement();
@@ -339,6 +376,17 @@ struct Login {
     username: String,
     password: String,
     display_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ExportInput {
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+struct AlarmInput {
+    enabled: bool,
 }
 
 #[derive(Deserialize)]
