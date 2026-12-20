@@ -23,7 +23,8 @@ const FRAME_WAIT: Duration = Duration::from_secs(10);
 const FRAME_INTERVAL: Duration = Duration::from_millis(83);
 pub(super) const MAX_STREAMS: usize = 48;
 const MAX_VIEWERS: usize = 36;
-const MAX_PLAYBACK_VIEWERS: usize = 8;
+const MAX_PLAYBACK_VIEWERS: usize = 16;
+const MAX_PREVIEW_VIEWERS: usize = 4;
 const BOUNDARY: &str = "uvmsframe";
 const MULTIPART: &str = "multipart/x-mixed-replace; boundary=uvmsframe";
 type Key = (ChannelId, StreamQuality);
@@ -34,6 +35,7 @@ pub(crate) struct Pool {
     entries: Mutex<HashMap<Key, Arc<Slot>>>,
     viewers: Arc<AtomicUsize>,
     playback_viewers: Arc<AtomicUsize>,
+    preview_viewers: Arc<AtomicUsize>,
 }
 
 pub(super) struct Slot {
@@ -327,7 +329,7 @@ impl Pool {
         range: TimeRange,
         preview: bool,
     ) -> Result<ResponseBox> {
-        let viewer = Viewer::claim(&self.playback_viewers, MAX_PLAYBACK_VIEWERS)?;
+        let viewer = self.claim_playback(preview)?;
         let d = if preview {
             session.app.preview_stream(&id, range)?
         } else {
@@ -386,6 +388,14 @@ impl Pool {
             MULTIPART,
         )
         .boxed())
+    }
+
+    fn claim_playback(&self, preview: bool) -> Result<Viewer> {
+        if preview {
+            Viewer::claim(&self.preview_viewers, MAX_PREVIEW_VIEWERS)
+        } else {
+            Viewer::claim(&self.playback_viewers, MAX_PLAYBACK_VIEWERS)
+        }
     }
 }
 
@@ -629,6 +639,23 @@ fn encode(frame: &Frame) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_desktop_grid_can_play_even_with_active_previews() {
+        let pool = Pool::default();
+        let previews: Vec<_> = (0..MAX_PREVIEW_VIEWERS)
+            .map(|_| pool.claim_playback(true).unwrap())
+            .collect();
+        assert!(pool.claim_playback(true).is_err());
+        let mut tiles: Vec<_> = (0..vms_domain::GridSize::Sixteen.cells())
+            .map(|_| pool.claim_playback(false).unwrap())
+            .collect();
+        assert!(pool.claim_playback(false).is_err());
+        tiles.pop();
+        assert!(pool.claim_playback(false).is_ok());
+        drop(previews);
+        assert!(pool.claim_playback(true).is_ok());
+    }
 
     #[test]
     fn only_missing_substream_is_eligible_for_main_fallback() {
