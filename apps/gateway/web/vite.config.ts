@@ -4,7 +4,7 @@ import { defineConfig } from 'vite';
 export default defineConfig({
   plugins: [react()],
   server: {
-    proxy: Object.fromEntries(['/api', '/manifest.webmanifest', '/icon.svg'].map(path => [path, 'http://127.0.0.1:8080'])),
+    proxy: Object.fromEntries(['/api', '/brand', '/manifest.webmanifest', '/icon.svg'].map(path => [path, 'http://127.0.0.1:8080'])),
   },
   build: {
     outDir: '../assets',

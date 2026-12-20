@@ -8,8 +8,8 @@ export const brands = {
 
 export type Brand = keyof typeof brands;
 export type Quality = 'sub' | 'main';
-export type User = { display_name: string };
-export type Health = { authenticated: boolean; needs_bootstrap: boolean; user: User | null };
+export type User = { display_name: string; role?: string };
+export type Health = { authenticated: boolean; needs_bootstrap: boolean; user: User | null; version?: string };
 export type Site = { id: string; name: string; timezone: string };
 export type Device = { id: string; name: string; site_id: string; brand: Brand; host: string; mode: 'local' | 'serial' };
 export type Channel = {
