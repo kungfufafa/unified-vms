@@ -285,6 +285,67 @@ fn catalog_edits_and_removals_are_scoped_and_validate_existing_records() {
 }
 
 #[test]
+fn alarm_watch_reconnects_to_the_edited_device_address() {
+    let original = Server::http("127.0.0.1:0").unwrap();
+    let target = Server::http("127.0.0.1:0").unwrap();
+    let original_port = original.server_addr().to_ip().unwrap().port();
+    let target_port = target.server_addr().to_ip().unwrap().port();
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let channel = f.add_channel(Vendor::Hikvision);
+    let db = Database::open(f.data_dir.join("vms.sqlite3")).unwrap();
+    let device = db.device(&channel.device_id).unwrap();
+    let edit = |port| {
+        f.put(
+        &format!("/api/devices/{}", device.id),
+        json!({"site_id":device.site_id, "name":device.name, "host":device.host, "http_port":port, "https":false, "username":"camera-user", "password":"fixture-password"}),
+        cookie,
+    )
+    };
+    assert_eq!(edit(original_port).status(), 200);
+    assert_eq!(
+        f.post("/api/alarms/watch", json!({"enabled":true}), cookie)
+            .status(),
+        200
+    );
+    let first = original
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.url(), "/ISAPI/Event/notification/alertStream");
+    first
+        .respond(
+            tiny_http::Response::empty(401).with_header(
+                tiny_http::Header::from_bytes(
+                    "WWW-Authenticate",
+                    "Digest realm=\"Hikvision\", nonce=\"fixture\"",
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+    let authenticated = original
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap()
+        .unwrap();
+    assert_eq!(edit(target_port).status(), 200);
+    authenticated
+        .respond(tiny_http::Response::from_string("heartbeat"))
+        .unwrap();
+    let next = target
+        .recv_timeout(Duration::from_secs(7))
+        .unwrap()
+        .expect("no alarm connection reached the new HTTP port");
+    assert_eq!(next.url(), "/ISAPI/Event/notification/alertStream");
+    next.respond(tiny_http::Response::empty(403)).unwrap();
+    assert!(
+        original.try_recv().unwrap().is_none(),
+        "alarm worker reconnected to the old HTTP port"
+    );
+}
+
+#[test]
 fn user_management_round_trips_grants_and_enforces_roles() {
     const REPLACEMENT: &str = "Replacement-Password2";
     let f = Fixture::new();

@@ -382,20 +382,24 @@ impl AppService {
     ) -> VmsResult<()> {
         use std::sync::atomic::Ordering;
         use vms_vendors::alarms::AlarmTick;
-        let (device, channels) = {
-            let db = self.db.lock();
-            (db.device(id)?, db.channels(id)?)
-        };
-        let adapter = adapter_for(device.vendor);
         while !stop.load(Ordering::Relaxed) {
+            let (device, channels) = {
+                let db = self.db.lock();
+                (db.device(id)?, db.channels(id)?)
+            };
+            let adapter = adapter_for(device.vendor);
             // The password is only held while the stream opens.
             let mut stream = self.with_unrefused_context(&device, |ctx| adapter.alarms(ctx))?;
             on(AlarmWatch::Connected);
-            loop {
+            let moved = loop {
                 if stop.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                match stream.next_tick() {
+                let tick = stream.next_tick();
+                if !same_address(&device, &self.db.lock().device(id)?) {
+                    break true;
+                }
+                match tick {
                     AlarmTick::Alarm(event) => {
                         if let Some(channel) = channels.iter().find(|c| c.index == event.channel)
                             && self.can_on_channel(&channel.id, Action::ViewLive)
@@ -404,10 +408,13 @@ impl AppService {
                         }
                     }
                     AlarmTick::Idle => {}
-                    AlarmTick::Ended => break,
+                    AlarmTick::Ended => break false,
                 }
-            }
+            };
             on(AlarmWatch::Disconnected);
+            if moved {
+                continue;
+            }
             // A stream that broke right away must not turn into a busy loop.
             for _ in 0..50 {
                 if stop.load(Ordering::Relaxed) {
