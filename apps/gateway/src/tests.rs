@@ -219,6 +219,18 @@ fn catalog_edits_and_removals_are_scoped_and_validate_existing_records() {
     let replacement = body(f.put(&device_path, replace, &admin), 200);
     assert!(replacement["device"].get("credential_ref").is_none());
     assert!(replacement["device"].get("password").is_none());
+    let mut rotate = edit.clone();
+    rotate["username"] = json!(" ");
+    rotate["password"] = json!("New camera password");
+    assert_eq!(f.put(&device_path, rotate, &admin).status(), 200);
+    f.app.login("admin", ACCOUNT).unwrap();
+    assert_eq!(
+        f.app
+            .device_username(&channel.device_id)
+            .unwrap()
+            .as_deref(),
+        Some("camera-user")
+    );
     let mut moved = edit.clone();
     moved["host"] = json!("127.0.0.4");
     assert_eq!(f.put(&device_path, moved.clone(), &admin).status(), 400);

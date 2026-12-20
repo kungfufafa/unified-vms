@@ -514,10 +514,13 @@ impl Gateway {
         let credential = if input.clear_credential {
             CredentialChange::Remove
         } else if let Some(password) = password {
-            CredentialChange::Replace(DeviceCredential::new(
-                username.unwrap_or_else(|| default_username(old.vendor)),
-                password,
-            ))
+            let username = match username {
+                Some(username) => username.to_owned(),
+                None => app
+                    .device_username(id)?
+                    .unwrap_or_else(|| default_username(old.vendor).to_owned()),
+            };
+            CredentialChange::Replace(DeviceCredential::new(username, password))
         } else {
             CredentialChange::Keep
         };
