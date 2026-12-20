@@ -532,9 +532,11 @@ impl AppService {
             let credential = self.saved_credential(&device)?;
             (device, credential)
         };
-        let probe = self.context_with_credential(&device, false, credential.as_ref(), |ctx| {
-            adapter_for(device.vendor).probe(ctx)
-        })?;
+        let channels = self.db.lock().channels(id)?;
+        let ctx =
+            DeviceContext::new(&device, credential.as_ref(), &self.http).with_channels(&channels);
+        // A refusal on an obsolete path says nothing about the other streams.
+        let probe = adapter_for(device.vendor).probe(&ctx)?;
         let _passwords = self.device_passwords.lock();
         let current = self.db.lock().device(id)?;
         self.managed(Ok(current.clone()), |d| d.site_id.clone())?;
@@ -1173,6 +1175,10 @@ mod tests {
 
     impl VideoPort {
         fn start(paths: &[&'static str]) -> Self {
+            Self::start_with_refusal(paths, None)
+        }
+
+        fn start_with_refusal(paths: &[&'static str], refused: Option<&'static str>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let paths = Arc::new(Mutex::new(paths.to_vec()));
@@ -1180,7 +1186,7 @@ mod tests {
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
                     let has = has.clone();
-                    std::thread::spawn(move || answer_rtsp(stream, &has));
+                    std::thread::spawn(move || answer_rtsp(stream, &has, refused));
                 }
             });
             Self { port, paths }
@@ -1193,7 +1199,7 @@ mod tests {
     }
 
     /// Answers RTSP requests on one connection until it closes.
-    fn answer_rtsp(stream: TcpStream, has: &Mutex<Vec<&'static str>>) {
+    fn answer_rtsp(stream: TcpStream, has: &Mutex<Vec<&'static str>>, refused: Option<&str>) {
         const SDP: &str = "v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n";
         let mut writer = stream.try_clone().unwrap();
         let mut reader = BufReader::new(stream);
@@ -1227,7 +1233,7 @@ mod tests {
                 .unwrap_or_default();
             let reply = if method == "OPTIONS" {
                 format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n")
-            } else if header("authorization").is_none() {
+            } else if header("authorization").is_none() || refused == Some(path.as_str()) {
                 format!(
                     "RTSP/1.0 401 Unauthorized\r\nCSeq: {cseq}\r\n\
                      WWW-Authenticate: Digest realm=\"cam\", nonce=\"5e7a1c\"\r\n\r\n"
@@ -1967,6 +1973,38 @@ mod tests {
             saved.sub_path_override.as_deref(),
             Some("/Streaming/Channels/102")
         );
+    }
+
+    #[test]
+    fn an_ezviz_path_refresh_refusal_does_not_block_other_streams() {
+        let svc = service();
+        let site = saved_site(&svc, "Rumah");
+        let original = VideoPort::start(&["/ch1/main", "/ch1/sub"]);
+        let moved = VideoPort::start_with_refusal(&["/ch1/sub"], Some("/ch1/main"));
+        let code = DeviceCredential::new("admin", "ABCDEF");
+        let mut camera = Device::new(site.id, "Teras", Vendor::Ezviz, "127.0.0.1");
+        camera.rtsp_port = original.port;
+        let probe = svc.test_device(&camera, Some(&code), None).unwrap();
+        let channels = svc
+            .add_device(None, &mut camera, Some(&code), &probe)
+            .unwrap();
+        camera.rtsp_port = moved.port;
+        svc.update_device_preserving_capabilities(&camera, CredentialChange::Replace(code.clone()))
+            .unwrap();
+        let saved = svc.db.lock().device(&camera.id).unwrap();
+
+        let error = svc.refresh_stream_paths(&saved).unwrap_err();
+        assert!(matches!(
+            error.device_problem(),
+            DeviceProblem::CredentialsRejected { .. }
+        ));
+        assert_eq!(svc.channels(&camera.id).unwrap(), channels);
+        assert!(!vms_media::is_rejected(
+            &saved.host,
+            moved.port,
+            &code.username,
+            code.password.expose()
+        ));
     }
 
     #[test]
