@@ -1,0 +1,776 @@
+use std::io::{BufRead, BufReader, Read};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tiny_http::Server;
+use ureq::{Agent, http::Response};
+use vms_domain::{Channel, Device, Role, Site, TimeRange, User, Vendor};
+use vms_security::MemorySecretStore;
+use vms_storage::{Database, ExportJob, ExportState};
+
+use super::*;
+
+const ACCOUNT: &str = "Admin-Password1";
+
+struct Fixture {
+    address: String,
+    app: AppService,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    http: Agent,
+    data_dir: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let data_dir = std::env::temp_dir().join(format!("uvms-gateway-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&data_dir).unwrap();
+        let db = Database::open(data_dir.join("vms.sqlite3")).unwrap();
+        let app = AppService::new(db, Arc::new(MemorySecretStore::default()));
+        let gateway = Arc::new(Gateway::new(app.isolated_session(), false, &data_dir));
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", server.server_addr());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let worker = thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                if let Some(request) = server.recv_timeout(Duration::from_millis(50)).unwrap() {
+                    let gateway = Arc::clone(&gateway);
+                    thread::spawn(move || gateway.handle(request));
+                }
+            }
+        });
+        let http = Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(10)))
+            .build()
+            .into();
+        Self {
+            address,
+            app,
+            stop,
+            worker: Some(worker),
+            http,
+            data_dir,
+        }
+    }
+
+    fn get(&self, path: &str, cookie: &str) -> Response<ureq::Body> {
+        self.http
+            .get(format!("{}{path}", self.address))
+            .header("Cookie", cookie)
+            .call()
+            .unwrap()
+    }
+
+    fn bearer(&self, path: &str, token: &str) -> Response<ureq::Body> {
+        self.http
+            .get(format!("{}{path}", self.address))
+            .header("Authorization", format!("Bearer {token}"))
+            .call()
+            .unwrap()
+    }
+
+    fn post(&self, path: &str, data: Value, cookie: &str) -> Response<ureq::Body> {
+        self.http
+            .post(format!("{}{path}", self.address))
+            .header("Cookie", cookie)
+            .header("Content-Type", "application/json")
+            .send(data.to_string())
+            .unwrap()
+    }
+
+    fn bootstrap(&self) -> Response<ureq::Body> {
+        self.post(
+            "/api/bootstrap",
+            json!({"username":"admin","display_name":"Admin","password":ACCOUNT}),
+            "",
+        )
+    }
+
+    fn login(&self, username: &str, password: &str) -> Response<ureq::Body> {
+        self.post(
+            "/api/auth/login",
+            json!({"username":username,"password":password}),
+            "",
+        )
+    }
+
+    fn add_channel(&self, vendor: Vendor) -> Channel {
+        let db = Database::open(self.data_dir.join("vms.sqlite3")).unwrap();
+        let site = Site::new(format!("{} test site", vendor.as_str()), "UTC").unwrap();
+        db.upsert_site(&site).unwrap();
+        let host = if vendor == Vendor::GenericRtsp {
+            "127.0.0.2"
+        } else {
+            "127.0.0.1"
+        };
+        let mut device = Device::new(site.id, "Test recorder", vendor, host);
+        device.http_port = 1;
+        device.rtsp_port = 1;
+        db.upsert_device(&device).unwrap();
+        let channel = Channel::new(device.id, 1, "Test camera").unwrap();
+        db.upsert_channel(&channel).unwrap();
+        channel
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            worker.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&self.data_dir);
+    }
+}
+
+fn body(mut response: Response<ureq::Body>, status: u16) -> Value {
+    assert_eq!(response.status().as_u16(), status);
+    let raw = response.body_mut().read_to_string().unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+fn session(response: &Response<ureq::Body>) -> &str {
+    let cookie = response
+        .headers()
+        .get("Set-Cookie")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(cookie.contains("HttpOnly; SameSite=Lax; Path=/; Max-Age=43200"));
+    cookie.split(';').next().unwrap()
+}
+
+#[test]
+fn bootstrap_only_accepts_loopback_peers() {
+    use tiny_http::{Header, Method, TestRequest};
+
+    let f = Fixture::new();
+    let gateway = Gateway::new(f.app.isolated_session(), false, &f.data_dir);
+    let request = |addr: &str| {
+        TestRequest::new()
+            .with_method(Method::Post)
+            .with_path("/api/bootstrap")
+            .with_remote_addr(addr.parse().unwrap())
+            .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+            .with_header(Header::from_bytes("X-Forwarded-For", "127.0.0.1").unwrap())
+            .with_body(
+                r#"{"username":"admin","display_name":"Admin","password":"Admin-Password1"}"#,
+            )
+            .into()
+    };
+    let denied = gateway
+        .route(&mut request("192.0.2.10:2000"))
+        .err()
+        .unwrap();
+    assert_eq!(denied.response().status_code().0, 403);
+    assert!(f.app.needs_bootstrap().unwrap());
+    assert_eq!(
+        gateway
+            .route(&mut request("[::1]:2000"))
+            .ok()
+            .unwrap()
+            .status_code()
+            .0,
+        201
+    );
+}
+
+#[test]
+fn sign_in_rate_limit_is_per_ip_expires_and_resets_on_success() {
+    let limit = auth::LoginLimit::default();
+    let now = std::time::Instant::now();
+    let client = "192.0.2.10".parse().unwrap();
+    let other = "192.0.2.11".parse().unwrap();
+    for _ in 0..10 {
+        assert!(limit.reserve(client, now).is_some());
+    }
+    assert!(limit.reserve(client, now).is_none());
+    assert!(limit.reserve(other, now).is_some());
+    assert!(
+        limit
+            .reserve(client, now + Duration::from_secs(60))
+            .is_some()
+    );
+    let f = Fixture::new();
+    assert_eq!(f.bootstrap().status(), 201);
+    for _ in 0..9 {
+        assert_eq!(f.login("missing", "wrong password").status(), 401);
+    }
+    assert_eq!(f.login("admin", ACCOUNT).status(), 200);
+    for _ in 0..10 {
+        assert_eq!(f.login("missing", "wrong password").status(), 401);
+    }
+    assert_eq!(f.login("admin", ACCOUNT).status(), 429);
+}
+
+#[test]
+fn health_bootstrap_login_and_logout_isolate_users() {
+    let f = Fixture::new();
+    let health = body(f.get("/api/health", ""), 200);
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["needs_bootstrap"], true);
+    assert_eq!(health["authenticated"], false);
+    assert!(health["user"].is_null());
+    assert_eq!(f.get("/api/sites", "").status(), 401);
+    let cross_site = f
+        .http
+        .post(format!("{}/api/bootstrap", f.address))
+        .header("Content-Type", "application/json")
+        .header("Origin", "https://elsewhere.example")
+        .send(json!({"username":"admin","display_name":"Admin","password":ACCOUNT}).to_string())
+        .unwrap();
+    assert_eq!(cross_site.status(), 403);
+    let response = f.bootstrap();
+    assert_eq!(response.status(), 201);
+    let cookie = session(&response).to_owned();
+    let token = cookie.split_once('=').unwrap().1;
+    assert_eq!(hex::decode(token).unwrap().len(), 32);
+    assert_eq!(f.bootstrap().status(), 409);
+    let health = body(f.bearer("/api/health", token), 200);
+    assert_eq!(health["needs_bootstrap"], false);
+    assert_eq!(health["authenticated"], true);
+    assert_eq!(health["user"]["username"], "admin");
+    assert_eq!(f.login("admin", "wrong password").status(), 401);
+    let second = f.login("admin", ACCOUNT);
+    assert_eq!(second.status(), 200);
+    let second_cookie = session(&second);
+    assert_ne!(second_cookie, cookie);
+
+    f.app.login("admin", ACCOUNT).unwrap();
+    let viewer = User::new("viewer", "Viewer", Role::Operator).unwrap();
+    f.app.create_user(&viewer, "Viewer-Password2", &[]).unwrap();
+    let viewer_response = f.login("viewer", "Viewer-Password2");
+    assert_eq!(viewer_response.status(), 200);
+    let viewer_cookie = session(&viewer_response);
+    let site = json!({"name":"Office","timezone":"Asia/Jakarta"});
+    assert_eq!(
+        f.post("/api/sites", site.clone(), viewer_cookie).status(),
+        403
+    );
+    assert_eq!(f.post("/api/sites", site, &cookie).status(), 201);
+    assert_eq!(body(f.get("/api/sites", viewer_cookie), 200), json!([]));
+
+    let logout = f.post("/api/auth/logout", Value::Null, &cookie);
+    assert_eq!(logout.status(), 204);
+    assert!(
+        logout
+            .headers()
+            .get("Set-Cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+    assert_eq!(f.bearer("/api/sites", token).status(), 401);
+    assert_eq!(f.get("/api/sites", second_cookie).status(), 200);
+}
+
+#[test]
+fn sites_devices_and_channels_normal_empty_and_invalid() {
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    for path in ["/api/sites", "/api/devices", "/api/channels"] {
+        assert_eq!(body(f.get(path, cookie), 200), json!([]));
+    }
+    assert_eq!(
+        f.post(
+            "/api/sites",
+            json!({"name":"Office", "timezone":"Unknown/Nowhere"}),
+            cookie
+        )
+        .status(),
+        400
+    );
+    let site = body(
+        f.post(
+            "/api/sites",
+            json!({"name":"Office", "timezone":"Asia/Jakarta"}),
+            cookie,
+        ),
+        201,
+    );
+    assert_eq!(body(f.get("/api/sites", cookie), 200), json!([site]));
+    let mut camera = json!({
+        "site_id":site["id"], "name":"Entrance", "brand":"generic_rtsp",
+        "mode":"local", "host":"127.0.0.1", "rtsp_port":8554, "live_path":"/live/main",
+    });
+    let lookup = body(f.post("/api/devices/test", camera.clone(), cookie), 200);
+    assert_eq!(lookup["rtsp"], "NotChecked");
+    assert_eq!(lookup["channels"][0]["name"], "Entrance");
+    camera["live_path"] = json!("rtsp://127.0.0.1/bad");
+    assert_eq!(f.post("/api/devices", camera.clone(), cookie).status(), 400);
+    camera["live_path"] = json!("/live/main");
+    let saved = body(f.post("/api/devices", camera.clone(), cookie), 201);
+    assert_eq!(saved["channels"][0]["live_path_override"], "/live/main");
+    assert_eq!(f.post("/api/devices", camera, cookie).status(), 400);
+    let devices = body(f.get("/api/devices", cookie), 200);
+    assert_eq!(devices, json!([saved["device"]]));
+    assert!(devices[0].get("credential_ref").is_none());
+    let channels = body(f.get("/api/channels", cookie), 200);
+    let id = channels[0]["id"].as_str().unwrap();
+    assert_eq!(channels[0]["device_name"], "Entrance");
+    assert_eq!(channels[0]["site_name"], "Office");
+    assert_eq!(channels[0]["brand"], "generic_rtsp");
+    assert_eq!(
+        channels[0]["capabilities"],
+        json!({"live": true,"snapshot": true,"ptz": false,"recordings": false,
+              "export": false, "alarms_supported": false, "talk_supported": false})
+    );
+    let status = format!("/api/channels/{id}/status");
+    assert_eq!(body(f.get(&status, cookie), 200)["state"], "Idle");
+    assert_eq!(f.get(&(status + "?quality=bad"), cookie).status(), 400);
+    assert_eq!(
+        f.get(&format!("/api/channels/{id}/recordings"), cookie)
+            .status(),
+        400
+    );
+    let unsupported = format!(
+        "/api/channels/{id}/recordings?start=2026-01-02T10%3A00%3A00%2B07%3A00&end=2026-01-02T04%3A00%3A00Z"
+    );
+    assert!(
+        body(f.get(&unsupported, cookie), 400)["error"]
+            .as_str()
+            .unwrap()
+            .contains("not supported")
+    );
+    let device_id = devices[0]["id"].as_str().unwrap();
+    let deleted = f
+        .http
+        .delete(format!("{}/api/devices/{device_id}", f.address))
+        .header("Cookie", cookie)
+        .call()
+        .unwrap();
+    assert_eq!(deleted.status(), 204);
+    assert_eq!(body(f.get("/api/channels", cookie), 200), json!([]));
+}
+
+#[test]
+fn export_filename_validation() {
+    for name in ["camera-01_20260102T000000Z.mp4", "a.b.mp4", "0.mp4"] {
+        assert!(exports::valid_filename(name), "{name}");
+    }
+    for name in [
+        "",
+        ".mp4",
+        "a.MP4",
+        "a.mp4.json",
+        "a..b.mp4",
+        "../a.mp4",
+        "a/b.mp4",
+        "a\\b.mp4",
+        "%2fa.mp4",
+        "a\".mp4",
+        "é.mp4",
+        "a b.mp4",
+    ] {
+        assert!(!exports::valid_filename(name), "{name}");
+    }
+}
+
+#[test]
+fn export_creation_list_and_download_check_access() {
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let channel = f.add_channel(Vendor::GenericRtsp);
+    let create = format!("/api/channels/{}/exports", channel.id);
+    let start = "2026-01-02T00:00:00Z";
+    let end = "2026-01-02T00:01:00Z";
+    let valid = json!({"start": start, "end": end});
+    assert_eq!(f.post(&create, valid.clone(), "").status(), 401);
+    assert_eq!(f.get("/api/exports", "").status(), 401);
+    assert_eq!(body(f.get("/api/exports", cookie), 200), json!([]));
+    assert_eq!(
+        f.post(&create, json!({"start":"bad","end":end}), cookie)
+            .status(),
+        400
+    );
+    assert_eq!(
+        f.post(&create, json!({"start":end,"end":start}), cookie)
+            .status(),
+        400
+    );
+    assert_eq!(
+        f.post(
+            &create,
+            json!({"start":start,"end":"2026-01-02T02:00:00Z"}),
+            cookie
+        )
+        .status(),
+        400
+    );
+    assert_eq!(f.post(&create, valid.clone(), cookie).status(), 502);
+    assert_eq!(f.get("/api/exports/invalid..mp4", cookie).status(), 400);
+    assert_eq!(f.get("/api/exports/missing.mp4", cookie).status(), 404);
+
+    let range = TimeRange::new(start.parse().unwrap(), end.parse().unwrap()).unwrap();
+    let mut job = ExportJob::new(channel.id, None, range);
+    job.state = ExportState::Completed;
+    let name = format!("Test_camera_20260102T000000Z_{}.mp4", job.id);
+    let dir = f.data_dir.join("exports");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(&name);
+    std::fs::write(&file, b"fixture").unwrap();
+    std::fs::write(dir.join("untracked.mp4"), b"ignored").unwrap();
+    job.output_path = Some(file.display().to_string());
+    Database::open(f.data_dir.join("vms.sqlite3"))
+        .unwrap()
+        .save_export_job(&job)
+        .unwrap();
+    let url = format!("/api/exports/{name}");
+    let listed = body(f.get("/api/exports", cookie), 200);
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["name"], name);
+    assert_eq!(listed[0]["bytes"], 7);
+    assert_eq!(listed[0]["download_url"], url);
+    assert!(listed[0]["modified_at"].is_string());
+    let mut download = f.get(&url, cookie);
+    assert_eq!(download.status(), 200);
+    assert_eq!(download.headers()["Content-Type"], "video/mp4");
+    assert_eq!(
+        download.headers()["Content-Disposition"],
+        format!("attachment; filename=\"{name}\"")
+    );
+    assert_eq!(download.body_mut().read_to_string().unwrap(), "fixture");
+    assert_eq!(f.get(&url, "").status(), 401);
+
+    f.app.login("admin", ACCOUNT).unwrap();
+    let viewer = User::new("viewer", "Viewer", Role::Operator).unwrap();
+    f.app.create_user(&viewer, "Viewer-Password2", &[]).unwrap();
+    let login = f.login("viewer", "Viewer-Password2");
+    let viewer = session(&login);
+    assert_eq!(f.post(&create, valid, viewer).status(), 403);
+    assert_eq!(body(f.get("/api/exports", viewer), 200), json!([]));
+    assert_eq!(f.get(&url, viewer).status(), 404);
+}
+
+#[test]
+fn export_post_creates_a_downloadable_clip_from_a_simulated_recorder() {
+    use vms_simulator::isapi::{IsapiConfig, IsapiServer};
+
+    vms_media::init().unwrap();
+    let rtsp = vms_simulator::SimServer::start(&vms_simulator::SimConfig {
+        port: 0,
+        cameras: 1,
+        width: 320,
+        height: 240,
+        credentials: Some(("viewer".into(), "Sim-pass-123".into())),
+        replay_secs: Some(3),
+        ..Default::default()
+    })
+    .unwrap();
+    let isapi = IsapiServer::start(IsapiConfig {
+        port: 0,
+        cameras: 1,
+        username: "viewer".into(),
+        password: "Sim-pass-123".into(),
+    })
+    .unwrap();
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let site = body(
+        f.post("/api/sites", json!({"name":"Lab","timezone":"UTC"}), cookie),
+        201,
+    );
+    let recorder = body(
+        f.post(
+            "/api/devices",
+            json!({
+                "site_id":site["id"], "name":"Simulator", "brand":"hikvision", "mode":"local",
+                "host":"127.0.0.1", "http_port":isapi.port, "rtsp_port":rtsp.port,
+                "username":"viewer", "password":"Sim-pass-123",
+            }),
+            cookie,
+        ),
+        201,
+    );
+    let channel = recorder["channels"][0]["id"].as_str().unwrap();
+    let now = chrono::Utc::now();
+    let start = now - chrono::Duration::seconds(20);
+    let end = start + chrono::Duration::seconds(3);
+    let export = body(
+        f.post(
+            &format!("/api/channels/{channel}/exports"),
+            json!({"start":start,"end":end}),
+            cookie,
+        ),
+        200,
+    );
+    let filename = export["filename"].as_str().unwrap();
+    assert!(exports::valid_filename(filename));
+    assert_eq!(export["sha256"].as_str().unwrap().len(), 64);
+    let bytes = export["bytes"].as_u64().unwrap();
+    assert!(bytes > 1_000);
+    let mut file = f.get(export["download_url"].as_str().unwrap(), cookie);
+    assert_eq!(file.status(), 200);
+    assert_eq!(
+        std::io::copy(&mut file.body_mut().as_reader(), &mut std::io::sink()).unwrap(),
+        bytes
+    );
+}
+
+#[test]
+fn alarm_endpoints_report_supported_devices_and_handle_empty_watches() {
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let enabled = json!({"enabled":true});
+    let empty = json!({"supported_devices": [], "events": [], "watching": false});
+    assert_eq!(f.get("/api/alarms", "").status(), 401);
+    assert_eq!(
+        f.post("/api/alarms/watch", enabled.clone(), "").status(),
+        401
+    );
+    assert_eq!(body(f.get("/api/alarms", cookie), 200), empty);
+    assert_eq!(
+        body(f.post("/api/alarms/watch", enabled, cookie), 200),
+        empty
+    );
+    assert_eq!(
+        f.post("/api/alarms/watch", json!({"enabled":"true"}), cookie)
+            .status(),
+        400
+    );
+    let channel = f.add_channel(Vendor::Hikvision);
+    let active = body(
+        f.post("/api/alarms/watch", json!({"enabled":true}), cookie),
+        200,
+    );
+    assert_eq!(
+        active["supported_devices"][0]["id"],
+        channel.device_id.as_str()
+    );
+    let status = body(
+        f.post("/api/alarms/watch", json!({"enabled":false}), cookie),
+        200,
+    );
+    assert_eq!(
+        status["supported_devices"][0]["id"],
+        channel.device_id.as_str()
+    );
+    assert_eq!(status["watching"], false);
+    assert_eq!(status["events"], json!([]));
+    let channels = body(f.get("/api/channels", cookie), 200);
+    assert_eq!(channels[0]["capabilities"]["alarms_supported"], true);
+    assert_eq!(channels[0]["capabilities"]["talk_supported"], true);
+}
+
+#[test]
+fn talk_endpoints_report_idle_and_reject_unknown_or_unsupported_channels() {
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let generic = f.add_channel(Vendor::GenericRtsp);
+    let supported = f.add_channel(Vendor::Hikvision);
+    let talk =
+        |channel: &Channel, operation| format!("/api/channels/{}/talk/{operation}", channel.id);
+    let idle = json!({"active":false,"channel_id":null});
+    assert_eq!(f.get("/api/talk/status", "").status(), 401);
+    assert_eq!(
+        f.post(&talk(&supported, "stop"), Value::Null, "").status(),
+        401
+    );
+    assert_eq!(body(f.get("/api/talk/status", cookie), 200), idle);
+    assert_eq!(
+        f.post(&talk(&generic, "start"), Value::Null, cookie)
+            .status(),
+        400
+    );
+    assert_eq!(
+        f.post(
+            &format!("/api/channels/{}/talk/start", uuid::Uuid::new_v4()),
+            Value::Null,
+            cookie
+        )
+        .status(),
+        404
+    );
+    assert_eq!(
+        body(f.post(&talk(&supported, "start"), Value::Null, cookie), 200),
+        json!({"active":true,"channel_id":supported.id})
+    );
+    assert_eq!(
+        body(f.post(&talk(&supported, "stop"), Value::Null, cookie), 200),
+        json!({"active":false})
+    );
+    assert_eq!(body(f.get("/api/talk/status", cookie), 200), idle);
+    let response = f
+        .http
+        .post(format!("{}{}", f.address, talk(&supported, "audio")))
+        .header("Cookie", cookie)
+        .header("Content-Type", "application/octet-stream")
+        .send(&[0x55u8; 160][..])
+        .unwrap();
+    assert_eq!(response.status(), 409);
+}
+
+#[test]
+fn same_host_rtsp_cameras_are_distinguished_by_video_port() {
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let site = body(
+        f.post(
+            "/api/sites",
+            json!({"name":"Office","timezone":"UTC"}),
+            cookie,
+        ),
+        201,
+    );
+    let mut camera = json!({
+        "site_id":site["id"], "name":"Entrance", "brand":"generic_rtsp",
+        "mode":"local", "host":"127.0.0.1", "rtsp_port":8554, "live_path":"/live/main",
+    });
+    assert_eq!(f.post("/api/devices", camera.clone(), cookie).status(), 201);
+    camera["rtsp_port"] = json!(8555);
+    camera["name"] = json!("Back door");
+    assert_eq!(f.post("/api/devices", camera.clone(), cookie).status(), 201);
+    assert_eq!(f.post("/api/devices", camera, cookie).status(), 400);
+}
+
+#[test]
+fn full_pool_evicts_the_least_recently_used_idle_slot_first() {
+    let pool = streams::Pool::default();
+    let now = std::time::Instant::now();
+    let key = || (vms_domain::ChannelId::new(), vms_domain::StreamQuality::Sub);
+    let active = pool.slot(key(), now);
+    let idle_key = key();
+    let idle = Arc::downgrade(&pool.slot(idle_key, now + Duration::from_secs(1)));
+    let next_key = key();
+    let next = Arc::downgrade(&pool.slot(next_key.clone(), now + Duration::from_secs(2)));
+    for _ in 3..streams::MAX_STREAMS {
+        drop(pool.slot(key(), now + Duration::from_secs(3)));
+    }
+    drop(pool.slot(key(), now + Duration::from_secs(4)));
+    assert!(idle.upgrade().is_none());
+    assert!(next.upgrade().is_some());
+    assert_eq!(Arc::strong_count(&active), 2);
+    drop(pool.slot(next_key, now + Duration::from_secs(5)));
+    drop(pool.slot(key(), now + Duration::from_secs(6)));
+    assert!(
+        next.upgrade().is_some(),
+        "recently used slot must not be evicted"
+    );
+}
+
+#[test]
+fn serves_public_html_react_bundle_manifest_and_icon() {
+    let f = Fixture::new();
+    let mut html = f.get("/", "");
+    assert_eq!(html.status(), 200);
+    assert_eq!(html.headers()["content-type"], "text/html; charset=utf-8");
+    let html = html.body_mut().read_to_string().unwrap();
+    assert!(html.contains("id=\"root\""));
+    for (path, mime) in [
+        ("/app.js", "application/javascript; charset=utf-8"),
+        ("/app.css", "text/css; charset=utf-8"),
+    ] {
+        assert!(html.contains(path));
+        let mut asset = f.get(path, "");
+        assert_eq!(asset.status(), 200);
+        assert_eq!(asset.headers()["content-type"], mime);
+        assert!(!asset.body_mut().read_to_string().unwrap().is_empty());
+    }
+    let manifest = f.get("/manifest.webmanifest", "");
+    assert_eq!(
+        manifest.headers()["content-type"],
+        "application/manifest+json"
+    );
+    let manifest = body(manifest, 200);
+    assert_eq!(manifest["name"], "Unified VMS");
+    assert_eq!(manifest["display"], "standalone");
+    assert_eq!(
+        f.get(manifest["icons"][0]["src"].as_str().unwrap(), "")
+            .status(),
+        200
+    );
+    assert_eq!(f.get("/missing", "").status(), 404);
+}
+
+#[test]
+fn streams_simulated_camera_and_shares_session_with_snapshot() {
+    let simulator = vms_simulator::SimServer::start(&vms_simulator::SimConfig {
+        port: 0,
+        cameras: 1,
+        width: 320,
+        height: 180,
+        ..Default::default()
+    })
+    .unwrap();
+    vms_media::init().unwrap();
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let site = body(
+        f.post(
+            "/api/sites",
+            json!({"name":"Simulator","timezone":"UTC"}),
+            cookie,
+        ),
+        201,
+    );
+    let camera = body(f.post("/api/devices", json!({
+        "site_id":site["id"], "name":"Entrance", "brand":"generic_rtsp", "mode":"local",
+        "host":"127.0.0.1", "rtsp_port":simulator.port, "live_path":"/ch1/main", "sub_path":"/ch1/sub"
+    }), cookie), 201);
+    let id = camera["channels"][0]["id"].as_str().unwrap();
+    let path = |operation| format!("/api/channels/{id}/{operation}?quality=sub");
+    assert_eq!(f.get(&path("stream.mjpeg"), "").status(), 401);
+    let mut stream = f.get(&path("stream.mjpeg"), cookie);
+    assert_eq!(stream.status(), 200);
+    assert_eq!(
+        stream.headers()["content-type"],
+        "multipart/x-mixed-replace; boundary=uvmsframe"
+    );
+    let mut mjpeg = BufReader::new(stream.body_mut().as_reader());
+    let mut first = String::new();
+    mjpeg.read_line(&mut first).unwrap();
+    assert_eq!(first, "--uvmsframe\r\n");
+    first.clear();
+    mjpeg.read_line(&mut first).unwrap();
+    assert_eq!(first, "Content-Type: image/jpeg\r\n");
+    let mut snapshot = f.get(&path("snapshot.jpg"), cookie);
+    assert_eq!(snapshot.status(), 200);
+    assert_eq!(snapshot.headers()["content-type"], "image/jpeg");
+    let mut magic = [0; 2];
+    snapshot
+        .body_mut()
+        .as_reader()
+        .read_exact(&mut magic)
+        .unwrap();
+    assert_eq!(magic, [0xff, 0xd8]);
+    let mut preview = f.get(&(path("stream.mjpeg") + "&frames=1"), cookie);
+    assert_eq!(preview.status(), 200);
+    let mut bytes = Vec::new();
+    preview
+        .body_mut()
+        .as_reader()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert!(bytes.starts_with(b"--uvmsframe\r\n"));
+    assert!(bytes.ends_with(b"--uvmsframe--\r\n"));
+    let status = body(f.get(&path("status"), cookie), 200);
+    assert_eq!(status["state"], "Playing");
+    assert_eq!(status["stats"]["connects"], 1);
+
+    // An edit made outside the gateway must invalidate the existing pooled sub stream.
+    drop(stream);
+    f.app.login("admin", ACCOUNT).unwrap();
+    let mut channel: vms_domain::Channel =
+        serde_json::from_value(camera["channels"][0].clone()).unwrap();
+    channel.sub_path_override = Some("/ch1/main".into());
+    f.app.save_channel(&channel).unwrap();
+    let response = f.get(&(path("stream.mjpeg") + "&frames=1"), cookie);
+    let replaced = body(f.get(&path("status"), cookie), 200);
+    assert_eq!(response.status(), 200, "live session: {replaced}");
+    assert_eq!(replaced["state"], "Playing");
+    assert_eq!(replaced["stats"]["width"], 320);
+}

@@ -6,3 +6,4 @@
 /snapshots/
 *.log
 __pycache__/
+/apps/gateway/web/node_modules/

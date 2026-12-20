@@ -3,6 +3,7 @@ exclude = ["third_party"]
 resolver = "3"
 members = [
     "apps/desktop",
+    "apps/gateway",
     "crates/vms-domain",
     "crates/vms-application",
     "crates/vms-vendors",
@@ -24,6 +25,7 @@ default-members = [
     "crates/vms-diagnostics",
     "tools/vms-simulator",
     "apps/desktop",
+    "apps/gateway",
 ]
 
 [workspace.package]

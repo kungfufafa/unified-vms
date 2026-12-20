@@ -1,0 +1,12 @@
+{
+  "id": "/",
+  "name": "Unified VMS",
+  "short_name": "Unified VMS",
+  "description": "View and manage your cameras from one place.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#10151f",
+  "theme_color": "#10151f",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}
