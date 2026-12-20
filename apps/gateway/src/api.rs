@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, ResponseBox, StatusCode};
+use vms_application::{AppService, CredentialChange, DeviceCredential};
 use vms_domain::*;
 use vms_vendors::{ProbeResult, ProbedChannel};
 
@@ -124,20 +125,19 @@ impl Gateway {
         }
         match (&method, path) {
             (Method::Get, "/api/health") => {
-                let user = self
-                    .sessions
-                    .get(request)
-                    .and_then(|s| s.app.current_user());
-                return Ok(json_response(
-                    200,
-                    json!({
-                        "status": "ok",
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "needs_bootstrap": self.app.needs_bootstrap()?,
-                        "authenticated": user.is_some(),
-                        "user": user,
-                    }),
-                ));
+                let session = self.sessions.get(request);
+                let user = session.as_ref().and_then(|s| s.app.current_user());
+                let mut health = json!({
+                    "status": "ok",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "needs_bootstrap": self.app.needs_bootstrap()?,
+                    "authenticated": user.is_some(),
+                    "user": user,
+                });
+                if let Some(session) = session.filter(|_| user.is_some()) {
+                    health["permissions"] = permissions(&session.app);
+                }
+                return Ok(json_response(200, health));
             }
             (Method::Post, "/api/bootstrap" | "/api/auth/login") => {
                 let ip = request
@@ -187,10 +187,13 @@ impl Gateway {
                     }
                 }
                 let user = result?.user;
+                let permissions = permissions(&app);
                 self.sessions.revoke(request);
                 let token = self.sessions.issue(app);
-                let response =
-                    json_response(if bootstrap { 201 } else { 200 }, json!({ "user": user }));
+                let response = json_response(
+                    if bootstrap { 201 } else { 200 },
+                    json!({ "user": user, "permissions": permissions }),
+                );
                 return Ok(with_header(
                     response,
                     "Set-Cookie",
@@ -232,6 +235,22 @@ impl Gateway {
                 let site = Site::new(input.name, input.timezone)?;
                 app.save_site(&site)?;
                 Ok(json_response(201, site))
+            }
+            (Method::Get, "/api/users") => {
+                let users = app
+                    .users()?
+                    .into_iter()
+                    .map(|user| user_record(app, user))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(json_response(200, users))
+            }
+            (Method::Post, "/api/users") => {
+                app.authorize(Action::ManageUsers, &AccessTarget::global())?;
+                let input: UserCreateInput = json_body(request)?;
+                let user = User::new(input.username, input.display_name, input.role)?;
+                let grants = site_grants(&user, input.grants)?;
+                app.create_user(&user, &input.password, &grants)?;
+                Ok(json_response(201, user_record(app, user)?))
             }
             (Method::Get, "/api/devices") => {
                 let devices: Vec<_> = app.devices(None)?.iter().map(device_view).collect();
@@ -307,11 +326,73 @@ impl Gateway {
                 ["", "api", "exports", filename] if method == Method::Get => {
                     self.exports.download(app, filename)
                 }
+                ["", "api", "sites", id] if method == Method::Put => {
+                    let id = SiteId::parse(id)?;
+                    app.authorize(Action::ManageDevice, &AccessTarget::site(id.clone()))?;
+                    let mut site = app
+                        .sites()?
+                        .into_iter()
+                        .find(|site| site.id == id)
+                        .ok_or_else(|| VmsError::not_found("site", &id))?;
+                    let input: SiteInput = json_body(request)?;
+                    site.name = input.name.trim().into();
+                    site.timezone = input.timezone.trim().into();
+                    app.save_site(&site)?;
+                    Ok(json_response(200, site))
+                }
+                ["", "api", "sites", id] if method == Method::Delete => {
+                    app.delete_site(&SiteId::parse(id)?)?;
+                    Ok(Response::empty(204).boxed())
+                }
+                ["", "api", "devices", id] if method == Method::Put => {
+                    self.update_device(app, &DeviceId::parse(id)?, request)
+                }
                 ["", "api", "devices", id] if method == Method::Delete => {
                     let id = DeviceId::parse(id)?;
                     let channels = app.channels(&id)?;
                     app.delete_device(&id)?;
                     self.streams.remove(&channels);
+                    Ok(Response::empty(204).boxed())
+                }
+                ["", "api", "users", id] if method == Method::Put => {
+                    let id = UserId::parse(id)?;
+                    let existing = app
+                        .users()?
+                        .into_iter()
+                        .find(|user| user.id == id)
+                        .ok_or_else(|| VmsError::not_found("user", &id))?;
+                    let input: UserUpdateInput = json_body(request)?;
+                    let updated = User {
+                        display_name: input.display_name.trim().into(),
+                        role: input.role,
+                        disabled: input.disabled,
+                        ..existing
+                    };
+                    updated.validate()?;
+                    let mut grants = site_grants(&updated, input.grants)?;
+                    if !updated.role.implicit_global() {
+                        grants.extend(app.user_grants(&id)?.into_iter().filter(|grant| {
+                            updated.role.ceiling(grant.action)
+                                && match &grant.scope {
+                                    Scope::Global => true,
+                                    Scope::Site(_) => false,
+                                    Scope::Channel(id) => {
+                                        !input.remove_camera_grants.iter().any(|removed| {
+                                            &removed.channel_id == id
+                                                && removed.action == grant.action
+                                        })
+                                    }
+                                }
+                        }));
+                    }
+                    app.update_user_access(&updated, &grants)?;
+                    Ok(json_response(200, user_record(app, updated)?))
+                }
+                ["", "api", "users", id, "password"] if method == Method::Post => {
+                    app.authorize(Action::ManageUsers, &AccessTarget::global())?;
+                    let id = UserId::parse(id)?;
+                    let input: PasswordInput = json_body(request)?;
+                    app.reset_user_password(&id, &input.password)?;
                     Ok(Response::empty(204).boxed())
                 }
                 ["", "api", "channels", id, operation] => {
@@ -369,6 +450,77 @@ impl Gateway {
             },
         }
     }
+    fn update_device(
+        &self,
+        app: &AppService,
+        id: &DeviceId,
+        request: &mut Request,
+    ) -> Result<ResponseBox> {
+        let find = || -> VmsResult<Option<Device>> {
+            Ok(app
+                .devices(None)?
+                .into_iter()
+                .find(|device| &device.id == id))
+        };
+        let Some(old) = find()? else {
+            app.authorize(Action::ManageDevice, &AccessTarget::global())?;
+            return Err(VmsError::not_found("device", id).into());
+        };
+        app.authorize(
+            Action::ManageDevice,
+            &AccessTarget::site(old.site_id.clone()),
+        )?;
+        let input: DeviceUpdateInput = json_body(request)?;
+        let credential = if input.clear_credential {
+            CredentialChange::Remove
+        } else if let Some(password) = input.password.filter(|password| !password.is_empty()) {
+            CredentialChange::Replace(DeviceCredential::new(
+                input
+                    .username
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|user| !user.is_empty())
+                    .unwrap_or_else(|| default_username(old.vendor)),
+                password,
+            ))
+        } else {
+            CredentialChange::Keep
+        };
+        let credential_changed = !matches!(credential, CredentialChange::Keep);
+        let updated = Device {
+            site_id: input.site_id,
+            name: input.name,
+            host: input.host,
+            http_port: input.http_port.unwrap_or(old.http_port),
+            rtsp_port: input.rtsp_port.unwrap_or(old.rtsp_port),
+            https: input.https,
+            ..old.clone()
+        };
+        let old_channels = app.channels(id)?;
+        let channels = app.update_device(&updated, credential, None)?;
+        let stored = find()?.ok_or_else(|| VmsError::not_found("device", id))?;
+        if credential_changed
+            || old.site_id != stored.site_id
+            || old.host != stored.host
+            || old.http_port != stored.http_port
+            || old.rtsp_port != stored.rtsp_port
+            || old.https != stored.https
+        {
+            self.streams.remove(&old_channels);
+        }
+        Ok(json_response(
+            200,
+            json!({ "device": device_view(&stored), "channels": channels }),
+        ))
+    }
+}
+
+fn permissions(app: &AppService) -> Value {
+    json!({
+        "manage_users": app.can(Action::ManageUsers),
+        "manage_devices": app.can(Action::ManageDevice)
+            || app.sites().unwrap_or_default().iter().any(|site| app.can_on_site(&site.id, Action::ManageDevice)),
+    })
 }
 
 #[derive(Deserialize)]
@@ -393,6 +545,91 @@ struct AlarmInput {
 struct SiteInput {
     name: String,
     timezone: String,
+}
+
+#[derive(Deserialize)]
+struct SiteGrantInput {
+    site_id: SiteId,
+    action: Action,
+}
+
+#[derive(Deserialize)]
+struct UserCreateInput {
+    username: String,
+    display_name: String,
+    password: String,
+    role: Role,
+    grants: Vec<SiteGrantInput>,
+}
+
+#[derive(Deserialize)]
+struct UserUpdateInput {
+    display_name: String,
+    role: Role,
+    disabled: bool,
+    grants: Vec<SiteGrantInput>,
+    #[serde(default)]
+    remove_camera_grants: Vec<CameraGrantInput>,
+}
+
+#[derive(Deserialize)]
+struct CameraGrantInput {
+    channel_id: ChannelId,
+    action: Action,
+}
+
+#[derive(Deserialize)]
+struct PasswordInput {
+    password: String,
+}
+
+#[derive(Serialize)]
+struct UserRecord {
+    #[serde(flatten)]
+    user: User,
+    created_at: DateTime<Utc>,
+    grants: Vec<Grant>,
+}
+
+fn user_record(app: &AppService, user: User) -> Result<UserRecord> {
+    Ok(UserRecord {
+        created_at: app.user_created_at(&user.id)?,
+        grants: app.user_grants(&user.id)?,
+        user,
+    })
+}
+
+fn site_grants(user: &User, inputs: Vec<SiteGrantInput>) -> Result<Vec<Grant>> {
+    inputs
+        .into_iter()
+        .map(|input| {
+            if !input.action.is_scoped() || !user.role.ceiling(input.action) {
+                return Err(ApiError::invalid(
+                    "That action cannot be granted at site scope for this role.",
+                ));
+            }
+            Ok(Grant {
+                user_id: user.id.clone(),
+                scope: Scope::Site(input.site_id),
+                action: input.action,
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct DeviceUpdateInput {
+    site_id: SiteId,
+    name: String,
+    host: String,
+    http_port: Option<u16>,
+    rtsp_port: Option<u16>,
+    #[serde(default)]
+    https: bool,
+    username: Option<String>,
+    password: Option<String>,
+    #[serde(default)]
+    clear_credential: bool,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -442,12 +679,7 @@ impl DeviceInput {
         } else {
             self.http_port.unwrap_or(if self.https { 443 } else { 80 })
         };
-        let default_user = match vendor {
-            Vendor::Ezviz | Vendor::DahuaEasy4ip | Vendor::Imou => "admin",
-            Vendor::HikConnect => "isgp-team.hikcentralconnect.com",
-            Vendor::EzvizCloud => "isgpopen.ezvizlife.com",
-            _ => "",
-        };
+        let default_user = default_username(vendor);
         let user = self
             .username
             .as_deref()
@@ -478,6 +710,15 @@ impl DeviceInput {
             None
         };
         Ok((device, credential, paths))
+    }
+}
+
+fn default_username(vendor: Vendor) -> &'static str {
+    match vendor {
+        Vendor::Ezviz | Vendor::DahuaEasy4ip | Vendor::Imou => "admin",
+        Vendor::HikConnect => "isgp-team.hikcentralconnect.com",
+        Vendor::EzvizCloud => "isgpopen.ezvizlife.com",
+        _ => "",
     }
 }
 

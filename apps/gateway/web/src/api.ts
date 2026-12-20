@@ -8,10 +8,22 @@ export const brands = {
 
 export type Brand = keyof typeof brands;
 export type Quality = 'sub' | 'main';
-export type User = { display_name: string };
-export type Health = { authenticated: boolean; needs_bootstrap: boolean; user: User | null };
+export type Role = 'system_owner' | 'administrator' | 'supervisor' | 'operator';
+export type ActionName = 'view_live' | 'view_recording' | 'snapshot' | 'export' | 'ptz' | 'manage_device' | 'manage_users' | 'view_audit';
+export type User = { id: string; username: string; display_name: string; role: Role; disabled?: boolean };
+export type Grant = {
+  user_id: string;
+  scope: { kind: 'site' | 'channel'; id: string } | { kind: 'global' };
+  action: ActionName;
+};
+export type UserRecord = User & { disabled: boolean; created_at: string; grants: Grant[] };
+export type Permissions = { manage_devices: boolean; manage_users: boolean };
+export type Health = { authenticated: boolean; needs_bootstrap: boolean; user: User | null; permissions?: Permissions };
 export type Site = { id: string; name: string; timezone: string };
-export type Device = { id: string; name: string; site_id: string; brand: Brand; host: string; mode: 'local' | 'serial' };
+export type Device = {
+  id: string; name: string; site_id: string; brand: Brand; host: string; mode: 'local' | 'serial';
+  http_port?: number; rtsp_port?: number; https?: boolean;
+};
 export type Channel = {
   id: string;
   name: string;
