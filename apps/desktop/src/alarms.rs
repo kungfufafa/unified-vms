@@ -171,9 +171,18 @@ fn watch_gateway(
     while !stop.load(Ordering::Relaxed) {
         match gateway.alarms((!enabled).then_some(true)) {
             Ok(status) => {
-                if status.watching && !enabled {
-                    for id in &devices {
+                for id in &devices {
+                    if status
+                        .supported_devices
+                        .iter()
+                        .any(|d| &d.id == id && d.connected)
+                    {
                         let _ = tx.send(Msg::Watch(id.clone(), AlarmWatch::Connected));
+                    } else {
+                        let _ = tx.send(Msg::Down(
+                            id.clone(),
+                            "Gateway is not connected to this recorder's alarm stream.".into(),
+                        ));
                     }
                 }
                 enabled = status.watching;
@@ -354,6 +363,7 @@ impl Root {
                 Msg::Watch(device, AlarmWatch::Connected) => {
                     self.alarms.down.retain(|(id, ..)| *id != device);
                 }
+                Msg::Watch(_, AlarmWatch::Disconnected) => {}
                 Msg::Watch(_, AlarmWatch::Alarm(channel, kind)) => {
                     self.push_alarm(channel, kind, Utc::now());
                 }

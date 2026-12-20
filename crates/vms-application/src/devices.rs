@@ -407,6 +407,7 @@ impl AppService {
                     AlarmTick::Ended => break,
                 }
             }
+            on(AlarmWatch::Disconnected);
             // A stream that broke right away must not turn into a busy loop.
             for _ in 0..50 {
                 if stop.load(Ordering::Relaxed) {
@@ -955,6 +956,8 @@ fn rtsp_code(status: RtspStatus) -> &'static str {
 pub enum AlarmWatch {
     /// The device's alarm stream is open.
     Connected,
+    /// The device's alarm stream ended and will be reopened.
+    Disconnected,
     /// An alarm started on this camera.
     Alarm(ChannelId, vms_domain::AlarmKind),
 }

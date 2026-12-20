@@ -36,6 +36,13 @@ pub struct CatalogChannel {
 pub struct AlarmStatus {
     pub watching: bool,
     pub events: Vec<Alarm>,
+    pub supported_devices: Vec<AlarmDevice>,
+}
+
+#[derive(Deserialize)]
+pub struct AlarmDevice {
+    pub id: DeviceId,
+    pub connected: bool,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq, Hash)]
