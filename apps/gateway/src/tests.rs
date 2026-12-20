@@ -332,6 +332,65 @@ fn device_address_edit_keeps_capabilities_and_serial_without_probing() {
 }
 
 #[test]
+fn ezviz_address_edit_refreshes_paths_after_save_and_keeps_them_on_failure() {
+    let simulator = vms_simulator::SimServer::start(&vms_simulator::SimConfig {
+        port: 0,
+        cameras: 1,
+        width: 320,
+        height: 180,
+        credentials: Some(("admin".into(), "SIMCODE".into())),
+        ..Default::default()
+    })
+    .unwrap();
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let mut channel = f.add_channel(Vendor::Ezviz);
+    channel.live_path_override = Some("/old/main".into());
+    channel.sub_path_override = Some("/old/sub".into());
+    let db = Database::open(f.data_dir.join("vms.sqlite3")).unwrap();
+    db.upsert_channel(&channel).unwrap();
+    let mut device = db.device(&channel.device_id).unwrap();
+    device.serial = Some("saved-camera".into());
+    db.upsert_device(&device).unwrap();
+    let edit = |port, password| {
+        body(
+            f.put(
+                &format!("/api/devices/{}", device.id),
+                json!({
+                    "site_id": device.site_id, "name": device.name, "host": device.host,
+                    "rtsp_port": port, "https": false, "username": "admin", "password": password,
+                }),
+                cookie,
+            ),
+            200,
+        )
+    };
+    let failed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let failed_port = failed.local_addr().unwrap().port();
+    drop(failed);
+    edit(failed_port, "OLDCODE");
+    assert_eq!(db.device(&device.id).unwrap().rtsp_port, failed_port);
+    assert_eq!(db.channels(&device.id).unwrap(), vec![channel.clone()]);
+
+    let response = edit(simulator.port, "SIMCODE");
+    let live = response["channels"][0]["live_path_override"]
+        .as_str()
+        .unwrap();
+    let sub = response["channels"][0]["sub_path_override"]
+        .as_str()
+        .unwrap();
+    assert_ne!(live, "/old/main");
+    assert_ne!(sub, "/old/sub");
+    let saved = db.device(&device.id).unwrap();
+    assert_eq!(saved.rtsp_port, simulator.port);
+    assert_eq!(saved.serial, device.serial);
+    channel.live_path_override = Some(live.to_owned());
+    channel.sub_path_override = Some(sub.to_owned());
+    assert_eq!(db.channels(&device.id).unwrap(), vec![channel]);
+}
+
+#[test]
 fn alarm_watch_reconnects_to_the_edited_device_address() {
     check_alarm_watch_edit("endpoint");
 }

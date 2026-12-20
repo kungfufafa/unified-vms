@@ -535,7 +535,7 @@ impl Gateway {
             ..old.clone()
         };
         let old_channels = app.channels(id)?;
-        let channels = app.update_device_preserving_capabilities(&updated, credential)?;
+        let mut channels = app.update_device_preserving_capabilities(&updated, credential)?;
         let stored = find()?.ok_or_else(|| VmsError::not_found("device", id))?;
         if credential_changed
             || old.site_id != stored.site_id
@@ -545,6 +545,20 @@ impl Gateway {
             || old.https != stored.https
         {
             self.streams.remove(&old_channels);
+        }
+        if stored.vendor == Vendor::Ezviz
+            && (!old.host.eq_ignore_ascii_case(&stored.host)
+                || old.rtsp_port != stored.rtsp_port
+                || old.https != stored.https)
+        {
+            match app.refresh_stream_paths(&stored) {
+                Ok(refreshed) => channels = refreshed,
+                Err(error) => tracing::warn!(
+                    device = %id,
+                    error = %vms_security::redact_text(&error.to_string()),
+                    "could not refresh stream paths after device address edit"
+                ),
+            }
         }
         Ok(json_response(
             200,

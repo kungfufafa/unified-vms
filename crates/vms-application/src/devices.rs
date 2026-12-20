@@ -519,6 +519,52 @@ impl AppService {
         }
     }
 
+    /// Refreshes paths on the existing cameras without importing device identity or capabilities.
+    pub fn refresh_stream_paths(&self, saved: &Device) -> VmsResult<Vec<Channel>> {
+        let id = &saved.id;
+        let (device, credential) = {
+            let _passwords = self.device_passwords.lock();
+            let found = self.db.lock().device(id);
+            let (_, device) = self.managed(found, |d| d.site_id.clone())?;
+            if !same_address(saved, &device) {
+                return Err(VmsError::Validation(DEVICE_CHANGED.into()));
+            }
+            let credential = self.saved_credential(&device)?;
+            (device, credential)
+        };
+        let probe = self.context_with_credential(&device, false, credential.as_ref(), |ctx| {
+            adapter_for(device.vendor).probe(ctx)
+        })?;
+        let _passwords = self.device_passwords.lock();
+        let current = self.db.lock().device(id)?;
+        self.managed(Ok(current.clone()), |d| d.site_id.clone())?;
+        if !same_address(&device, &current)
+            || current.credential_ref != device.credential_ref
+            || self.saved_credential(&current)? != credential
+        {
+            return Err(VmsError::Validation(DEVICE_CHANGED.into()));
+        }
+        let verified = probe.rtsp == RtspStatus::Verified;
+        self.db.lock().write(|db| {
+            let mut channels = db.channels(id)?;
+            for channel in &mut channels {
+                if let Some(found) = probe
+                    .channels
+                    .iter()
+                    .find(|found| found.index == channel.index)
+                {
+                    let (live, sub) = refreshed_paths(channel, found, verified);
+                    if channel.live_path_override != live || channel.sub_path_override != sub {
+                        channel.live_path_override = live;
+                        channel.sub_path_override = sub;
+                        db.upsert_channel(channel)?;
+                    }
+                }
+            }
+            Ok(channels)
+        })
+    }
+
     /// Saves a device's name, site, address (host, ports, HTTPS) and time zone from
     /// `device`, and changes its saved password as `credential` says. The brand never
     /// changes, and what probes found (kind, model, serial, cameras…) is kept.
@@ -959,17 +1005,28 @@ fn refreshed(current: &Channel, found: &ProbedChannel, verified: bool) -> Channe
     if validate_name(&channel.name).is_err() {
         channel.name = camera_name(found);
     }
-    channel.live_path_override = path_after_probe(
-        channel.live_path_override.take(),
-        &found.live_path,
-        verified && found.replaces_live_path,
-    );
-    channel.sub_path_override = path_after_probe(
-        channel.sub_path_override.take(),
-        &found.sub_path,
-        verified && found.replaces_sub_path,
-    );
+    (channel.live_path_override, channel.sub_path_override) =
+        refreshed_paths(current, found, verified);
     channel
+}
+
+fn refreshed_paths(
+    current: &Channel,
+    found: &ProbedChannel,
+    verified: bool,
+) -> (Option<String>, Option<String>) {
+    (
+        path_after_probe(
+            current.live_path_override.clone(),
+            &found.live_path,
+            verified && found.replaces_live_path,
+        ),
+        path_after_probe(
+            current.sub_path_override.clone(),
+            &found.sub_path,
+            verified && found.replaces_sub_path,
+        ),
+    )
 }
 
 /// A saved stream path after a probe: the probed one when it `replaces` the saved one (the
