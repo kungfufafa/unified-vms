@@ -296,7 +296,7 @@ impl Gateway {
                     .map_err(|_| "Could not reach gateway video.".to_string())?;
                 if !response.status().is_success() {
                     return Err(format!(
-                        "Gateway video returned HTTP {}.",
+                        "Gateway video request failed ({}).",
                         response.status().as_u16()
                     ));
                 }
@@ -538,6 +538,16 @@ mod tests {
             Some(Action::ViewRecording),
         );
         assert!(matches!(denied, Err(VmsError::PermissionDenied { .. })));
+        assert_stream_failure(
+            client
+                .source(&range_path(&channel.id, "playback.mjpeg", range))
+                .unwrap(),
+            FailureKind::AccessDenied,
+        );
+        assert_stream_failure(
+            client.source("/api/missing").unwrap(),
+            FailureKind::NotFound,
+        );
         let live = desktop
             .stream(&channel.id, Want::Live(StreamQuality::Sub))
             .unwrap();
@@ -554,12 +564,17 @@ mod tests {
         }));
         let playback = desktop.stream(&channel.id, Want::Play(range)).unwrap();
         assert_frame(playback.source);
+        let expired = desktop
+            .stream(&channel.id, Want::Live(StreamQuality::Sub))
+            .unwrap()
+            .source;
         let cookie = client.cookie().unwrap();
         client.logout_before_close();
         assert!(matches!(
             client.request("/api/catalog", Some(&cookie), None, None),
             Err(VmsError::Unauthenticated)
         ));
+        assert_stream_failure(expired, FailureKind::Authentication);
         stop.store(true, Ordering::Relaxed);
         server_worker.join().unwrap();
     }
@@ -571,5 +586,24 @@ mod tests {
             thread::sleep(Duration::from_millis(40));
         }
         assert!(session.latest_frame().is_some(), "{:?}", session.stats());
+    }
+
+    fn assert_stream_failure(source: MediaSource, expected: FailureKind) {
+        let session = LiveSession::start(source, LiveConfig::default());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = session.state();
+            if let SessionState::Offline { failure, .. } = state {
+                assert_eq!(failure, expected);
+                assert_eq!(session.stats().reconnect_attempts, 0);
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{state:?}: {:?}",
+                session.stats()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
