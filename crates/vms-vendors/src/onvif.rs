@@ -13,6 +13,8 @@ const PTZ: &str = "http://www.onvif.org/ver20/ptz/wsdl";
 const EVENTS: &str = "http://www.onvif.org/ver10/events/wsdl";
 const SEARCH: &str = "http://www.onvif.org/ver10/search/wsdl";
 const REPLAY: &str = "http://www.onvif.org/ver10/replay/wsdl";
+const NOTIFY: &str = "http://docs.oasis-open.org/wsn/b-2";
+const SUBSCRIPTION: &str = "http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager";
 const ADDRESSING: &str = "http://www.w3.org/2005/08/addressing";
 const WSSE: &str =
     "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd";
@@ -596,28 +598,16 @@ impl VendorAdapter for OnvifAdapter {
             value(reference, "Address").ok_or_else(|| protocol("missing PullPoint address"))?;
         let pull = service_url(endpoint, addr)?;
         let headers = reference_headers(reference, &body)?;
-        let http = ctx.http.clone();
-        let credential = ctx.credential.cloned();
-        let offset = soap.offset;
-        let deadline = std::time::Instant::now() + Duration::from_secs(55);
+        let mut subscription = PullPoint {
+            endpoint: pull,
+            headers,
+            http: ctx.http.clone(),
+            credential: ctx.credential.cloned(),
+            offset: soap.offset,
+            renew_at: renewal_time(&doc),
+        };
         Ok(alarms::AlarmStream::pull(move || {
-            if std::time::Instant::now() >= deadline {
-                return Err(protocol("PullPoint expired"));
-            }
-            let body = Soap {
-                http: &http,
-                credential: credential.as_ref(),
-                offset,
-            }
-            .call_with_headers(
-                &pull,
-                EVENTS,
-                &format!("{EVENTS}/PullPointSubscription/PullMessagesRequest"),
-                "PullMessages",
-                "<m:Timeout>PT3S</m:Timeout><m:MessageLimit>32</m:MessageLimit>",
-                &headers,
-            )?;
-            alarms_from(&body, &sources)
+            subscription.poll(&sources)
         }))
     }
 
@@ -628,18 +618,13 @@ impl VendorAdapter for OnvifAdapter {
         range: TimeRange,
     ) -> VmsResult<Vec<RecordingSpan>> {
         let svc = services(ctx)?;
-        Ok(normalize_spans(
-            recordings(ctx, &svc, channel)?
-                .into_iter()
-                .filter_map(|r| {
-                    Some(RecordingSpan {
-                        range: r.range?,
-                        kind: RecordingKind::Other,
-                    })
-                })
-                .collect(),
-            range,
-        ))
+        Ok(recording_segments(ctx, &svc, channel, range)?
+            .into_iter()
+            .map(|(_, range)| RecordingSpan {
+                range,
+                kind: RecordingKind::Other,
+            })
+            .collect())
     }
 
     fn playback_stream(
@@ -652,17 +637,14 @@ impl VendorAdapter for OnvifAdapter {
         let endpoint = svc.replay.as_deref().ok_or_else(|| {
             VmsError::unsupported(CapabilityKind::Replay, "no ONVIF Replay service")
         })?;
-        let found = recordings(ctx, &svc, channel)?
+        let found = recording_segments(ctx, &svc, channel, range)?
             .into_iter()
-            .find(|r| {
-                r.range
-                    .is_some_and(|r| r.start <= range.start && r.end > range.start)
-            })
+            .find(|(_, span)| *span == range)
             .ok_or(VmsError::RecordingGap {
                 requested: range.start,
                 nearest: None,
             })?;
-        let token = xml::escape(&found.token);
+        let token = xml::escape(&found.0);
         let body = Soap::new(ctx).request(endpoint, REPLAY, "GetReplayUri",
             &format!("<m:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></m:StreamSetup><m:RecordingToken>{token}</m:RecordingToken>"))?;
         let mut stream =
@@ -671,6 +653,85 @@ impl VendorAdapter for OnvifAdapter {
         stream.onvif_replay = true;
         Ok(stream)
     }
+}
+
+struct PullPoint {
+    endpoint: String,
+    headers: String,
+    http: HttpClient,
+    credential: Option<DeviceCredential>,
+    offset: i64,
+    renew_at: std::time::Instant,
+}
+
+impl PullPoint {
+    fn call(
+        &self,
+        namespace: &str,
+        action: &str,
+        operation: &str,
+        args: &str,
+    ) -> VmsResult<String> {
+        Soap {
+            http: &self.http,
+            credential: self.credential.as_ref(),
+            offset: self.offset,
+        }
+        .call_with_headers(
+            &self.endpoint,
+            namespace,
+            action,
+            operation,
+            args,
+            &self.headers,
+        )
+    }
+
+    fn poll(&mut self, sources: &[(String, u32)]) -> VmsResult<Vec<AlarmEvent>> {
+        if std::time::Instant::now() >= self.renew_at {
+            let response = self.call(
+                NOTIFY,
+                &format!("{SUBSCRIPTION}/RenewRequest"),
+                "Renew",
+                "<m:TerminationTime>PT60S</m:TerminationTime>",
+            )?;
+            self.renew_at = renewal_time(&parse(&response)?);
+        }
+        let body = self.call(
+            EVENTS,
+            &format!("{EVENTS}/PullPointSubscription/PullMessagesRequest"),
+            "PullMessages",
+            "<m:Timeout>PT3S</m:Timeout><m:MessageLimit>32</m:MessageLimit>",
+        )?;
+        alarms_from(&body, sources)
+    }
+}
+
+impl Drop for PullPoint {
+    fn drop(&mut self) {
+        let _ = self.call(
+            NOTIFY,
+            &format!("{SUBSCRIPTION}/UnsubscribeRequest"),
+            "Unsubscribe",
+            "",
+        );
+    }
+}
+
+fn renewal_time(doc: &Document<'_>) -> std::time::Instant {
+    let absolute = |name| {
+        descendant(doc.root(), name)
+            .and_then(|n| n.text())
+            .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
+    };
+    let lifetime = absolute("TerminationTime")
+        .zip(absolute("CurrentTime"))
+        .and_then(|(end, start)| (end - start).to_std().ok())
+        .unwrap_or(Duration::from_secs(60));
+    std::time::Instant::now()
+        + lifetime
+            .saturating_sub(Duration::from_secs(5))
+            .min(Duration::from_secs(55))
 }
 
 fn reference_headers(reference: Node<'_, '_>, xml: &str) -> VmsResult<String> {
@@ -774,16 +835,30 @@ fn alarms_from(body: &str, sources: &[(String, u32)]) -> VmsResult<Vec<AlarmEven
                 "videoloss" => AlarmKind::VideoLoss,
                 _ => return None,
             };
-            let msg = n.descendants().find(|n| {
-                n.has_tag_name("Message") && n.attribute("PropertyOperation").is_some()
-            })?;
-            if msg.attribute("PropertyOperation") != Some("Changed") {
+            let msg = n
+                .descendants()
+                .find(|n| n.has_tag_name("Message") && children(*n, "Data").next().is_some())?;
+            if matches!(
+                msg.attribute("PropertyOperation"),
+                Some("Initialized" | "Deleted")
+            ) {
                 return None;
             }
             let data = children(msg, "Data").next()?;
-            if !children(data, "SimpleItem")
-                .any(|i| matches!(i.attribute("Value"), Some("true" | "1")))
-            {
+            if !children(data, "SimpleItem").any(|i| {
+                matches!(
+                    i.attribute("Name"),
+                    Some(
+                        "IsMotion"
+                            | "State"
+                            | "LogicalState"
+                            | "IsTamper"
+                            | "IsVideoLoss"
+                            | "IsInside"
+                            | "IsCrossed"
+                    )
+                ) && matches!(i.attribute("Value"), Some("true" | "1"))
+            }) {
                 return None;
             }
             let index = children(msg, "Source").next().and_then(|s| {
@@ -802,7 +877,129 @@ fn alarms_from(body: &str, sources: &[(String, u32)]) -> VmsResult<Vec<AlarmEven
 
 struct Recording {
     token: String,
-    range: Option<TimeRange>,
+    tracks: Vec<String>,
+}
+
+fn recording_segments(
+    ctx: &DeviceContext,
+    svc: &Services,
+    channel: &Channel,
+    range: TimeRange,
+) -> VmsResult<Vec<(String, TimeRange)>> {
+    let recordings = recordings(ctx, svc, channel)?;
+    if recordings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let endpoint = svc.search.as_deref().ok_or_else(|| {
+        VmsError::unsupported(CapabilityKind::RecordingSearch, "no ONVIF Search service")
+    })?;
+    let soap = Soap::new(ctx);
+    let scope: String = recordings
+        .iter()
+        .map(|r| {
+            format!(
+                "<tt:IncludedRecordings>{}</tt:IncludedRecordings>",
+                xml::escape(&r.token)
+            )
+        })
+        .collect();
+    let body = soap.request(endpoint, SEARCH, "FindEvents", &format!(
+        "<m:StartPoint>{}</m:StartPoint><m:EndPoint>{}</m:EndPoint><m:Scope>{scope}</m:Scope><m:SearchFilter><TopicExpression xmlns=\"http://docs.oasis-open.org/wsn/b-2\" xmlns:tns1=\"http://www.onvif.org/ver10/topics\" Dialect=\"http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet\">tns1:RecordingHistory/Track/State</TopicExpression></m:SearchFilter><m:IncludeStartState>true</m:IncludeStartState><m:KeepAliveTime>PT10S</m:KeepAliveTime>",
+        range.start.to_rfc3339(), range.end.to_rfc3339(),
+    ))?;
+    let doc = parse(&body)?;
+    let token = descendant(doc.root(), "SearchToken")
+        .and_then(|n| n.text())
+        .ok_or_else(|| protocol("missing recording event search token"))?;
+    let arg = format!("<m:SearchToken>{}</m:SearchToken>", xml::escape(token));
+    let result = (|| {
+        let mut events = Vec::new();
+        for _ in 0..12 {
+            let body = soap.request(endpoint, SEARCH, "GetEventSearchResults",
+                &format!("{arg}<m:MinResults>1</m:MinResults><m:MaxResults>64</m:MaxResults><m:WaitTime>PT1S</m:WaitTime>"))?;
+            let doc = parse(&body)?;
+            let list = descendant(doc.root(), "ResultList")
+                .ok_or_else(|| protocol("missing recording event results"))?;
+            events.extend(children(list, "Result").filter_map(track_state));
+            if value(list, "SearchState") == Some("Completed") {
+                return Ok(track_segments(&recordings, events, range));
+            }
+        }
+        Err(protocol("recording event search did not complete"))
+    })();
+    let _ = soap.request(endpoint, SEARCH, "EndSearch", &arg);
+    result
+}
+
+type TrackState = (String, String, DateTime<Utc>, bool);
+
+fn track_state(n: Node<'_, '_>) -> Option<TrackState> {
+    let event = children(n, "Event").next()?;
+    let topic = value(event, "Topic")?.rsplit(':').next()?;
+    if topic != "RecordingHistory/Track/State" {
+        return None;
+    }
+    let message = descendant(event, "Data")?;
+    let present = children(message, "SimpleItem")
+        .find(|item| item.attribute("Name") == Some("IsDataPresent"))?;
+    let present = match present.attribute("Value")? {
+        "true" | "1" => true,
+        "false" | "0" => false,
+        _ => return None,
+    };
+    Some((
+        value(n, "RecordingToken")?.to_owned(),
+        value(n, "TrackToken")?.to_owned(),
+        DateTime::parse_from_rfc3339(value(n, "Time")?)
+            .ok()?
+            .with_timezone(&Utc),
+        present,
+    ))
+}
+
+fn track_segments(
+    recordings: &[Recording],
+    mut events: Vec<TrackState>,
+    range: TimeRange,
+) -> Vec<(String, TimeRange)> {
+    events.sort_by_key(|event| event.2);
+    let mut segments = Vec::new();
+    for recording in recordings {
+        let mut observed = Vec::new();
+        for track in &recording.tracks {
+            let mut start = None;
+            for (_, _, at, present) in events
+                .iter()
+                .filter(|(r, t, _, _)| r == &recording.token && t == track)
+            {
+                if *present {
+                    start.get_or_insert(*at);
+                } else if let Some(from) = start.take()
+                    && let Ok(range) = TimeRange::new(from, *at)
+                {
+                    observed.push(RecordingSpan {
+                        range,
+                        kind: RecordingKind::Other,
+                    });
+                }
+            }
+            if let Some(from) = start
+                && let Ok(range) = TimeRange::new(from, range.end)
+            {
+                observed.push(RecordingSpan {
+                    range,
+                    kind: RecordingKind::Other,
+                });
+            }
+        }
+        segments.extend(
+            normalize_spans(observed, range)
+                .into_iter()
+                .map(|span| (recording.token.clone(), span.range)),
+        );
+    }
+    segments.sort_by_key(|(_, range)| (range.start, range.end));
+    segments
 }
 
 fn recordings(ctx: &DeviceContext, svc: &Services, channel: &Channel) -> VmsResult<Vec<Recording>> {
@@ -847,24 +1044,26 @@ fn recordings(ctx: &DeviceContext, svc: &Services, channel: &Channel) -> VmsResu
                 let Some(token) = value(n, "RecordingToken") else {
                     continue;
                 };
-                let time = |key| {
-                    value(n, key)
-                        .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
-                        .map(|t| t.with_timezone(&Utc))
-                };
-                let range = time("EarliestRecording")
-                    .zip(time("LatestRecording"))
-                    .and_then(|(start, end)| TimeRange::new(start, end).ok());
-                matches.push(Recording {
-                    token: token.to_owned(),
-                    range,
-                });
+                let tracks: Vec<_> = children(n, "Track")
+                    .filter(|track| value(*track, "TrackType") == Some("Video"))
+                    .filter_map(|track| value(track, "TrackToken").map(str::to_owned))
+                    .collect();
+                if !tracks.is_empty()
+                    && !matches
+                        .iter()
+                        .any(|recording: &Recording| recording.token == token)
+                {
+                    matches.push(Recording {
+                        token: token.to_owned(),
+                        tracks,
+                    });
+                }
             }
             if value(list, "SearchState") == Some("Completed") {
                 return Ok(matches);
             }
         }
-        Err(protocol("recording search did not complete"))
+        Ok(matches)
     })();
     let _ = soap.request(endpoint, SEARCH, "EndSearch", &arg);
     collected
@@ -962,10 +1161,14 @@ mod tests {
                 ("Stop", "/ptz", "<StopResponse/>"),
                 ("GetPresets", "/ptz", "<GetPresetsResponse><Preset token='home'><Name>Home</Name></Preset></GetPresetsResponse>"),
                 ("GotoPreset", "/ptz", "<GotoPresetResponse/>"),
-                ("CreatePullPointSubscriptionRequest", "/events", "<SubscriptionReference><Address>/pull?subscription=1</Address></SubscriptionReference>"),
-                ("PullMessagesRequest", "/pull?subscription=1", "<NotificationMessage><Topic>v:RuleEngine/CellMotionDetector/Motion</Topic><Message PropertyOperation='Changed'><Source><SimpleItem Name='VideoSourceToken' Value='video'/></Source><Data><SimpleItem Name='IsMotion' Value='true'/></Data></Message></NotificationMessage>"),
+                ("CreatePullPointSubscriptionRequest", "/events", "<SubscriptionReference><Address>/pull?subscription=1</Address></SubscriptionReference><CurrentTime>2025-01-02T03:00:00Z</CurrentTime><TerminationTime>2025-01-02T03:00:04Z</TerminationTime>"),
+                ("RenewRequest", "/pull?subscription=1", "<RenewResponse><CurrentTime>2025-01-02T03:00:00Z</CurrentTime><TerminationTime>2025-01-02T03:01:00Z</TerminationTime></RenewResponse>"),
+                ("PullMessagesRequest", "/pull?subscription=1", "<NotificationMessage><Topic>v:RuleEngine/CellMotionDetector/Motion</Topic><Message><Source><SimpleItem Name='VideoSourceToken' Value='video'/></Source><Data><SimpleItem Name='IsMotion' Value='true'/></Data></Message></NotificationMessage>"),
+                ("UnsubscribeRequest", "/pull?subscription=1", "<UnsubscribeResponse/>"),
                 ("FindRecordings", "/search", "<FindRecordingsResponse><SearchToken>search</SearchToken></FindRecordingsResponse>"),
-                ("GetRecordingSearchResults", "/search", "<ResultList><SearchState>Completed</SearchState><RecordingInformation><RecordingToken>recording</RecordingToken><Source><SourceId>urn:device:video</SourceId><VideoSourceToken>video</VideoSourceToken></Source><EarliestRecording>2025-01-02T03:00:00Z</EarliestRecording><LatestRecording>2025-01-02T04:00:00Z</LatestRecording></RecordingInformation></ResultList>"),
+                ("GetRecordingSearchResults", "/search", "<ResultList><SearchState>Completed</SearchState><RecordingInformation><RecordingToken>recording</RecordingToken><Source><SourceId>urn:device:video</SourceId><VideoSourceToken>video</VideoSourceToken></Source><EarliestRecording>2025-01-02T03:00:00Z</EarliestRecording><LatestRecording>2025-01-02T04:00:00Z</LatestRecording><Track><TrackToken>video-track</TrackToken><TrackType>Video</TrackType></Track></RecordingInformation></ResultList>"),
+                ("FindEvents", "/search", "<FindEventsResponse><SearchToken>events</SearchToken></FindEventsResponse>"),
+                ("GetEventSearchResults", "/search", "<ResultList><SearchState>Completed</SearchState><Result><RecordingToken>recording</RecordingToken><TrackToken>video-track</TrackToken><Time>2025-01-02T03:10:00Z</Time><Event><Topic>tns1:RecordingHistory/Track/State</Topic><Message><Data><SimpleItem Name='IsDataPresent' Value='true'/></Data></Message></Event></Result><Result><RecordingToken>recording</RecordingToken><TrackToken>video-track</TrackToken><Time>2025-01-02T03:15:00Z</Time><Event><Topic>tns1:RecordingHistory/Track/State</Topic><Message><Data><SimpleItem Name='IsDataPresent' Value='false'/></Data></Message></Event></Result></ResultList>"),
                 ("EndSearch", "/search", "<EndSearchResponse/>"),
                 ("GetReplayUri", "/replay", "<GetReplayUriResponse><Uri>rtsp://127.0.0.1:8554/replay</Uri></GetReplayUriResponse>"),
             ]
@@ -1032,6 +1235,15 @@ mod tests {
                 kind: AlarmKind::Motion
             })
         );
+        drop(alarms);
+        assert!(mock.seen().iter().any(|req| {
+            req.header("content-type")
+                .is_some_and(|value| value.contains("/RenewRequest"))
+        }));
+        assert!(mock.seen().iter().any(|req| {
+            req.header("content-type")
+                .is_some_and(|value| value.contains("UnsubscribeRequest"))
+        }));
         let range = TimeRange::new(
             "2025-01-02T03:10:00Z".parse().unwrap(),
             "2025-01-02T03:15:00Z".parse().unwrap(),
@@ -1046,6 +1258,12 @@ mod tests {
         assert_eq!(replay.uri, "rtsp://127.0.0.1:8554/replay");
         assert_eq!(replay.range, Some(range));
         assert!(replay.onvif_replay);
+        let past_end =
+            TimeRange::new(range.start, range.end + chrono::Duration::seconds(1)).unwrap();
+        assert!(matches!(
+            OnvifAdapter.playback_stream(&ctx, &channel, past_end),
+            Err(VmsError::RecordingGap { .. })
+        ));
         replaced_source.store(true, Ordering::Relaxed);
         assert!(
             OnvifAdapter
