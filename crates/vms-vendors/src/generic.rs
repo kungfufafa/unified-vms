@@ -22,15 +22,18 @@ impl VendorAdapter for GenericRtspAdapter {
         let checked = if let Some(main) = main {
             let check = ctx.rtsp_session().describe(main)?;
             require_video(main, &check)?;
+            let main_accepted_credentials = check.credentials_accepted;
             live.main_answered(ctx, main, check);
             channel = ProbedChannel::new(1, &ctx.device.name).with_live_path(main);
             if let Some(sub) = sub {
                 if sub != main {
                     let check = ctx.rtsp_session().describe(sub).map_err(|err| match err {
-                        VmsError::AuthenticationFailed => VmsError::device(
-                            DeviceProblem::StreamNotFound,
-                            format!("no sub stream at {} for this account", redact_text(sub)),
-                        ),
+                        VmsError::AuthenticationFailed if main_accepted_credentials => {
+                            VmsError::device(
+                                DeviceProblem::StreamNotFound,
+                                format!("no sub stream at {} for this account", redact_text(sub)),
+                            )
+                        }
                         err => err,
                     })?;
                     require_video(sub, &check)?;
@@ -170,6 +173,23 @@ mod tests {
         let main = probe_camera(camera.port, Some(&credential), None).unwrap();
         assert_eq!(main.rtsp, RtspStatus::Verified);
         assert!(main.verified_stream.unwrap().ends_with("/main"));
+    }
+
+    #[test]
+    fn a_refused_protected_sub_path_after_anonymous_main_reports_authentication_failure() {
+        let camera = FakeDevice::rtsp(|req| {
+            if req.method == "OPTIONS" {
+                Reply::ok("")
+            } else if req.target.ends_with("/main") {
+                Reply::ok(SDP)
+            } else {
+                digest_challenge("")
+            }
+        });
+        let credential = DeviceCredential::new("viewer", "wrong-password");
+        let err = probe_camera(camera.port, Some(&credential), Some("/private")).unwrap_err();
+        assert_eq!(err, VmsError::AuthenticationFailed);
+        assert_eq!(camera.credentialed(), 1);
     }
 
     #[test]
