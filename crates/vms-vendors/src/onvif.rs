@@ -13,6 +13,7 @@ const PTZ: &str = "http://www.onvif.org/ver20/ptz/wsdl";
 const EVENTS: &str = "http://www.onvif.org/ver10/events/wsdl";
 const SEARCH: &str = "http://www.onvif.org/ver10/search/wsdl";
 const REPLAY: &str = "http://www.onvif.org/ver10/replay/wsdl";
+const ADDRESSING: &str = "http://www.w3.org/2005/08/addressing";
 const WSSE: &str =
     "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd";
 const WSU: &str =
@@ -112,6 +113,18 @@ impl<'a> Soap<'a> {
         operation: &str,
         args: &str,
     ) -> VmsResult<String> {
+        self.call_with_headers(endpoint, namespace, action, operation, args, "")
+    }
+
+    fn call_with_headers(
+        &self,
+        endpoint: &str,
+        namespace: &str,
+        action: &str,
+        operation: &str,
+        args: &str,
+        extra_headers: &str,
+    ) -> VmsResult<String> {
         let security = self.credential.map_or_else(String::new, |cred| {
             username_token(
                 cred,
@@ -122,9 +135,9 @@ impl<'a> Soap<'a> {
         let to = xml::escape(endpoint);
         let envelope = format!(
             r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
-xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:m="{namespace}"
+xmlns:a="{ADDRESSING}" xmlns:m="{namespace}"
 xmlns:tt="http://www.onvif.org/ver10/schema">
-<s:Header><a:Action>{action}</a:Action><a:To>{to}</a:To><a:MessageID>urn:uuid:{id}</a:MessageID>{security}</s:Header>
+<s:Header><a:Action>{action}</a:Action><a:To>{to}</a:To><a:MessageID>urn:uuid:{id}</a:MessageID>{security}{extra_headers}</s:Header>
 <s:Body><m:{operation}>{args}</m:{operation}></s:Body></s:Envelope>"#
         );
         let response = self.http.soap(endpoint, action, &envelope)?;
@@ -568,10 +581,12 @@ impl VendorAdapter for OnvifAdapter {
             "<m:InitialTerminationTime>PT60S</m:InitialTerminationTime>",
         )?;
         let doc = parse(&body)?;
-        let addr = descendant(doc.root(), "SubscriptionReference")
-            .and_then(|n| value(n, "Address"))
-            .ok_or_else(|| protocol("missing PullPoint address"))?;
+        let reference = descendant(doc.root(), "SubscriptionReference")
+            .ok_or_else(|| protocol("missing PullPoint reference"))?;
+        let addr =
+            value(reference, "Address").ok_or_else(|| protocol("missing PullPoint address"))?;
         let pull = service_url(endpoint, addr)?;
+        let headers = reference_headers(reference, &body)?;
         let http = ctx.http.clone();
         let credential = ctx.credential.cloned();
         let offset = soap.offset;
@@ -585,12 +600,13 @@ impl VendorAdapter for OnvifAdapter {
                 credential: credential.as_ref(),
                 offset,
             }
-            .call(
+            .call_with_headers(
                 &pull,
                 EVENTS,
                 &format!("{EVENTS}/PullPointSubscription/PullMessagesRequest"),
                 "PullMessages",
                 "<m:Timeout>PT3S</m:Timeout><m:MessageLimit>32</m:MessageLimit>",
+                &headers,
             )?;
             alarms_from(&body, &sources)
         }))
@@ -646,6 +662,78 @@ impl VendorAdapter for OnvifAdapter {
         stream.onvif_replay = true;
         Ok(stream)
     }
+}
+
+fn reference_headers(reference: Node<'_, '_>, xml: &str) -> VmsResult<String> {
+    let mut headers = String::new();
+    if let Some(parameters) = children(reference, "ReferenceParameters").next() {
+        for parameter in parameters.children().filter(Node::is_element) {
+            write_parameter(parameter, xml, &mut headers, 0)?;
+        }
+    }
+    Ok(headers)
+}
+
+fn write_parameter(node: Node<'_, '_>, xml: &str, out: &mut String, depth: usize) -> VmsResult<()> {
+    use std::fmt::Write as _;
+    if depth >= 32 {
+        return Err(protocol(
+            "PullPoint reference parameter is nested too deeply",
+        ));
+    }
+    let root = depth == 0;
+    if let Some(text) = node.text().filter(|_| node.is_text()) {
+        out.push_str(&xml::escape(text));
+    } else if node.is_element() {
+        let name = xml[node.range()][1..]
+            .split(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))
+            .next()
+            .unwrap_or_default();
+        let _ = write!(out, "<{name}");
+        for ns in node.namespaces().filter(|ns| ns.name() != Some("xml")) {
+            if root
+                || node
+                    .parent_element()
+                    .and_then(|p| p.lookup_namespace_uri(ns.name()))
+                    != Some(ns.uri())
+            {
+                let uri = xml::escape(ns.uri());
+                if let Some(prefix) = ns.name() {
+                    let _ = write!(out, " xmlns:{prefix}=\"{uri}\"");
+                } else {
+                    let _ = write!(out, " xmlns=\"{uri}\"");
+                }
+            }
+        }
+        if root {
+            let mut p = "onvif-wsa".to_string();
+            while node.lookup_namespace_uri(Some(&p)).is_some() {
+                p.push('-');
+            }
+            let _ = write!(
+                out,
+                " xmlns:{p}=\"{ADDRESSING}\" {p}:IsReferenceParameter=\"true\""
+            );
+        }
+        for attr in node.attributes() {
+            if root && attr.namespace() == Some(ADDRESSING) && attr.name() == "IsReferenceParameter"
+            {
+                continue;
+            }
+            let _ = write!(
+                out,
+                " {}=\"{}\"",
+                &xml[attr.range_qname()],
+                xml::escape(attr.value())
+            );
+        }
+        out.push('>');
+        for child in node.children() {
+            write_parameter(child, xml, out, depth + 1)?;
+        }
+        let _ = write!(out, "</{name}>");
+    }
+    Ok(())
 }
 
 fn alarms_from(body: &str, sources: &[String]) -> VmsResult<Vec<AlarmEvent>> {
@@ -796,6 +884,31 @@ mod tests {
         .unwrap();
         assert_eq!(url, "https://camera:8443/onvif/pull?session=3");
         assert!(service_url("https://camera/onvif/device_service", "file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn pullpoint_headers_keep_inherited_namespaces_and_mark_parameters() {
+        let xml = r#"<Envelope xmlns:w="http://www.w3.org/2005/08/addressing" xmlns:p="urn:device">
+<SubscriptionReference><w:ReferenceParameters><p:Subscription p:id="4">
+<Id xmlns="urn:token">one &amp; two</Id></p:Subscription>
+</w:ReferenceParameters></SubscriptionReference></Envelope>"#;
+        let doc = parse(xml).unwrap();
+        let headers = reference_headers(
+            descendant(doc.root(), "SubscriptionReference").unwrap(),
+            xml,
+        )
+        .unwrap();
+        let headers = parse(&headers).unwrap();
+        let parameter = headers.root_element();
+        assert!(parameter.has_tag_name(("urn:device", "Subscription")));
+        assert_eq!(parameter.attribute(("urn:device", "id")), Some("4"));
+        assert_eq!(
+            parameter.attribute((ADDRESSING, "IsReferenceParameter")),
+            Some("true")
+        );
+        let id = parameter.children().find(Node::is_element).unwrap();
+        assert!(id.has_tag_name(("urn:token", "Id")));
+        assert_eq!(id.text(), Some("one & two"));
     }
 
     #[test]
