@@ -32,7 +32,7 @@ pub fn bind_keys(cx: &mut App) {
 
 /// The open dialog.
 pub enum Dialog {
-    EditSite(EditSite),
+    EditSite(Box<EditSite>),
     RemoveSite(RemoveSite),
     /// Add a device (Brand, Connect, Review) or edit one.
     Device(Box<DeviceWizard>),
@@ -551,7 +551,7 @@ impl Root {
             error: None,
             _edits: edits,
         };
-        self.open_dialog(Dialog::EditSite(dialog), window, cx);
+        self.open_dialog(Dialog::EditSite(Box::new(dialog)), window, cx);
     }
 
     fn save_site_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
