@@ -39,6 +39,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_layout_owner.sql"),
     include_str!("../migrations/0003_grid_16.sql"),
+    include_str!("../migrations/0004_site_coordinates.sql"),
 ];
 
 /// Owns one SQLite connection. Wrap in a mutex to share across threads.
