@@ -5,6 +5,11 @@ in-process mock devices), **Sim** (automated tests against `tools/vms-simulator`
 hardware). Nothing has been verified on real hardware yet. Pilot gate G1 (PRD §11) needs the hardware
 checklist below.
 
+## Offline 16-tile decode benchmark (Sim)
+
+See [16-tile decode benchmark](DECODE_BENCHMARK.md) for setup, run instructions and sample
+results. This isolates decoder and frame delivery costs; it does not test desktop rendering.
+
 ## Gateway desktop client (Sim)
 
 `cargo test -p unified-vms gateway::tests` starts a real gateway on a loopback port and
