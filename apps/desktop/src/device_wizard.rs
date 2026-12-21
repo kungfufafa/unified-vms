@@ -56,6 +56,14 @@ pub enum TestState {
     Passed(Box<Tested>),
 }
 
+impl TestState {
+    fn clear_before(&mut self, test_generation: u64, pin_generation: u64) {
+        if test_generation < pin_generation {
+            *self = Self::Idle;
+        }
+    }
+}
+
 /// Why the last test or check failed.
 pub struct Failure {
     pub problem: DeviceProblem,
@@ -100,7 +108,39 @@ impl Failure {
 
 #[cfg(test)]
 mod tests {
-    use super::{Device, DeviceProblem, Failure, SiteId, Vendor, VmsError};
+    use super::{
+        Device, DeviceKind, DeviceProblem, Failure, ProbeResult, SiteId, Snapshot, TestState,
+        Tested, Vendor, VmsError,
+    };
+
+    #[test]
+    fn pin_completion_preserves_a_newer_connection_test() {
+        let device = Device::new(SiteId::new(), "Camera", Vendor::Onvif, "camera.example");
+        let tried = Snapshot {
+            draft: device.clone(),
+            credential: None,
+            rtsp_path: None,
+        };
+        let mut running = TestState::Running {
+            generation: 3,
+            tried: Box::new(tried.clone()),
+        };
+        running.clear_before(3, 2);
+        assert!(matches!(running, TestState::Running { generation: 3, .. }));
+
+        let probe = ProbeResult::new(DeviceKind::IpCamera, chrono::Utc::now());
+        let mut passed = TestState::Passed(Box::new(Tested::new(tried, probe)));
+        passed.clear_before(3, 2);
+        assert!(matches!(passed, TestState::Passed(_)));
+
+        let mut failed = TestState::Failed(Box::new(Failure::from_check(
+            &DeviceProblem::Tls,
+            "TLS handshake failed",
+            &device,
+        )));
+        failed.clear_before(1, 2);
+        assert!(matches!(failed, TestState::Idle));
+    }
 
     #[test]
     fn edit_reports_a_changed_certificate_from_the_last_check() {
@@ -155,6 +195,7 @@ pub struct DeviceWizard {
     pub https: bool,
     pub advanced_open: bool,
     pub test: TestState,
+    test_generation: u64,
     /// A save runs with this number; the dialog can't be dismissed meanwhile.
     pub saving: Option<u64>,
     pub photo_scan: Option<u64>,
@@ -374,6 +415,7 @@ impl DeviceWizard {
             site_latitude,
             site_longitude,
             test: TestState::Idle,
+            test_generation: 0,
             saving: None,
             photo_scan: None,
             import: None,
@@ -1395,6 +1437,7 @@ impl Root {
         let (draft, credential) = (tried.draft.clone(), tried.credential.clone());
         let rtsp_path = tried.rtsp_path.clone();
         let at = (draft.host.clone(), draft.rtsp_port, user, draft.vendor);
+        w.test_generation = generation;
         w.test = TestState::Running {
             generation,
             tried: Box::new(tried),
@@ -2942,7 +2985,7 @@ impl Root {
                 match result {
                     Ok(certificate) => {
                         w.certificate = certificate;
-                        w.test = TestState::Idle;
+                        w.test.clear_before(w.test_generation, generation);
                     }
                     Err(e) => {
                         w.error = Some((
