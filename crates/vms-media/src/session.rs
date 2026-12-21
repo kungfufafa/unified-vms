@@ -402,6 +402,7 @@ fn play(
         MediaSource::Rtsp { .. } => cfg.max_fps.map(|fps| Duration::from_secs(1) / fps.max(1)),
         _ => None,
     };
+    let mut next_due = started;
     let mut window = (Instant::now(), 0u32);
     let mut held = false;
     let mut rate = 100u64;
@@ -489,14 +490,18 @@ fn play(
         match sink.try_pull_sample(gst::ClockTime::from_mseconds(50)) {
             Some(sample) => {
                 let now = Instant::now();
-                if frame_interval.is_some_and(|interval| {
-                    last_frame.is_some_and(|previous| now.duration_since(previous) < interval)
-                }) {
-                    continue;
-                }
+                let next_deadline = if let Some(interval) = frame_interval {
+                    let Some(deadline) = frame_deadline(next_due, now, interval) else {
+                        continue;
+                    };
+                    deadline
+                } else {
+                    next_due
+                };
                 let Some(frame) = to_frame(&sample) else {
                     continue;
                 };
+                next_due = next_deadline;
                 {
                     let mut st = shared.stats.lock();
                     st.frames += 1;
@@ -559,6 +564,12 @@ fn make(name: &str) -> Result<gst::Element, String> {
     gst::ElementFactory::make(name)
         .build()
         .map_err(|_| format!("missing GStreamer element '{name}'"))
+}
+
+fn frame_deadline(next_due: Instant, now: Instant, interval: Duration) -> Option<Instant> {
+    let late = now.checked_duration_since(next_due)?;
+    let anchor = if late >= interval { now } else { next_due };
+    Some(anchor + interval)
 }
 
 fn build_pipeline(
@@ -899,6 +910,31 @@ mod tests {
                 .factory()
                 .is_some_and(|factory| factory.name() == "videorate")
         }));
+
+        let start = Instant::now();
+        let mut next_due = start;
+        let interval = Duration::from_secs(1) / 12;
+        let frames = (0..250)
+            .filter(|frame| {
+                let now = start + Duration::from_millis(frame * 40);
+                if let Some(deadline) = frame_deadline(next_due, now, interval) {
+                    next_due = deadline;
+                    true
+                } else {
+                    false
+                }
+            })
+            .count();
+        assert!(
+            (119..=121).contains(&frames),
+            "emitted {frames} frames in 10 seconds"
+        );
+
+        let resumed = start + Duration::from_secs(60);
+        assert_eq!(
+            frame_deadline(next_due, resumed, interval),
+            Some(resumed + interval)
+        );
     }
 
     #[test]
