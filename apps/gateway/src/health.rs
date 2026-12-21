@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -167,6 +167,10 @@ impl Health {
             .map(|device| (device.id.clone(), device))
             .collect();
         states.retain(|id, _| devices.contains_key(id));
+        let active_sites: HashSet<_> = devices.values().map(|device| &device.site_id).collect();
+        self.events
+            .lock()
+            .retain(|site, _| active_sites.contains(site));
         let devices: Vec<_> = devices.values().collect();
         for batch in devices.chunks(PARALLEL_PROBES) {
             if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
