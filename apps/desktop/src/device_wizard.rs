@@ -70,14 +70,20 @@ pub struct Failure {
 impl Failure {
     /// The failure of a device row's last check, as Edit shows it.
     fn from_check(problem: &DeviceProblem, detail: &str, device: &Device) -> Self {
-        let (title, help) = edit_problem_text(
-            problem,
-            device.vendor,
-            &device.host,
-            device.http_port,
-            device.rtsp_port,
-        );
         let detail = detail.trim();
+        let (title, help) = if *problem == DeviceProblem::Tls
+            && detail.starts_with("HTTPS certificate changed. Pinned SHA-256:")
+        {
+            crate::problem_text::certificate_changed()
+        } else {
+            edit_problem_text(
+                problem,
+                device.vendor,
+                &device.host,
+                device.http_port,
+                device.rtsp_port,
+            )
+        };
         let (help, detail) = match problem {
             DeviceProblem::Other => (sentence(detail), None),
             _ => (help, (!detail.is_empty()).then(|| detail.to_string())),
@@ -90,6 +96,22 @@ impl Failure {
             tried: None,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn edit_reports_a_changed_certificate_from_the_last_check() {
+    let device = Device::new(SiteId::new(), "Camera", Vendor::Onvif, "camera.example");
+    let mismatch = VmsError::CertificateMismatch {
+        expected: "0".repeat(64),
+        presented: "1".repeat(64),
+    };
+    let detail = mismatch.to_string();
+    let failure = Failure::from_check(&mismatch.device_problem(), &detail, &device);
+    assert_eq!(failure.title, "The device's HTTPS certificate changed");
+    assert_eq!(failure.detail.as_deref(), Some(detail.as_str()));
+    let generic = Failure::from_check(&DeviceProblem::Tls, "TLS handshake failed", &device);
+    assert_ne!(generic.title, failure.title);
 }
 
 /// The fields of the form, for errors and edit events.
@@ -191,6 +213,7 @@ impl FormValues {
 enum Certificate {
     Offered(String),
     Pinned(String),
+    Changed { pinned: String, presented: String },
 }
 
 /// "Remove {name}?".
@@ -1446,8 +1469,14 @@ impl Root {
             VmsError::CertificateUntrusted { fingerprint } => {
                 w.certificate = Some(Certificate::Offered(fingerprint.clone()))
             }
-            VmsError::CertificateMismatch { expected, .. } => {
-                w.certificate = Some(Certificate::Pinned(expected.clone()))
+            VmsError::CertificateMismatch {
+                expected,
+                presented,
+            } => {
+                w.certificate = Some(Certificate::Changed {
+                    pinned: expected.clone(),
+                    presented: presented.clone(),
+                });
             }
             _ => {}
         }
@@ -2712,7 +2741,9 @@ impl Root {
             return Some(panel.child(hint("Checking HTTPS certificate…")));
         }
         let busy = w.running() || w.saving.is_some();
-        Some(match &w.certificate {
+        let inspect = || button("certificate-inspect", "Inspect HTTPS certificate");
+        let reset = || button("certificate-reset", "Reset certificate pin");
+        let panel = match &w.certificate {
             Some(Certificate::Offered(pin)) => panel
                 .child(notice(NoticeKind::Warn, "Untrusted HTTPS certificate", format!("SHA-256: {pin}")))
                 .child(hint("Compare this fingerprint against the device using a trusted source before accepting."))
@@ -2721,13 +2752,28 @@ impl Root {
                 })),
             Some(Certificate::Pinned(pin)) => panel
                 .child(notice(NoticeKind::Info, "Pinned HTTPS certificate", format!("SHA-256: {pin}")))
-                .child(button("certificate-reset", "Reset certificate pin").when(!busy, |b| {
+                .child(reset().when(!busy, |b| {
                     b.on_click(cx.listener(|root, _, _, cx| root.change_certificate_pin(true, cx)))
                 })),
-            None => panel.child(button("certificate-inspect", "Inspect HTTPS certificate").when(!busy, |b| {
-                b.on_click(cx.listener(|root, _, window, cx| root.inspect_certificate(window, cx)))
-            })),
-        })
+            Some(Certificate::Changed { pinned, presented }) => panel
+                .child(notice(NoticeKind::Warn, "The device's HTTPS certificate changed", "Verify the change on the device before resetting the saved pin."))
+                .child(hint(format!("Pinned SHA-256: {pinned}")))
+                .child(hint(format!("Presented SHA-256: {presented}")))
+                .child(reset().when(!busy, |b| {
+                    b.on_click(cx.listener(|root, _, _, cx| root.change_certificate_pin(true, cx)))
+                })),
+            None => panel,
+        };
+        Some(panel.when(
+            !matches!(w.certificate, Some(Certificate::Offered(_))),
+            |p| {
+                p.child(inspect().when(!busy, |b| {
+                    b.on_click(
+                        cx.listener(|root, _, window, cx| root.inspect_certificate(window, cx)),
+                    )
+                }))
+            },
+        ))
     }
 
     fn inspect_certificate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2773,6 +2819,15 @@ impl Root {
                     Err(VmsError::CertificateUntrusted { fingerprint }) => {
                         w.certificate = Some(Certificate::Offered(fingerprint))
                     }
+                    Err(VmsError::CertificateMismatch {
+                        expected,
+                        presented,
+                    }) => {
+                        w.certificate = Some(Certificate::Changed {
+                            pinned: expected,
+                            presented,
+                        });
+                    }
                     Err(e) => {
                         w.error = Some((
                             "Couldn't inspect HTTPS certificate".into(),
@@ -2797,7 +2852,7 @@ impl Root {
         let Ok(values) = w.values(cx) else { return };
         let existing = (w.mode == WizardMode::Edit).then_some(&w.base.id);
         let (result, certificate) = match (&w.certificate, reset) {
-            (Some(Certificate::Pinned(_)), true) => (
+            (Some(Certificate::Pinned(_) | Certificate::Changed { .. }), true) => (
                 self.app.reset_device_certificate(&values.draft, existing),
                 None,
             ),

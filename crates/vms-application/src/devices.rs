@@ -97,11 +97,19 @@ impl AppService {
         draft: &Device,
         existing: Option<&DeviceId>,
     ) -> VmsResult<String> {
-        if let Some(pin) = self.device_certificate(draft, existing)? {
-            return Ok(pin);
-        }
+        let pin = self.device_certificate(draft, existing)?;
         let ctx = DeviceContext::new(draft, None, &self.http);
-        self.http.inspect_certificate(&ctx.base_url())
+        let presented = self.http.inspect_certificate(&ctx.base_url())?;
+        match pin {
+            Some(expected) if expected != presented => Err(VmsError::CertificateMismatch {
+                expected,
+                presented,
+            }),
+            Some(_) => Ok(presented),
+            None => Err(VmsError::CertificateUntrusted {
+                fingerprint: presented,
+            }),
+        }
     }
 
     pub fn trust_device_certificate(

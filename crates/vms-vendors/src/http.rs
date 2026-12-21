@@ -98,7 +98,10 @@ impl HttpClient {
             true,
         );
         match agent.get(url).call() {
-            Err(error) => Err(transport_error(error, &target)),
+            Err(error) => match transport_error(error, &target) {
+                VmsError::CertificateUntrusted { fingerprint } => Ok(fingerprint),
+                error => Err(error),
+            },
             Ok(_) => Err(VmsError::Protocol(
                 "No HTTPS certificate was observed".into(),
             )),

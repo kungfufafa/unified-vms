@@ -306,7 +306,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let config = Arc::new(config);
             let mut count = 0;
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (socket, _) = listener.accept().unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(3)))
@@ -334,13 +334,14 @@ mod tests {
                 fingerprint: fingerprint.clone()
             }
         );
-        *pin.lock().unwrap() = Some(fingerprint);
+        *pin.lock().unwrap() = Some(fingerprint.clone());
         assert_eq!(http.get(&url, None).unwrap().body, "ok");
         *pin.lock().unwrap() = Some("0".repeat(64));
         assert!(matches!(
             http.get(&url, None),
             Err(VmsError::CertificateMismatch { .. })
         ));
+        assert_eq!(http.inspect_certificate(&url).unwrap(), fingerprint);
         assert_eq!(server.join().unwrap(), 1);
     }
 }

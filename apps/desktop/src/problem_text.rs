@@ -56,14 +56,14 @@ pub fn error_text(
     edit: bool,
 ) -> (String, String) {
     match error {
-        VmsError::CertificateUntrusted { .. } => return (
-            "Review this device's HTTPS certificate".into(),
-            "Compare this SHA-256 fingerprint with the one on the device before trusting it.".into(),
-        ),
-        VmsError::CertificateMismatch { .. } => return (
-            "The device's HTTPS certificate changed".into(),
-            "The connection was blocked. Verify the change on the device before resetting the saved pin.".into(),
-        ),
+        VmsError::CertificateUntrusted { .. } => {
+            return (
+                "Review this device's HTTPS certificate".into(),
+                "Compare this SHA-256 fingerprint with the one on the device before trusting it."
+                    .into(),
+            );
+        }
+        VmsError::CertificateMismatch { .. } => return certificate_changed(),
         _ => {}
     }
     let problem = error.device_problem();
@@ -76,6 +76,13 @@ pub fn error_text(
         DeviceProblem::Other => (title, message(error)),
         _ => (title, help),
     }
+}
+
+pub(crate) fn certificate_changed() -> (String, String) {
+    (
+        "The device's HTTPS certificate changed".into(),
+        "The connection was blocked. Verify the change on the device before resetting the saved pin.".into(),
+    )
 }
 
 /// One line for a status bar or a tile: the problem's title, or for an unclassified
