@@ -648,6 +648,7 @@ async fn qa_live_simulator_streaming_maximize_tour_inspector_and_playback(cx: &m
                 kind: AlarmKind::Motion,
                 first,
                 last: first + chrono::Duration::minutes(5),
+                notified: false,
             };
             root.switch_page(Page::Events, window, cx);
             root.play_alarm_pre_roll(&row, window, cx);
@@ -904,6 +905,7 @@ async fn qa_all_pages_layout_audit_verify_csv_users_and_operator_rbac(cx: &mut T
                 kind: AlarmKind::Motion,
                 first: now,
                 last: now,
+                notified: false,
             };
             root.play_alarm_pre_roll(&fake_row, window, cx);
             assert!(!root.show_recordings);

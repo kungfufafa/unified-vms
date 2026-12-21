@@ -524,6 +524,7 @@ impl Root {
             kind: alarm.kind,
             first: alarm.first_at,
             last: alarm.last_at,
+            notified: false,
         };
         let time = alarm.first_at.format("%Y-%m-%d %H:%M:%S UTC");
         let channel = alarm.channel_id.clone();

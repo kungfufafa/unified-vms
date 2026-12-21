@@ -4,7 +4,7 @@ import { Icon } from './Chrome';
 import type { PlaybackRange } from './Parity';
 
 type Alarm = { channel_id: string; device_id: string; kind: string; received_at: string; notify?: boolean };
-type Row = Alarm & { last: string };
+type Row = Alarm & { last: string; firstNotifiable?: Alarm };
 type Status = { supported_devices: { id: string; name: string; connected: boolean }[]; watching: boolean; events: Alarm[]; push_available: boolean };
 type Toast = { row: Row; until: number };
 const key = (alarm: Alarm) => `${alarm.channel_id}:${alarm.kind}:${alarm.received_at}`;
@@ -15,8 +15,12 @@ function rows(events: Alarm[]) {
   const result: Row[] = [];
   for (const event of [...events].reverse()) {
     const previous = result.find(row => sameKind(row, event) && Date.parse(event.received_at) - Date.parse(row.last) <= 60_000);
-    if (previous) previous.last = event.received_at;
-    else result.unshift({ ...event, last: event.received_at });
+    if (previous) {
+      previous.last = event.received_at;
+      if (event.notify !== false) previous.firstNotifiable ??= event;
+    } else {
+      result.unshift({ ...event, last: event.received_at, firstNotifiable: event.notify === false ? undefined : event });
+    }
   }
   return result;
 }
@@ -59,8 +63,9 @@ export function Alarms({ visible, channels, open }: {
         const data = await api<Status>('/alarms', { signal });
         if (!signal.aborted && epoch === mutation.current && epoch % 2 === 0) {
           const grouped = rows(data.events);
-          const arriving = grouped.filter(row => row.notify !== false && seen.current && !seen.current.has(key(row)));
-          seen.current = new Set(grouped.map(key));
+          const notifiable = grouped.flatMap(row => row.firstNotifiable ? [{ ...row, ...row.firstNotifiable }] : []);
+          const arriving = notifiable.filter(row => seen.current && !seen.current.has(key(row)));
+          seen.current = new Set(data.events.map(key));
           if (arriving.length && data.watching) {
             const until = Date.now() + 12_000;
             setToasts(existing => [...arriving.map(row => ({ row, until })), ...existing.filter(({ row }) => !arriving.some(other => sameKind(row, other)))].slice(0, 3));

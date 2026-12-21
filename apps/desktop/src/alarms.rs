@@ -35,6 +35,7 @@ pub struct AlarmRow {
     pub first: DateTime<Utc>,
     /// When the device last repeated it.
     pub last: DateTime<Utc>,
+    pub notified: bool,
 }
 
 enum Msg {
@@ -107,9 +108,7 @@ impl Drop for LiveAlarms {
     }
 }
 
-/// Puts `new` into `rows`, newest first and at most `max`. An alarm of the same kind on
-/// the same camera that was last seen less than a minute before is the same alarm going
-/// on: its row is kept and `false` returned.
+/// Groups repeats less than a minute apart and returns whether to notify for the group.
 pub fn note_alarm(rows: &mut VecDeque<AlarmRow>, new: AlarmRow, max: usize) -> bool {
     if let Some(same) = rows.iter_mut().find(|r| {
         r.channel == new.channel
@@ -117,11 +116,14 @@ pub fn note_alarm(rows: &mut VecDeque<AlarmRow>, new: AlarmRow, max: usize) -> b
             && (new.first - r.last).num_seconds() < SAME_ALARM_S
     }) {
         same.last = same.last.max(new.first);
-        return false;
+        let notify = new.notified && !same.notified;
+        same.notified |= new.notified;
+        return notify;
     }
+    let notify = new.notified;
     rows.push_front(new);
     rows.truncate(max);
-    true
+    notify
 }
 
 /// Watches one recorder until `stop`: a watch that fails is tried again after [`RETRY`].
@@ -395,8 +397,9 @@ impl Root {
             kind,
             first: at,
             last: at,
+            notified: notify,
         };
-        if note_alarm(&mut self.alarms.rows, row.clone(), MAX_ALARMS) && notify {
+        if note_alarm(&mut self.alarms.rows, row.clone(), MAX_ALARMS) {
             if self.page != Page::Events {
                 self.alarms.unseen += 1;
             }
@@ -730,6 +733,7 @@ mod tests {
             kind,
             first: at,
             last: at,
+            notified: true,
         }
     }
 
@@ -760,6 +764,19 @@ mod tests {
         }
         assert_eq!(rows.len(), 3);
         assert!(rows[0].first > rows[2].first);
+    }
+
+    #[test]
+    fn a_muted_group_notifies_on_its_first_allowed_occurrence() {
+        let channel = ChannelId::new();
+        let mut rows = VecDeque::new();
+        let mut muted = row(&channel, AlarmKind::Motion, 0);
+        muted.notified = false;
+        assert!(!note_alarm(&mut rows, muted, 10));
+        assert!(note_alarm(&mut rows, row(&channel, AlarmKind::Motion, 5), 10));
+        assert!(!note_alarm(&mut rows, row(&channel, AlarmKind::Motion, 10), 10));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].first, row(&channel, AlarmKind::Motion, 0).first);
     }
 
     #[test]
