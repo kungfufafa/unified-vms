@@ -2,6 +2,7 @@
 
 use crate::*;
 use chrono::Utc;
+use vms_security::redact_text;
 
 pub struct GenericRtspAdapter;
 
@@ -23,7 +24,13 @@ impl VendorAdapter for GenericRtspAdapter {
             channel = ProbedChannel::new(1, &ctx.device.name).with_live_path(main);
             if let Some(sub) = sub {
                 if sub != main {
-                    ctx.rtsp_session().describe(sub)?;
+                    ctx.rtsp_session().describe(sub).map_err(|err| match err {
+                        VmsError::AuthenticationFailed => VmsError::device(
+                            DeviceProblem::StreamNotFound,
+                            format!("no sub stream at {} for this account", redact_text(sub)),
+                        ),
+                        err => err,
+                    })?;
                 }
                 live.sub_verified = true;
                 channel = channel.with_sub_path(sub);
@@ -103,5 +110,51 @@ impl VendorAdapter for GenericRtspAdapter {
         _range: TimeRange,
     ) -> VmsResult<StreamDescriptor> {
         Err(VmsError::unsupported(CapabilityKind::Replay, NO_API))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{FakeDevice, Reply, SDP, digest_challenge};
+
+    fn probe_camera(
+        port: u16,
+        credential: Option<&DeviceCredential>,
+        sub: Option<&str>,
+    ) -> VmsResult<ProbeResult> {
+        let mut device = Device::new(SiteId::new(), "Camera", Vendor::GenericRtsp, "127.0.0.1");
+        device.rtsp_port = port;
+        let mut channel = Channel::new(device.id.clone(), 1, "Camera").unwrap();
+        channel.live_path_override = Some("/main".into());
+        channel.sub_path_override = sub.map(str::to_owned);
+        let http = HttpClient::new(Duration::from_secs(2));
+        GenericRtspAdapter
+            .probe(&DeviceContext::new(&device, credential, &http).with_channels(&[channel]))
+    }
+
+    #[test]
+    fn a_refused_sub_path_does_not_reject_the_device_credentials() {
+        let camera = FakeDevice::rtsp(|req| {
+            if req.method == "OPTIONS" {
+                Reply::ok("")
+            } else if req.target.ends_with("/main") && req.authorization.is_some() {
+                Reply::ok(SDP)
+            } else {
+                digest_challenge("")
+            }
+        });
+        let credential = DeviceCredential::new("viewer", "camera-password");
+        let err = probe_camera(camera.port, Some(&credential), Some("/sub")).unwrap_err();
+        assert_eq!(err.device_problem(), DeviceProblem::StreamNotFound);
+        assert!(
+            err.to_string()
+                .contains("no sub stream at /sub for this account")
+        );
+        assert_eq!(camera.credentialed(), 2);
+
+        let main = probe_camera(camera.port, Some(&credential), None).unwrap();
+        assert_eq!(main.rtsp, RtspStatus::Verified);
+        assert!(main.verified_stream.unwrap().ends_with("/main"));
     }
 }
