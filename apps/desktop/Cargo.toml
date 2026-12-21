@@ -12,6 +12,7 @@ name = "unified-vms"
 path = "src/main.rs"
 
 [dependencies]
+vms-diagnostics.workspace = true
 vms-application.workspace = true
 vms-domain.workspace = true
 vms-media.workspace = true

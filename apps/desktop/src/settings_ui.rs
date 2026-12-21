@@ -1,8 +1,10 @@
 //! System Settings Hub (`Page::Settings`, `07.3`) and Top-Right Account Popover Menu (`03.8`).
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use vms_domain::VmsError;
 
 use crate::root::{Page, Root, SECRETS_TITLE, secrets_help};
+use crate::setup_transfer::{start_folder, write_atomically};
 use crate::theme::*;
 use crate::update_ui::UpdateStatus;
 
@@ -22,6 +24,7 @@ impl Root {
     pub fn render_settings_page(&self, cx: &mut Context<Self>) -> Div {
         let standalone = self.app.remote().is_none();
         let admin = self.perms.manage_device;
+        let export_diagnostics = self.app.can_connect_devices();
         let export_running = self.rec.export_cancel.is_some();
         let scard = |icon_path: &'static str, title: &'static str, sub: &'static str, body: Div| {
             card()
@@ -398,6 +401,22 @@ impl Root {
                     .when(standalone, |d| d.child(keyring_card))
                     .child(appearance_card),
             )
+            .when(export_diagnostics, |d| {
+                d.child(scard(
+                    crate::assets::ICON_DOWNLOAD,
+                    "Diagnostics",
+                    "Sanitized logs, system information, and device counts for support",
+                    div().flex().justify_end().child(
+                        button("set-export-diagnostics", "Download diagnostics")
+                            .when(self.picker_open, |b| b.opacity(0.5).cursor_default())
+                            .when(!self.picker_open, |b| {
+                                b.on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_diagnostics(window, cx)
+                                }))
+                            }),
+                    ),
+                ))
+            })
             .when(standalone, |d| d.child(integrations_card))
             .when(standalone && is_owner, |d| {
                 d.child(scard(
@@ -445,6 +464,64 @@ impl Root {
                         }),
                 ))
             })
+    }
+
+    fn save_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker_open || !self.app.can_connect_devices() {
+            return;
+        }
+        self.picker_open = true;
+        let session = self.session_gen;
+        cx.spawn_in(window, async move |this, cx| {
+            let folder = cx
+                .background_executor()
+                .spawn(async { start_folder() })
+                .await;
+            let choice = match cx
+                .update(|_, app| app.prompt_for_new_path(&folder, Some(vms_diagnostics::FILE_NAME)))
+            {
+                Ok(answer) => answer.await.ok(),
+                Err(_) => None,
+            };
+            let backend = this
+                .update_in(cx, |root, _, cx| {
+                    if root.session_gen == session && matches!(choice, Some(Ok(Some(_)))) {
+                        return Some(root.app.clone());
+                    }
+                    root.picker_open = false;
+                    if root.session_gen == session && matches!(choice, Some(Err(_))) {
+                        root.set_status("Could not open the diagnostics save dialog.", true);
+                    }
+                    cx.notify();
+                    None
+                })
+                .ok()
+                .flatten();
+            let (Some(backend), Some(Ok(Some(path)))) = (backend, choice) else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = backend.export_diagnostics()?;
+                    write_atomically(&path, &bytes).map_err(|_| {
+                        VmsError::Storage("Could not save the diagnostics bundle.".into())
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |root, _, cx| {
+                root.picker_open = false;
+                if root.session_gen == session {
+                    match result {
+                        Ok(()) => root.set_status("Diagnostics bundle saved.", false),
+                        Err(error) => root.set_status(error.to_string(), true),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Top-right Account & System quick menu (`03.8`).
