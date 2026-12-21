@@ -60,14 +60,18 @@ fn run() -> Result<(), StartupError> {
         _ => return Err("--tls-cert and --tls-key must be supplied together".into()),
     };
     secure_cookies |= tls.is_some();
+    let filter = ["ureq=info", "ureq_proto=off"]
+        .into_iter()
+        .filter_map(|directive| directive.parse().ok())
+        .fold(
+            tracing_subscriber::EnvFilter::from_default_env(),
+            tracing_subscriber::EnvFilter::add_directive,
+        );
     let stopping = Arc::new(AtomicBool::new(false));
     install_shutdown_handlers(&stopping)?;
     let diagnostics = vms_diagnostics::Journal::default();
     tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_filter(tracing_subscriber::EnvFilter::from_default_env()),
-        )
+        .with(tracing_subscriber::fmt::layer().with_filter(filter))
         .with(diagnostics.layer())
         .init();
     vms_media::init()?;

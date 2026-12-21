@@ -11,12 +11,12 @@ use vms_vendors::{ProbeResult, ProbedChannel};
 
 use crate::{Gateway, auth, web};
 
-pub(crate) struct ApiError(u16, String);
+pub(crate) struct ApiError(u16, String, Option<Value>);
 pub(crate) type Result<T> = std::result::Result<T, ApiError>;
 
 impl ApiError {
     pub(crate) fn new(status: u16, message: impl Into<String>) -> Self {
-        Self(status, message.into())
+        Self(status, message.into(), None)
     }
 
     pub(crate) fn invalid(message: &'static str) -> Self {
@@ -24,7 +24,11 @@ impl ApiError {
     }
 
     pub(crate) fn response(self) -> ResponseBox {
-        json_response(self.0, json!({ "error": self.1 }))
+        let mut body = json!({ "error": self.1 });
+        if let Some(certificate) = self.2 {
+            body["certificate"] = certificate;
+        }
+        json_response(self.0, body)
     }
 }
 
@@ -46,7 +50,17 @@ impl From<VmsError> for ApiError {
         } else {
             vms_security::redact_text(&error.to_string())
         };
-        Self(status, detail)
+        let certificate = match error {
+            VmsError::CertificateUntrusted { fingerprint } => {
+                Some(json!({ "presented": fingerprint }))
+            }
+            VmsError::CertificateMismatch {
+                expected,
+                presented,
+            } => Some(json!({ "expected": expected, "presented": presented })),
+            _ => None,
+        };
+        Self(status, detail, certificate)
     }
 }
 
@@ -329,11 +343,70 @@ impl Gateway {
                 let devices: Vec<_> = app.devices(None)?.iter().map(device_view).collect();
                 Ok(json_response(200, devices))
             }
+            (Method::Get, "/api/devices/certificate/orphans") => {
+                let pins: Vec<_> = app.orphan_certificate_pins()?.into_iter()
+                    .map(|(host, port, fingerprint)| json!({ "host": host, "port": port, "fingerprint": fingerprint }))
+                    .collect();
+                Ok(json_response(200, pins))
+            }
+            (Method::Post, "/api/devices/certificate/orphans") => {
+                #[derive(Deserialize)]
+                struct Pin {
+                    host: String,
+                    port: u16,
+                    fingerprint: String,
+                }
+                let pin: Pin = json_body(request)?;
+                app.retire_orphan_certificate_pin(&pin.host, pin.port, &pin.fingerprint)?;
+                Ok(json_response(200, json!({})))
+            }
+            (Method::Post, "/api/devices/certificate") => {
+                let input: CertificateInput = json_body(request)?;
+                let existing = input.existing.as_ref();
+                match input.operation {
+                    CertificateOperation::Inspect => match app
+                        .inspect_device_certificate(&input.device, existing)
+                    {
+                        Ok(Some(fingerprint)) => Ok(json_response(
+                            200,
+                            json!({ "fingerprint": fingerprint, "trusted": true }),
+                        )),
+                        Ok(None) => Ok(json_response(200, json!({ "trusted": true }))),
+                        Err(VmsError::CertificateTrustRequired {
+                            fingerprint,
+                            reason,
+                        }) => Ok(json_response(
+                            200,
+                            json!({ "fingerprint": fingerprint, "trusted": false, "reason": reason }),
+                        )),
+                        Err(VmsError::CertificateUntrusted { fingerprint }) => Ok(json_response(
+                            200,
+                            json!({ "fingerprint": fingerprint, "trusted": false }),
+                        )),
+                        Err(error) => Err(error.into()),
+                    },
+                    CertificateOperation::Trust => {
+                        let pin = input.fingerprint.as_deref().unwrap_or_default();
+                        app.trust_device_certificate(&input.device, existing, pin)?;
+                        Ok(json_response(200, json!({})))
+                    }
+                    CertificateOperation::Reset => {
+                        app.reset_device_certificate(&input.device, existing)?;
+                        Ok(json_response(200, json!({})))
+                    }
+                }
+            }
             (Method::Post, "/api/devices" | "/api/devices/test") => {
                 let input: DeviceInput = json_body(request)?;
                 let new_site = input.new_site.clone();
+                let verify_rtsp = input.verify_rtsp;
                 let (mut device, credential, paths) = input.build()?;
-                let mut probe = app.test_device(&device, credential.as_ref(), None)?;
+                let mut probe = match &paths {
+                    Some((main, _)) if verify_rtsp && path == "/api/devices/test" => {
+                        app.test_rtsp_device(&device, main, credential.as_ref())?
+                    }
+                    _ => app.test_device(&device, credential.as_ref(), None)?,
+                };
                 if let Some((main, sub)) = paths {
                     let channel = ProbedChannel::new(1, &device.name).with_live_path(main);
                     probe.channels = vec![if let Some(sub) = sub {
@@ -854,6 +927,24 @@ struct DeviceInput {
     password: Option<String>,
     live_path: Option<String>,
     sub_path: Option<String>,
+    #[serde(default)]
+    verify_rtsp: bool,
+}
+
+#[derive(Deserialize)]
+struct CertificateInput {
+    device: Device,
+    existing: Option<DeviceId>,
+    operation: CertificateOperation,
+    fingerprint: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CertificateOperation {
+    Inspect,
+    Trust,
+    Reset,
 }
 
 type Paths = Option<(String, Option<String>)>;

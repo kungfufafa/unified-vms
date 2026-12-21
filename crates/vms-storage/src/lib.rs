@@ -40,6 +40,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0002_layout_owner.sql"),
     include_str!("../migrations/0003_grid_16.sql"),
     include_str!("../migrations/0004_site_coordinates.sql"),
+    include_str!("../migrations/0005_device_certificate_pins.sql"),
+    include_str!("../migrations/0006_onvif_source_identity.sql"),
+    include_str!("../migrations/0007_device_certificate_pin_lifecycle.sql"),
 ];
 
 /// Owns one SQLite connection. Wrap in a mutex to share across threads.
@@ -107,6 +110,81 @@ impl Database {
             .map_err(db_err)
     }
 
+    pub fn device_certificate_pin(&self, host: &str, port: u16) -> VmsResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT sha256 FROM device_certificate_pins WHERE host = ?1 AND port = ?2",
+                params![host, port],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    pub fn trust_device_certificate(&self, host: &str, port: u16, sha256: &str) -> VmsResult<()> {
+        let n = self
+            .conn
+            .execute(
+                "INSERT INTO device_certificate_pins (host, port, sha256) VALUES (?1, ?2, ?3)
+             ON CONFLICT (host, port) DO UPDATE SET sha256 = excluded.sha256
+             WHERE device_certificate_pins.sha256 = excluded.sha256",
+                params![host, port, sha256],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err(VmsError::Validation(
+                "A different certificate is already trusted; reset the pin first".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn reset_device_certificate(&self, host: &str, port: u16) -> VmsResult<()> {
+        self.conn
+            .execute(
+                "DELETE FROM device_certificate_pins WHERE host = ?1 AND port = ?2",
+                params![host, port],
+            )
+            .map(|_| ())
+            .map_err(db_err)
+    }
+
+    pub fn orphan_certificate_pins(&self) -> VmsResult<Vec<(String, u16, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT host, port, sha256 FROM orphan_device_certificate_pins ORDER BY host, port",
+            )
+            .map_err(db_err)?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(db_err)?
+            .collect::<Result<_, _>>()
+            .map_err(db_err)
+    }
+
+    pub fn retire_orphan_certificate_pin(
+        &self,
+        host: &str,
+        port: u16,
+        sha256: &str,
+    ) -> VmsResult<()> {
+        let removed = self
+            .conn
+            .execute(
+                "DELETE FROM device_certificate_pins WHERE host = ?1 AND port = ?2 AND sha256 = ?3
+             AND EXISTS (SELECT 1 FROM orphan_device_certificate_pins
+                         WHERE host = ?1 AND port = ?2)",
+                params![host, port, sha256],
+            )
+            .map_err(db_err)?;
+        if removed == 0 {
+            return Err(VmsError::Validation(
+                "Certificate pin is no longer an orphan with this fingerprint".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn set_setting(&self, key: &str, value: &str) -> VmsResult<()> {
         self.conn
             .execute(
@@ -135,6 +213,7 @@ impl Database {
                      DELETE FROM capabilities;
                      DELETE FROM channels;
                      DELETE FROM devices;
+                     DELETE FROM device_certificate_pins;
                      DELETE FROM areas;
                      DELETE FROM sites;
                      DELETE FROM export_jobs;

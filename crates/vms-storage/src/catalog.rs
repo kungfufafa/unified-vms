@@ -5,7 +5,7 @@ use vms_domain::*;
 const DEVICE_COLS: &str = "id, site_id, name, vendor, kind, host, http_port, rtsp_port, https, \
      model, firmware, serial, credential_ref, timezone, clock_offset_ms, last_probed_at";
 const CHANNEL_COLS: &str = "id, device_id, channel_index, name, area_id, sort_order, enabled, \
-     live_path_override, sub_path_override";
+     live_path_override, sub_path_override, onvif_source_token";
 
 fn site_row(r: &Row) -> rusqlite::Result<Site> {
     Ok(Site {
@@ -65,6 +65,7 @@ fn channel_row(r: &Row) -> rusqlite::Result<Channel> {
         enabled: r.get(6)?,
         live_path_override: r.get(7)?,
         sub_path_override: r.get(8)?,
+        onvif_source_token: r.get(9)?,
     })
 }
 
@@ -254,7 +255,7 @@ impl Database {
     pub fn upsert_channel(&self, c: &Channel) -> VmsResult<()> {
         c.validate()?;
         let sql = format!(
-            "INSERT INTO channels ({CHANNEL_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO channels ({CHANNEL_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, area_id = excluded.area_id,
                sort_order = excluded.sort_order, enabled = excluded.enabled,
                live_path_override = excluded.live_path_override,
@@ -273,6 +274,7 @@ impl Database {
                     c.enabled,
                     c.live_path_override,
                     c.sub_path_override,
+                    c.onvif_source_token,
                 ],
             )
             .map_err(|e| unique_err(e, "this device already has that channel number"))?;

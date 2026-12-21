@@ -24,7 +24,7 @@ pub(crate) const STREAM_TIME: std::time::Duration = std::time::Duration::from_se
 
 /// Whether alarms of this brand can be watched here.
 pub fn alarms_supported(vendor: Vendor) -> bool {
-    matches!(vendor, Vendor::Hikvision | Vendor::Dahua)
+    matches!(vendor, Vendor::Hikvision | Vendor::Dahua | Vendor::Onvif)
 }
 
 /// How a brand writes its alarm stream.
@@ -45,19 +45,32 @@ pub enum AlarmTick {
     Ended,
 }
 
-/// An open alarm stream of one device. Holds no credential.
+/// An open alarm stream of one device.
 pub struct AlarmStream {
-    reader: Box<dyn Read + Send>,
-    parser: Parser,
+    source: Source,
     ready: VecDeque<AlarmEvent>,
     ended: bool,
+}
+
+enum Source {
+    Reader(Box<dyn Read + Send>, Parser),
+    Pull(Box<dyn FnMut() -> crate::VmsResult<Vec<AlarmEvent>> + Send>),
 }
 
 impl AlarmStream {
     pub(crate) fn new(reader: Box<dyn Read + Send>, dialect: Dialect) -> Self {
         Self {
-            reader,
-            parser: Parser::new(dialect),
+            source: Source::Reader(reader, Parser::new(dialect)),
+            ready: VecDeque::new(),
+            ended: false,
+        }
+    }
+
+    pub(crate) fn pull(
+        poll: impl FnMut() -> crate::VmsResult<Vec<AlarmEvent>> + Send + 'static,
+    ) -> Self {
+        Self {
+            source: Source::Pull(Box::new(poll)),
             ready: VecDeque::new(),
             ended: false,
         }
@@ -73,18 +86,21 @@ impl AlarmStream {
             return AlarmTick::Ended;
         }
         let mut chunk = [0u8; 8192];
-        match self.reader.read(&mut chunk) {
-            Ok(0) | Err(_) => {
-                self.ended = true;
-                AlarmTick::Ended
-            }
-            Ok(n) => {
-                self.ready.extend(self.parser.feed(&chunk[..n]));
-                match self.ready.pop_front() {
-                    Some(event) => AlarmTick::Alarm(event),
-                    None => AlarmTick::Idle,
-                }
-            }
+        let events = match &mut self.source {
+            Source::Reader(reader, parser) => match reader.read(&mut chunk) {
+                Ok(n) if n != 0 => Some(parser.feed(&chunk[..n])),
+                _ => None,
+            },
+            Source::Pull(poll) => poll().ok(),
+        };
+        if let Some(events) = events {
+            self.ready.extend(events);
+            self.ready
+                .pop_front()
+                .map_or(AlarmTick::Idle, AlarmTick::Alarm)
+        } else {
+            self.ended = true;
+            AlarmTick::Ended
         }
     }
 }

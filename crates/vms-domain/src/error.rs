@@ -112,6 +112,14 @@ pub enum VmsError {
     Timeout(String),
     #[error("device protocol error: {0}")]
     Protocol(String),
+    #[error("HTTPS certificate needs trust. SHA-256: {fingerprint}")]
+    CertificateUntrusted { fingerprint: String },
+    #[error("HTTPS certificate needs trust. SHA-256: {fingerprint}. System verification: {reason}")]
+    CertificateTrustRequired { fingerprint: String, reason: String },
+    #[error(
+        "HTTPS certificate changed. Pinned SHA-256: {expected}; presented SHA-256: {presented}"
+    )]
+    CertificateMismatch { expected: String, presented: String },
     #[error("no recording at requested time")]
     RecordingGap {
         requested: DateTime<Utc>,
@@ -168,6 +176,9 @@ impl VmsError {
     pub fn device_problem(&self) -> DeviceProblem {
         match self {
             Self::Device { problem, .. } => problem.clone(),
+            Self::CertificateUntrusted { .. }
+            | Self::CertificateTrustRequired { .. }
+            | Self::CertificateMismatch { .. } => DeviceProblem::Tls,
             Self::AuthenticationFailed => DeviceProblem::CredentialsRejected { tries_left: None },
             Self::Timeout(_) | Self::Network(_) => DeviceProblem::Unreachable,
             Self::SecretStore(_) => DeviceProblem::SecretStoreUnavailable,
