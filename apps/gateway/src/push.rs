@@ -18,6 +18,7 @@ const SIGNING: &signature::EcdsaSigningAlgorithm = &signature::ECDSA_P256_SHA256
 const RECORD_SIZE: u32 = 4096;
 const MAX_PAYLOAD: usize = 3993;
 const MAX_SUBSCRIPTIONS: usize = 8;
+const QUEUE_CAPACITY: usize = 512;
 pub(crate) type Subscriptions = Arc<Mutex<Vec<Arc<Subscription>>>>;
 
 #[derive(Deserialize)]
@@ -158,7 +159,7 @@ impl Push {
         let key = vapid_key(store, &rng)?;
         let public_key = BASE64.encode(key.public_key().as_ref());
         let token_key = public_key.clone();
-        let (sender, receiver) = mpsc::sync_channel::<Job>(64);
+        let (sender, receiver) = mpsc::sync_channel::<Job>(QUEUE_CAPACITY);
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .https_only(true)
             .max_redirects(0)
@@ -196,14 +197,21 @@ impl Push {
 
     pub(crate) fn enqueue(&self, subscriptions: &Subscriptions, payload: impl serde::Serialize) {
         let targets = subscriptions.lock().clone();
-        if !targets.is_empty()
-            && let Ok(payload) = serde_json::to_vec(&payload)
-        {
-            let _ = self.sender.try_send(Job {
-                subscriptions: subscriptions.clone(),
-                targets,
-                payload,
-            });
+        if targets.is_empty() {
+            return;
+        }
+        let Ok(payload) = serde_json::to_vec(&payload) else {
+            return;
+        };
+        if let Err(mpsc::TrySendError::Full(_)) = self.sender.try_send(Job {
+            subscriptions: subscriptions.clone(),
+            targets,
+            payload,
+        }) {
+            tracing::warn!(
+                capacity = QUEUE_CAPACITY,
+                "Web Push queue full; dropping job"
+            );
         }
     }
 }
@@ -318,6 +326,42 @@ fn encrypt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_push_queue_warns_and_preserves_queued_jobs() {
+        use tracing_subscriber::prelude::*;
+
+        let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let push = Push {
+            public_key: String::new(),
+            sender,
+        };
+        let subscriptions = Arc::new(Mutex::new(vec![Arc::new(Subscription {
+            endpoint: "https://fcm.googleapis.com/push".parse().unwrap(),
+            audience: "https://fcm.googleapis.com".into(),
+            public: [0; 65],
+            auth: [0; 16],
+        })]));
+        let journal = vms_diagnostics::Journal::default();
+        let subscriber = tracing_subscriber::registry().with(journal.layer());
+        tracing::subscriber::with_default(subscriber, || {
+            for i in 0..=QUEUE_CAPACITY {
+                push.enqueue(&subscriptions, i);
+            }
+        });
+        let bundle = journal
+            .bundle(vms_diagnostics::Service::Gateway, [])
+            .unwrap();
+        let logs: serde_json::Value = serde_json::from_slice(&bundle).unwrap();
+        let logs = logs["logs"].as_array().unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0]["level"], "WARN");
+        let queued: Vec<usize> = receiver
+            .try_iter()
+            .map(|job| serde_json::from_slice(&job.payload).unwrap())
+            .collect();
+        assert_eq!(queued, (0..512).collect::<Vec<_>>());
+    }
 
     #[test]
     fn rfc8291_appendix_a_ciphertext() {
