@@ -13,6 +13,8 @@ const PTZ: &str = "http://www.onvif.org/ver20/ptz/wsdl";
 const EVENTS: &str = "http://www.onvif.org/ver10/events/wsdl";
 const SEARCH: &str = "http://www.onvif.org/ver10/search/wsdl";
 const REPLAY: &str = "http://www.onvif.org/ver10/replay/wsdl";
+const SEARCH_PAGE_SIZE: usize = 64;
+const INVALID_SEARCH_TOKEN: &str = "search token is no longer valid";
 const NOTIFY: &str = "http://docs.oasis-open.org/wsn/b-2";
 const SUBSCRIPTION: &str = "http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager";
 const ADDRESSING: &str = "http://www.w3.org/2005/08/addressing";
@@ -178,6 +180,17 @@ xmlns:tt="http://www.onvif.org/ver10/schema">
                     DeviceProblem::CredentialsRejected { tries_left: None },
                     "ONVIF rejected the credentials",
                 ));
+            }
+            if namespace == SEARCH
+                && fault
+                    .descendants()
+                    .filter(|n| n.has_tag_name("Value"))
+                    .any(|n| {
+                        n.text()
+                            .is_some_and(|t| t.trim().rsplit(':').next() == Some("InvalidToken"))
+                    })
+            {
+                return Err(protocol(INVALID_SEARCH_TOKEN));
             }
             return Err(protocol("device returned a SOAP fault"));
         }
@@ -908,6 +921,35 @@ struct Recording {
     tracks: Vec<String>,
 }
 
+fn search_pages(
+    soap: &Soap,
+    endpoint: &str,
+    operation: &str,
+    arg: &str,
+    item: &str,
+    mut collect: impl FnMut(Node<'_, '_>),
+) -> VmsResult<bool> {
+    let args = format!(
+        "{arg}<m:MinResults>1</m:MinResults><m:MaxResults>{SEARCH_PAGE_SIZE}</m:MaxResults><m:WaitTime>PT1S</m:WaitTime>"
+    );
+    let mut completed = false;
+    for _ in 0..12 {
+        let body = match soap.request(endpoint, SEARCH, operation, &args) {
+            Err(e) if completed && e == protocol(INVALID_SEARCH_TOKEN) => return Ok(true),
+            result => result?,
+        };
+        let doc = parse(&body)?;
+        let list = descendant(doc.root(), "ResultList")
+            .ok_or_else(|| protocol("missing recording search results"))?;
+        let count = children(list, item).inspect(|&n| collect(n)).count();
+        completed = value(list, "SearchState") == Some("Completed");
+        if completed && count < SEARCH_PAGE_SIZE {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn recording_segments(
     ctx: &DeviceContext,
     svc: &Services,
@@ -940,23 +982,22 @@ fn recording_segments(
         .and_then(|n| n.text())
         .ok_or_else(|| protocol("missing recording event search token"))?;
     let arg = format!("<m:SearchToken>{}</m:SearchToken>", xml::escape(token));
-    let result = (|| {
-        let mut events = Vec::new();
-        for _ in 0..12 {
-            let body = soap.request(endpoint, SEARCH, "GetEventSearchResults",
-                &format!("{arg}<m:MinResults>1</m:MinResults><m:MaxResults>64</m:MaxResults><m:WaitTime>PT1S</m:WaitTime>"))?;
-            let doc = parse(&body)?;
-            let list = descendant(doc.root(), "ResultList")
-                .ok_or_else(|| protocol("missing recording event results"))?;
-            events.extend(children(list, "Result").filter_map(track_state));
-            if value(list, "SearchState") == Some("Completed") {
-                return Ok(track_segments(&recordings, events, range));
-            }
-        }
-        Err(protocol("recording event search did not complete"))
-    })();
+    let mut events = Vec::new();
+    let result = search_pages(
+        &soap,
+        endpoint,
+        "GetEventSearchResults",
+        &arg,
+        "Result",
+        |n| {
+            events.extend(track_state(n));
+        },
+    );
     let _ = soap.request(endpoint, SEARCH, "EndSearch", &arg);
-    result
+    if !result? {
+        return Err(protocol("recording event search did not complete"));
+    }
+    Ok(track_segments(&recordings, events, range))
 }
 
 type TrackState = (String, String, DateTime<Utc>, bool);
@@ -1048,58 +1089,100 @@ fn recordings(ctx: &DeviceContext, svc: &Services, channel: &Channel) -> VmsResu
         .and_then(|n| n.text())
         .ok_or_else(|| protocol("missing recording search token"))?;
     let arg = format!("<m:SearchToken>{}</m:SearchToken>", xml::escape(token));
-    let collected = (|| {
-        let mut matches = Vec::new();
-        for _ in 0..12 {
-            let body = soap.request(endpoint, SEARCH, "GetRecordingSearchResults",
-                &format!("{arg}<m:MinResults>1</m:MinResults><m:MaxResults>64</m:MaxResults><m:WaitTime>PT1S</m:WaitTime>"))?;
-            let doc = parse(&body)?;
-            let list = descendant(doc.root(), "ResultList")
-                .ok_or_else(|| protocol("missing recording results"))?;
-            for n in children(list, "RecordingInformation") {
-                let recorded_source = children(n, "Source").next().and_then(|s| {
-                    value(s, "VideoSourceToken")
-                        .or_else(|| {
-                            children(s, "Extension")
-                                .next()
-                                .and_then(|ext| value(ext, "VideoSourceToken"))
-                        })
-                        .or_else(|| value(s, "SourceId"))
+    let mut matches = Vec::new();
+    let collected = search_pages(
+        &soap,
+        endpoint,
+        "GetRecordingSearchResults",
+        &arg,
+        "RecordingInformation",
+        |n| {
+            let recorded_source = children(n, "Source").next().and_then(|s| {
+                value(s, "VideoSourceToken")
+                    .or_else(|| {
+                        children(s, "Extension")
+                            .next()
+                            .and_then(|ext| value(ext, "VideoSourceToken"))
+                    })
+                    .or_else(|| value(s, "SourceId"))
+            });
+            if recorded_source != Some(source) {
+                return;
+            }
+            let Some(token) = value(n, "RecordingToken") else {
+                return;
+            };
+            let tracks: Vec<_> = children(n, "Track")
+                .filter(|track| value(*track, "TrackType") == Some("Video"))
+                .filter_map(|track| value(track, "TrackToken").map(str::to_owned))
+                .collect();
+            if !tracks.is_empty()
+                && !matches
+                    .iter()
+                    .any(|recording: &Recording| recording.token == token)
+            {
+                matches.push(Recording {
+                    token: token.to_owned(),
+                    tracks,
                 });
-                if recorded_source != Some(source) {
-                    continue;
-                }
-                let Some(token) = value(n, "RecordingToken") else {
-                    continue;
-                };
-                let tracks: Vec<_> = children(n, "Track")
-                    .filter(|track| value(*track, "TrackType") == Some("Video"))
-                    .filter_map(|track| value(track, "TrackToken").map(str::to_owned))
-                    .collect();
-                if !tracks.is_empty()
-                    && !matches
-                        .iter()
-                        .any(|recording: &Recording| recording.token == token)
-                {
-                    matches.push(Recording {
-                        token: token.to_owned(),
-                        tracks,
-                    });
-                }
             }
-            if value(list, "SearchState") == Some("Completed") {
-                return Ok(matches);
-            }
-        }
-        Ok(matches)
-    })();
+        },
+    );
     let _ = soap.request(endpoint, SEARCH, "EndSearch", &arg);
-    collected
+    collected.map(|_| matches)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_drains_a_full_completed_page_before_using_results() {
+        use crate::test_support::{FakeDevice, Reply};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for terminal_fault in [false, true] {
+            let page = AtomicUsize::new(0);
+            let mock = FakeDevice::http(move |_| match page.fetch_add(1, Ordering::Relaxed) {
+                0 => Reply::ok(&format!(
+                    "<Envelope><Body><ResultList><SearchState>Completed</SearchState>{}</ResultList></Body></Envelope>",
+                    "<Result><State>start</State></Result>".repeat(SEARCH_PAGE_SIZE),
+                )),
+                1 if terminal_fault => Reply::ok(
+                    "<Envelope><Body><Fault><Code><Subcode><Value>ter:InvalidToken</Value></Subcode></Code></Fault></Body></Envelope>",
+                ),
+                1 => Reply::ok(
+                    "<Envelope><Body><ResultList><SearchState>Completed</SearchState><Result><State>stop</State></Result></ResultList></Body></Envelope>",
+                ),
+                _ => panic!("unexpected search request"),
+            });
+            let mut device = Device::new(SiteId::new(), "Recorder", Vendor::Onvif, "127.0.0.1");
+            device.http_port = mock.port;
+            let http = HttpClient::default();
+            let ctx = DeviceContext::new(&device, None, &http);
+            let mut states = Vec::new();
+            assert!(
+                search_pages(
+                    &Soap::new(&ctx),
+                    &ctx.base_url(),
+                    "GetEventSearchResults",
+                    "<m:SearchToken>events</m:SearchToken>",
+                    "Result",
+                    |n| states.push(value(n, "State").unwrap().to_string()),
+                )
+                .unwrap()
+            );
+            assert_eq!(
+                states.len(),
+                SEARCH_PAGE_SIZE + usize::from(!terminal_fault)
+            );
+            assert_eq!(
+                states.last().unwrap(),
+                if terminal_fault { "start" } else { "stop" }
+            );
+            assert_eq!(mock.seen().len(), 2);
+        }
+    }
 
     #[test]
     fn username_token_digest_uses_raw_nonce() {
