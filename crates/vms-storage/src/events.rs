@@ -86,7 +86,7 @@ impl Database {
                         stamp(at - chrono::Duration::seconds(60)),
                         device.site_id.as_str()
                     ],
-                    |row| row.get(0),
+                |row| row.get::<_, i64>(0),
                 )
                 .optional()
                 .map_err(db_err)?;
@@ -195,7 +195,7 @@ impl Database {
         Ok(AlarmPage {
             events,
             next,
-            unacknowledged,
+            unacknowledged: unacknowledged as u64,
         })
     }
 
