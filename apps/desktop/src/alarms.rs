@@ -10,8 +10,9 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use vms_application::{AlarmWatch, alarms_supported};
-use vms_domain::{AlarmKind, ChannelId, DeviceId, TimeRange};
+use vms_domain::{AlarmKind, Channel, ChannelId, DeviceId, TimeRange};
 
+use crate::location_rules::{ActiveView, locate_member};
 use crate::root::{Page, Root};
 use crate::theme::*;
 
@@ -412,6 +413,40 @@ impl Root {
         }
     }
 
+    fn show_alarm_camera(
+        &mut self,
+        ch: &Channel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.switch_page(Page::Live, window, cx);
+        let find_tile = |root: &Self| {
+            root.tiles
+                .iter()
+                .position(|t| t.channel.as_ref().is_some_and(|(id, _)| *id == ch.id))
+        };
+        if let Some(index) = find_tile(self) {
+            return Some(index);
+        }
+        if let ActiveView::Group { id, page, .. } = &self.active_view
+            && let Some(group) = self.groups.iter().find(|g| &g.id == id)
+            && let Some((target_page, _)) = locate_member(&group.members, &ch.id, self.grid)
+        {
+            if target_page != *page {
+                self.set_group_page(target_page, window, cx);
+            }
+            return find_tile(self);
+        }
+        if self.active_view != ActiveView::Free {
+            self.open_free_view(window, cx);
+        }
+        if let Some(index) = find_tile(self) {
+            return Some(index);
+        }
+        self.assign_channel(ch, window, cx);
+        find_tile(self)
+    }
+
     /// Shows the camera of an alarm in the live view.
     pub(crate) fn view_alarm(
         &mut self,
@@ -424,18 +459,8 @@ impl Root {
             self.set_status("That camera isn't in the list any more", true);
             return cx.notify();
         };
-        self.switch_page(Page::Live, window, cx);
-        let shown = self
-            .tiles
-            .iter()
-            .position(|t| t.channel.as_ref().is_some_and(|(id, _)| *id == ch.id));
-        if let Some(index) = shown {
+        if let Some(index) = self.show_alarm_camera(&ch, window, cx) {
             self.select_tile(index, window, cx);
-        } else {
-            if self.active_view != crate::location_rules::ActiveView::Free {
-                self.open_free_view(window, cx);
-            }
-            self.assign_channel(&ch, window, cx);
         }
         cx.notify();
     }
@@ -459,19 +484,7 @@ impl Root {
             self.set_status("That camera isn't in the list any more", true);
             return cx.notify();
         };
-        self.switch_page(Page::Live, window, cx);
-        let find_idx = |root: &Self| {
-            root.tiles
-                .iter()
-                .position(|t| t.channel.as_ref().is_some_and(|(id, _)| *id == ch.id))
-        };
-        if find_idx(self).is_none() {
-            if self.active_view != crate::location_rules::ActiveView::Free {
-                self.open_free_view(window, cx);
-            }
-            self.assign_channel(&ch, window, cx);
-        }
-        let Some(idx) = find_idx(self) else {
+        let Some(idx) = self.show_alarm_camera(&ch, window, cx) else {
             return cx.notify();
         };
         let start = row.first - ChronoDuration::seconds(30);
@@ -773,8 +786,16 @@ mod tests {
         let mut muted = row(&channel, AlarmKind::Motion, 0);
         muted.notified = false;
         assert!(!note_alarm(&mut rows, muted, 10));
-        assert!(note_alarm(&mut rows, row(&channel, AlarmKind::Motion, 5), 10));
-        assert!(!note_alarm(&mut rows, row(&channel, AlarmKind::Motion, 10), 10));
+        assert!(note_alarm(
+            &mut rows,
+            row(&channel, AlarmKind::Motion, 5),
+            10
+        ));
+        assert!(!note_alarm(
+            &mut rows,
+            row(&channel, AlarmKind::Motion, 10),
+            10
+        ));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].first, row(&channel, AlarmKind::Motion, 0).first);
     }

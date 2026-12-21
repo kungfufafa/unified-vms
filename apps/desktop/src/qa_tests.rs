@@ -650,9 +650,26 @@ async fn qa_live_simulator_streaming_maximize_tour_inspector_and_playback(cx: &m
                 last: first + chrono::Duration::minutes(5),
                 notified: false,
             };
+            let free = vec![Some(channels[1].id.clone())];
+            root.apply_slots(GridSize::One, &free, window, cx);
+            root.open_group(group.id.clone(), window, cx);
+            root.set_grid(GridSize::One, window, cx);
+            root.set_group_page(1, window, cx);
+            let target_view = crate::location_rules::ActiveView::Group {
+                id: group.id.clone(),
+                page: 0,
+                locked: true,
+            };
+            root.switch_page(Page::Events, window, cx);
+            root.view_alarm(&row.channel, window, cx);
+            assert_eq!(root.active_view, target_view);
+            assert_eq!(root.tile_slots()[root.selected], Some(row.channel.clone()));
+            assert!(!root.show_recordings);
+            root.set_group_page(1, window, cx);
             root.switch_page(Page::Events, window, cx);
             root.play_alarm_pre_roll(&row, window, cx);
             assert_eq!(root.page, Page::Live);
+            assert_eq!(root.active_view, target_view);
             assert!(root.show_recordings);
             assert_eq!(root.rec.channel.as_ref(), Some(&row.channel));
             assert_eq!(
@@ -665,6 +682,8 @@ async fn qa_live_simulator_streaming_maximize_tour_inspector_and_playback(cx: &m
                     .unwrap()
                 )
             );
+            root.open_free_view(window, cx);
+            assert_eq!(root.tile_slots(), free);
         });
     })
     .unwrap();
