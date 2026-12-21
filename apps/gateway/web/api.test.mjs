@@ -3,9 +3,13 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import ts from 'typescript';
 
-const source = readFileSync(new URL('./src/api.ts', import.meta.url), 'utf8');
-const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } });
-const { api, ApiError, brands } = await import('data:text/javascript,' + encodeURIComponent(outputText));
+function compile(file) {
+  const source = readFileSync(new URL(file, import.meta.url), 'utf8');
+  return ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+}
+const moduleUrl = source => 'data:text/javascript,' + encodeURIComponent(source);
+const source = compile('./src/api.ts').replace("'./telemetry'", JSON.stringify(moduleUrl(compile('./src/telemetry.ts'))));
+const { api, ApiError, brands } = await import(moduleUrl(source));
 
 test('ONVIF is selectable and certificate rotation preserves both fingerprints', async t => {
   assert.equal(brands.onvif, 'ONVIF');

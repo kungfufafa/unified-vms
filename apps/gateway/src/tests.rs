@@ -250,21 +250,37 @@ impl Fixture {
         Self::with_diagnostics(secrets, vms_diagnostics::Journal::default())
     }
 
+    fn with_telemetry(
+        secrets: &dyn vms_security::SecretStore,
+        browser_telemetry: Option<telemetry::BrowserConfig>,
+    ) -> Self {
+        Self::with_config(
+            secrets,
+            vms_diagnostics::Journal::default(),
+            browser_telemetry,
+        )
+    }
+
     fn with_diagnostics(
         secrets: &dyn vms_security::SecretStore,
         journal: vms_diagnostics::Journal,
+    ) -> Self {
+        Self::with_config(secrets, journal, None)
+    }
+
+    fn with_config(
+        secrets: &dyn vms_security::SecretStore,
+        journal: vms_diagnostics::Journal,
+        browser_telemetry: Option<telemetry::BrowserConfig>,
     ) -> Self {
         let data_dir = std::env::temp_dir().join(format!("uvms-gateway-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&data_dir).unwrap();
         let db = Database::open(data_dir.join("vms.sqlite3")).unwrap();
         let app =
             AppService::new(db, Arc::new(MemorySecretStore::default())).with_diagnostics(journal);
-        let gateway = Arc::new(Gateway::new(
-            app.isolated_session(),
-            false,
-            &data_dir,
-            secrets,
-        ));
+        let mut gateway = Gateway::new(app.isolated_session(), false, &data_dir, secrets);
+        gateway.browser_telemetry = browser_telemetry;
+        let gateway = Arc::new(gateway);
         let server = Server::http("127.0.0.1:0").unwrap();
         let address = format!("http://{}", server.server_addr());
         let stop = Arc::new(AtomicBool::new(false));
@@ -1663,6 +1679,51 @@ fn full_pool_evicts_the_least_recently_used_idle_slot_first() {
 }
 
 #[test]
+fn public_telemetry_config_only_exposes_a_valid_browser_dsn() {
+    let secrets = MemorySecretStore::default();
+    for rejected in [
+        "",
+        "https://public:server-secret@sentry.example/42",
+        "https://public@sentry.example/42?token=private",
+    ] {
+        let config = telemetry::BrowserConfig::parse(rejected);
+        assert!(config.is_none());
+        let f = Fixture::with_telemetry(&secrets, config);
+        assert_eq!(body(f.get("/api/config/telemetry", ""), 200), Value::Null);
+        assert!(
+            !f.get("/", "").headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .contains("connect-src")
+        );
+    }
+    let f = Fixture::with_telemetry(
+        &secrets,
+        telemetry::BrowserConfig::parse("https://public@sentry.example/prefix/42"),
+    );
+    let config = f.get("/api/config/telemetry", "nvms_session=private");
+    assert_eq!(config.headers()["cache-control"], "no-store");
+    let config = body(config, 200);
+    assert_eq!(config["dsn"], "https://public@sentry.example/prefix/42");
+    assert_eq!(config.as_object().unwrap().len(), 4);
+    assert!(
+        config["release"]
+            .as_str()
+            .unwrap()
+            .starts_with("unified-vms-gateway@")
+    );
+    assert!(config["environment"].is_string());
+    assert!(config["tracesSampleRate"].is_number());
+    let html = f.get("/", "");
+    assert!(
+        html.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .ends_with("connect-src 'self' https://sentry.example/prefix/api/42/envelope/")
+    );
+}
+
+#[test]
 fn serves_public_html_react_bundle_manifest_and_icon() {
     let f = Fixture::new();
     let mut html = f.get("/", "");
@@ -1677,6 +1738,13 @@ fn serves_public_html_react_bundle_manifest_and_icon() {
     let html = html.body_mut().read_to_string().unwrap();
     assert!(html.contains("id=\"root\""));
     assert!(html.contains("href=\"/licenses.txt\""));
+    assert!(!html.contains("/telemetry.js"));
+    let telemetry = f.get("/telemetry.js", "");
+    assert_eq!(telemetry.status(), 200);
+    assert_eq!(
+        telemetry.headers()["content-type"],
+        "application/javascript; charset=utf-8"
+    );
     let mut licenses = f.get("/licenses.txt", "");
     assert_eq!(licenses.status(), 200);
     assert!(
