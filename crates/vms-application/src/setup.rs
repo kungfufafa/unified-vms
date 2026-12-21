@@ -1779,6 +1779,8 @@ struct ChannelDto {
     id: String,
     device_id: String,
     index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    onvif_source_token: Option<String>,
     name: String,
     area_id: Option<String>,
     sort_order: i64,
@@ -1793,6 +1795,7 @@ impl From<&Channel> for ChannelDto {
             id: c.id.to_string(),
             device_id: c.device_id.to_string(),
             index: c.index,
+            onvif_source_token: c.onvif_source_token.clone(),
             // A name today's rules refuse goes blank: the other computer keeps its own name
             // for the camera or calls it "Camera {n}".
             name: if validate_name(&c.name).is_ok() {
@@ -2124,7 +2127,10 @@ fn channel(d: &ChannelDto) -> Option<Channel> {
         id: ChannelId::parse(&d.id).ok()?,
         device_id: DeviceId::parse(&d.device_id).ok()?,
         index: d.index,
-        onvif_source_token: None,
+        onvif_source_token: d
+            .onvif_source_token
+            .clone()
+            .filter(|token| !token.is_empty()),
         name: d.name.trim().to_string(),
         area_id: optional_id(d.area_id.as_deref(), AreaId::parse)?,
         sort_order: d.sort_order,
@@ -2805,6 +2811,25 @@ mod tests {
         dst.logout();
         dst.login("budi", BUDI_PW).unwrap();
         assert!(dst.login("dewi", DEWI_PW).is_err(), "still disabled");
+    }
+
+    #[test]
+    fn setup_restore_preserves_onvif_source_identity() {
+        let src = Source::new();
+        let mut device = Device::new(
+            src.site.id.clone(),
+            "ONVIF Camera",
+            Vendor::Onvif,
+            "192.0.2.2",
+        );
+        let mut probe = ProbeResult::new(DeviceKind::IpCamera, Utc::now());
+        let mut found = ProbedChannel::new(1, "Entrance");
+        found.onvif_source_token = Some("source 1 ".into());
+        probe.channels.push(found);
+        let cameras = src.svc.add_device(None, &mut device, None, &probe).unwrap();
+        let (dst, _) = imported(&src);
+        let restored = dst.db.lock().channels(&device.id).unwrap();
+        assert_eq!(restored, cameras);
     }
 
     #[test]
