@@ -676,6 +676,13 @@ fn reference_headers(reference: Node<'_, '_>, xml: &str) -> VmsResult<String> {
 
 fn write_parameter(node: Node<'_, '_>, xml: &str, out: &mut String, depth: usize) -> VmsResult<()> {
     use std::fmt::Write as _;
+    let escape_attr = |value: &str| {
+        xml::escape(value)
+            .replace('"', "&quot;")
+            .replace('\t', "&#9;")
+            .replace('\n', "&#10;")
+            .replace('\r', "&#13;")
+    };
     if depth >= 32 {
         return Err(protocol(
             "PullPoint reference parameter is nested too deeply",
@@ -697,7 +704,7 @@ fn write_parameter(node: Node<'_, '_>, xml: &str, out: &mut String, depth: usize
                     .and_then(|p| p.lookup_namespace_uri(ns.name()))
                     != Some(ns.uri())
             {
-                let uri = xml::escape(ns.uri());
+                let uri = escape_attr(ns.uri());
                 if let Some(prefix) = ns.name() {
                     let _ = write!(out, " xmlns:{prefix}=\"{uri}\"");
                 } else {
@@ -724,7 +731,7 @@ fn write_parameter(node: Node<'_, '_>, xml: &str, out: &mut String, depth: usize
                 out,
                 " {}=\"{}\"",
                 &xml[attr.range_qname()],
-                xml::escape(attr.value())
+                escape_attr(attr.value())
             );
         }
         out.push('>');
@@ -889,7 +896,7 @@ mod tests {
     #[test]
     fn pullpoint_headers_keep_inherited_namespaces_and_mark_parameters() {
         let xml = r#"<Envelope xmlns:w="http://www.w3.org/2005/08/addressing" xmlns:p="urn:device">
-<SubscriptionReference><w:ReferenceParameters><p:Subscription p:id="4">
+<SubscriptionReference><w:ReferenceParameters><p:Subscription p:id="&quot;4&quot;">
 <Id xmlns="urn:token">one &amp; two</Id></p:Subscription>
 </w:ReferenceParameters></SubscriptionReference></Envelope>"#;
         let doc = parse(xml).unwrap();
@@ -901,7 +908,7 @@ mod tests {
         let headers = parse(&headers).unwrap();
         let parameter = headers.root_element();
         assert!(parameter.has_tag_name(("urn:device", "Subscription")));
-        assert_eq!(parameter.attribute(("urn:device", "id")), Some("4"));
+        assert_eq!(parameter.attribute(("urn:device", "id")), Some("\"4\""));
         assert_eq!(
             parameter.attribute((ADDRESSING, "IsReferenceParameter")),
             Some("true")
