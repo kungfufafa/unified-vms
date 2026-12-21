@@ -3708,6 +3708,27 @@ mod tests {
     }
 
     #[test]
+    fn an_import_is_refused_when_a_site_pin_moves_after_preview() {
+        let src = Source::new();
+        let mut site = src.site.clone();
+        site.set_coordinates(Some(-6.2), Some(106.8)).unwrap();
+        src.svc.save_site(&site).unwrap();
+        let export = src.export(ExportOptions::default());
+
+        let (dst, _) = signed_in();
+        dst.save_site(&site).unwrap();
+        let opened = dst.open_setup(&export.bytes, PASSPHRASE).unwrap();
+        site.set_coordinates(Some(-6.3), Some(106.9)).unwrap();
+        dst.save_site(&site).unwrap();
+
+        let err = dst
+            .import_setup(&opened, &ImportOptions::default())
+            .unwrap_err();
+        assert_eq!(validation(err), SETUP_CHANGED);
+        assert_eq!(dst.sites().unwrap(), vec![site]);
+    }
+
+    #[test]
     fn only_whoever_opened_the_file_can_import_it() {
         let src = Source::new();
         let export = src.export(EVERYTHING);
