@@ -473,11 +473,14 @@ mod tests {
         );
         let json = serde_json::to_value(summary).expect("serialize");
         assert_eq!(json["schema_version"], 1);
+        let mut keys = json
+            .as_object()
+            .expect("summary object")
+            .keys()
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
         assert_eq!(
-            json.as_object()
-                .expect("summary object")
-                .keys()
-                .collect::<Vec<_>>(),
+            keys,
             &[
                 "baseline",
                 "config",
