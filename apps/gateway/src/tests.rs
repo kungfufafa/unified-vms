@@ -1660,3 +1660,220 @@ fn streams_simulated_camera_and_shares_session_with_snapshot() {
     assert_eq!(replaced["state"], "Playing");
     assert_eq!(replaced["stats"]["width"], 320);
 }
+
+#[test]
+fn streams_h264_fmp4_passthrough_and_reports_codec_in_status() {
+    let simulator = vms_simulator::SimServer::start(&vms_simulator::SimConfig {
+        port: 0,
+        cameras: 1,
+        width: 320,
+        height: 180,
+        ..Default::default()
+    })
+    .unwrap();
+    vms_media::init().unwrap();
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let site = body(
+        f.post(
+            "/api/sites",
+            json!({"name":"Simulator","timezone":"UTC"}),
+            cookie,
+        ),
+        201,
+    );
+    let camera = body(f.post("/api/devices", json!({
+        "site_id":site["id"], "name":"Gate", "brand":"generic_rtsp", "mode":"local",
+        "host":"127.0.0.1", "rtsp_port":simulator.port, "live_path":"/ch1/main", "sub_path":"/ch1/sub"
+    }), cookie), 201);
+    let id = camera["channels"][0]["id"].as_str().unwrap();
+    let path = |op| format!("/api/channels/{id}/{op}?quality=sub");
+
+    assert_eq!(f.get(&path("stream.mp4"), "").status(), 401);
+
+    let mut stream = f.get(&path("stream.mp4"), cookie);
+    assert_eq!(stream.status(), 200);
+    assert_eq!(stream.headers()["content-type"], "video/mp4");
+    assert_eq!(stream.headers()["x-vms-transport"], "fmp4");
+    let codec = stream.headers()["x-vms-codec"].to_str().unwrap().to_owned();
+    assert!(codec.starts_with("avc1."), "unexpected codec: {codec}");
+
+    // Read until we have the ftyp + moov init segment and at least one moof + mdat fragment.
+    let mut reader = stream.body_mut().as_reader();
+    let mut collected = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut saw_moof = false;
+    let mut saw_mdat = false;
+    for _ in 0..128 {
+        let n = reader.read(&mut buf).unwrap();
+        assert!(n > 0, "stream ended before delivering fMP4 fragment");
+        collected.extend_from_slice(&buf[..n]);
+        if collected.windows(4).any(|w| w == b"moof") {
+            saw_moof = true;
+        }
+        if collected.windows(4).any(|w| w == b"mdat") {
+            saw_mdat = true;
+        }
+        if saw_moof && saw_mdat {
+            break;
+        }
+    }
+    assert_eq!(&collected[4..8], b"ftyp");
+    assert!(collected.windows(4).any(|w| w == b"moov"));
+    assert!(saw_moof && saw_mdat, "expected moof+mdat fragment");
+
+    let status = body(f.get(&path("status"), cookie), 200);
+    assert_eq!(status["state"], "Playing");
+    assert_eq!(status["transport"], "fmp4");
+    assert_eq!(status["codec"], codec);
+
+    // MJPEG fallback remains available alongside fMP4.
+    let mut fallback = f.get(&(path("stream.mjpeg") + "&frames=1"), cookie);
+    assert_eq!(fallback.status(), 200);
+    let mut mjpeg_bytes = Vec::new();
+    fallback
+        .body_mut()
+        .as_reader()
+        .read_to_end(&mut mjpeg_bytes)
+        .unwrap();
+    assert!(mjpeg_bytes.starts_with(b"--uvmsframe\r\n"));
+}
+
+#[test]
+fn exports_support_inline_preview_and_byte_range_requests() {
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let camera = f.add_channel(Vendor::GenericRtsp);
+    f.app.login("admin", ACCOUNT).unwrap();
+    let now = chrono::Utc::now();
+    let job = ExportJob {
+        id: vms_domain::ExportId::new(),
+        channel_id: camera.id.clone(),
+        range: TimeRange::new(now - chrono::Duration::seconds(30), now).unwrap(),
+        state: ExportState::Completed,
+        output_path: None,
+        sha256: Some("abc123".into()),
+        bytes: Some(32),
+        error: None,
+        requested_by: None,
+        created_at: now,
+        finished_at: Some(now),
+    };
+    let name = format!("clip_{}.mp4", job.id);
+    let dir = f.data_dir.join("exports");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file_path = dir.join(&name);
+    let payload: Vec<u8> = (0u8..32).collect();
+    std::fs::write(&file_path, &payload).unwrap();
+    let mut stored = job;
+    stored.output_path = Some(file_path.to_string_lossy().into_owned());
+    let db = Database::open(f.data_dir.join("vms.sqlite3")).unwrap();
+    db.save_export_job(&stored).unwrap();
+
+    // Standard download has attachment disposition and advertises Accept-Ranges.
+    let dl = f.get(&format!("/api/exports/{name}"), cookie);
+    assert_eq!(dl.status(), 200);
+    assert_eq!(dl.headers()["accept-ranges"], "bytes");
+    assert!(
+        dl.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;")
+    );
+
+    // Inline playback with Range header returns 206 Partial Content.
+    let mut partial = f
+        .http
+        .get(&format!("{}/api/exports/{name}?inline=1", f.address))
+        .header("Cookie", cookie)
+        .header("Range", "bytes=4-15")
+        .call()
+        .unwrap();
+    assert_eq!(partial.status(), 206);
+    assert_eq!(partial.headers()["content-range"], "bytes 4-15/32");
+    assert!(
+        partial.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("inline;")
+    );
+    let slice = partial.body_mut().read_to_vec().unwrap();
+    assert_eq!(slice, &payload[4..=15]);
+
+    // Out-of-bounds range returns 416.
+    let oob = f
+        .http
+        .get(&format!("{}/api/exports/{name}?inline=1", f.address))
+        .header("Cookie", cookie)
+        .header("Range", "bytes=100-200")
+        .call()
+        .unwrap();
+    assert_eq!(oob.status(), 416);
+    assert_eq!(oob.headers()["content-range"], "bytes */32");
+}
+
+#[test]
+fn streams_h264_fmp4_playback_from_simulated_recorder() {
+    use vms_simulator::isapi::{IsapiConfig, IsapiServer};
+
+    vms_media::init().unwrap();
+    let rtsp = vms_simulator::SimServer::start(&vms_simulator::SimConfig {
+        port: 0,
+        cameras: 1,
+        width: 320,
+        height: 180,
+        credentials: Some(("viewer".into(), "Sim-pass-123".into())),
+        replay_secs: Some(3),
+        ..Default::default()
+    })
+    .unwrap();
+    let isapi = IsapiServer::start(IsapiConfig {
+        port: 0,
+        cameras: 1,
+        username: "viewer".into(),
+        password: "Sim-pass-123".into(),
+    })
+    .unwrap();
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let site = body(
+        f.post("/api/sites", json!({"name":"Lab","timezone":"UTC"}), cookie),
+        201,
+    );
+    let recorder = body(
+        f.post(
+            "/api/devices",
+            json!({
+                "site_id":site["id"], "name":"Simulator", "brand":"hikvision", "mode":"local",
+                "host":"127.0.0.1", "http_port":isapi.port, "rtsp_port":rtsp.port,
+                "username":"viewer", "password":"Sim-pass-123",
+            }),
+            cookie,
+        ),
+        201,
+    );
+    let channel = recorder["channels"][0]["id"].as_str().unwrap();
+    let now = chrono::Utc::now();
+    let start = (now - chrono::Duration::seconds(20)).to_rfc3339();
+    let end = (now - chrono::Duration::seconds(17)).to_rfc3339();
+    let url = format!("/api/channels/{channel}/playback.mp4?start={start}&end={end}");
+    let mut playback = f.get(&url, cookie);
+    assert_eq!(playback.status(), 200);
+    assert_eq!(playback.headers()["content-type"], "video/mp4");
+    assert_eq!(playback.headers()["x-vms-transport"], "fmp4");
+    assert!(
+        playback.headers()["x-vms-codec"]
+            .to_str()
+            .unwrap()
+            .starts_with("avc1.")
+    );
+    let bytes = playback.body_mut().read_to_vec().unwrap();
+    assert!(bytes.len() > 1_000);
+    assert_eq!(&bytes[4..8], b"ftyp");
+    assert!(bytes.windows(4).any(|w| w == b"moov"));
+    assert!(bytes.windows(4).any(|w| w == b"moof"));
+    assert!(bytes.windows(4).any(|w| w == b"mdat"));
+}

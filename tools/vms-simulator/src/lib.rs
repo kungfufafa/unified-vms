@@ -82,7 +82,7 @@ fn launch(pattern: &str, w: u32, h: u32, fps: u32, frames: Option<u32>) -> Strin
         format!("openh264enc bitrate={} gop-size={fps}", kbps * 1000)
     };
     format!(
-        "( videotestsrc is-live=true{frames} pattern={pattern} ! video/x-raw,width={w},height={h},framerate={fps}/1 \
+        "( videotestsrc is-live=true{frames} pattern={pattern} ! video/x-raw,format=I420,width={w},height={h},framerate={fps}/1 \
          ! {overlay}{encoder} ! rtph264pay name=pay0 pt=96 config-interval=1 )"
     )
 }

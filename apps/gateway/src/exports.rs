@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -137,6 +137,8 @@ impl Exports {
         &self,
         app: &AppService,
         filename: &str,
+        inline: bool,
+        range_header: Option<&str>,
     ) -> Result<ResponseBox, ApiError> {
         if !valid_filename(filename) {
             return Err(ApiError::invalid("Invalid MP4 export filename."));
@@ -149,13 +151,44 @@ impl Exports {
         if !metadata.is_file() {
             return Err(missing());
         }
-        let file = File::open(path).map_err(file_error)?;
-        Ok(with_header(
-            content(Response::from_file(file), "video/mp4"),
-            "Content-Disposition",
-            &format!("attachment; filename=\"{filename}\""),
-        )
-        .boxed())
+        let total = metadata.len();
+        let mut file = File::open(path).map_err(file_error)?;
+        let disposition = if inline {
+            format!("inline; filename=\"{filename}\"")
+        } else {
+            format!("attachment; filename=\"{filename}\"")
+        };
+        if let Some(header) = range_header {
+            let Some((start, end)) = parse_byte_range(header, total) else {
+                let response = with_header(
+                    Response::empty(416),
+                    "Content-Range",
+                    &format!("bytes */{total}"),
+                );
+                return Ok(with_header(response, "Accept-Ranges", "bytes").boxed());
+            };
+            let len = end - start + 1;
+            file.seek(SeekFrom::Start(start)).map_err(file_error)?;
+            let reader = file.take(len);
+            let response = Response::new(
+                206.into(),
+                Vec::new(),
+                reader,
+                usize::try_from(len).ok(),
+                None,
+            );
+            let response = content(response, "video/mp4");
+            let response = with_header(response, "Accept-Ranges", "bytes");
+            let response = with_header(
+                response,
+                "Content-Range",
+                &format!("bytes {start}-{end}/{total}"),
+            );
+            return Ok(with_header(response, "Content-Disposition", &disposition).boxed());
+        }
+        let response = content(Response::from_file(file), "video/mp4");
+        let response = with_header(response, "Accept-Ranges", "bytes");
+        Ok(with_header(response, "Content-Disposition", &disposition).boxed())
     }
 
     fn authorized(&self, app: &AppService, name: &str) -> Result<bool, ApiError> {
@@ -187,6 +220,35 @@ pub(crate) fn valid_filename(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn parse_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = header.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let start: u64 = start_s.parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if end_s.is_empty() {
+        total - 1
+    } else {
+        end_s.parse::<u64>().ok()?.min(total - 1)
+    };
+    (start <= end).then_some((start, end))
 }
 
 fn download_url(name: &str) -> String {

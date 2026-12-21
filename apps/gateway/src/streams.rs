@@ -13,9 +13,11 @@ use vms_application::AppService;
 use vms_domain::{
     Action, Channel, ChannelId, FailureKind, SessionState, StreamQuality, TimeRange, VmsError,
 };
-use vms_media::{Frame, LiveConfig, LiveSession, MediaSource};
+use vms_media::{
+    Fmp4Config, Fmp4Session, FragmentWait, Frame, LiveConfig, LiveSession, MediaSource,
+};
 
-use crate::api::{ApiError, content};
+use crate::api::{ApiError, content, with_header};
 use crate::auth::SessionInfo;
 
 const IDLE: Duration = Duration::from_secs(60);
@@ -27,15 +29,32 @@ const MAX_PLAYBACK_VIEWERS: usize = 16;
 const MAX_PREVIEW_VIEWERS: usize = 4;
 const BOUNDARY: &str = "uvmsframe";
 const MULTIPART: &str = "multipart/x-mixed-replace; boundary=uvmsframe";
+const MP4_MIME: &str = "video/mp4";
 type Key = (ChannelId, StreamQuality);
 type Result<T> = std::result::Result<T, ApiError>;
 
 #[derive(Default)]
 pub(crate) struct Pool {
     entries: Mutex<HashMap<Key, Arc<Slot>>>,
+    fmp4_entries: Mutex<HashMap<Key, Arc<Fmp4Slot>>>,
     viewers: Arc<AtomicUsize>,
     playback_viewers: Arc<AtomicUsize>,
     preview_viewers: Arc<AtomicUsize>,
+}
+
+pub(super) struct Fmp4Slot {
+    stream: Mutex<Option<Arc<Fmp4Stream>>>,
+    touched: Mutex<Instant>,
+    evicted: AtomicBool,
+}
+
+struct Fmp4Stream {
+    session: Option<Fmp4Session>,
+    started: Instant,
+    requested_uri: Option<String>,
+    uri: String,
+    using_main: bool,
+    stopped: AtomicBool,
 }
 
 pub(super) struct Slot {
@@ -87,6 +106,36 @@ impl Pool {
 
     fn get(&self, app: &AppService, key: &Key) -> Result<(Arc<Slot>, Arc<Stream>)> {
         let slot = self.slot(key.clone(), Instant::now());
+        let stream = slot.refresh(app, key)?;
+        Ok((slot, stream))
+    }
+
+    fn fmp4_slot(&self, key: Key, now: Instant) -> Arc<Fmp4Slot> {
+        let mut entries = self.fmp4_entries.lock();
+        if let Some(slot) = entries.get(&key) {
+            *slot.touched.lock() = now;
+            return slot.clone();
+        }
+        if entries.len() >= MAX_STREAMS
+            && let Some(evict_key) = entries
+                .iter()
+                .min_by_key(|(_, slot)| (Arc::strong_count(slot) > 1, *slot.touched.lock()))
+                .map(|(k, _)| k.clone())
+            && let Some(slot) = entries.remove(&evict_key)
+        {
+            slot.evict();
+        }
+        let slot = Arc::new(Fmp4Slot {
+            stream: Mutex::new(None),
+            touched: Mutex::new(now),
+            evicted: AtomicBool::new(false),
+        });
+        entries.insert(key, slot.clone());
+        slot
+    }
+
+    fn get_fmp4(&self, app: &AppService, key: &Key) -> Result<(Arc<Fmp4Slot>, Arc<Fmp4Stream>)> {
+        let slot = self.fmp4_slot(key.clone(), Instant::now());
         let stream = slot.refresh(app, key)?;
         Ok((slot, stream))
     }
@@ -212,13 +261,20 @@ impl Pool {
         self.entries
             .lock()
             .retain(|_, slot| Arc::strong_count(slot) > 1 || slot.touched.lock().elapsed() < IDLE);
+        self.fmp4_entries
+            .lock()
+            .retain(|_, slot| Arc::strong_count(slot) > 1 || slot.touched.lock().elapsed() < IDLE);
     }
 
     pub(crate) fn remove(&self, channels: &[Channel]) {
         let mut entries = self.entries.lock();
+        let mut fmp4_entries = self.fmp4_entries.lock();
         for channel in channels {
             for quality in [StreamQuality::Sub, StreamQuality::Main] {
                 if let Some(slot) = entries.remove(&(channel.id.clone(), quality)) {
+                    slot.evict();
+                }
+                if let Some(slot) = fmp4_entries.remove(&(channel.id.clone(), quality)) {
                     slot.evict();
                 }
             }
@@ -226,16 +282,49 @@ impl Pool {
     }
 
     pub(crate) fn status(&self, id: &ChannelId, quality: StreamQuality) -> Value {
+        let fmp4_slot = self
+            .fmp4_entries
+            .lock()
+            .get(&(id.clone(), quality))
+            .cloned();
+        if let Some(slot) = fmp4_slot {
+            let Some(guard) = slot.stream.try_lock() else {
+                return json!({
+                    "state": SessionState::Connecting, "label": "Connecting",
+                    "transport": "fmp4", "codec": null, "stats": null
+                });
+            };
+            if let Some(session) = guard.as_ref().and_then(|stream| stream.session.as_ref()) {
+                let state = session.state();
+                let stats = session.stats();
+                return json!({
+                    "state": state, "label": state.label(),
+                    "transport": "fmp4",
+                    "codec": stats.codec,
+                    "stats": {
+                        "fragments": stats.fragments, "bytes": stats.bytes,
+                        "connects": stats.connects, "reconnect_attempts": stats.reconnect_attempts,
+                        "wrong_passwords": stats.wrong_passwords,
+                        "last_error": stats.last_error.as_deref().map(vms_security::redact_text),
+                    }
+                });
+            }
+        }
         let slot = self.entries.lock().get(&(id.clone(), quality)).cloned();
         if let Some(slot) = slot {
             let Some(guard) = slot.stream.try_lock() else {
-                return json!({ "state": SessionState::Connecting, "label": "Connecting", "stats": null });
+                return json!({
+                    "state": SessionState::Connecting, "label": "Connecting",
+                    "transport": "mjpeg", "codec": null, "stats": null
+                });
             };
             if let Some(live) = guard.as_ref().and_then(|stream| stream.live.as_ref()) {
                 let state = live.state();
                 let stats = live.stats();
                 return json!({
                     "state": state, "label": state.label(),
+                    "transport": "mjpeg",
+                    "codec": null,
                     "stats": {
                         "frames": stats.frames, "dropped": stats.dropped, "connects": stats.connects,
                         "reconnect_attempts": stats.reconnect_attempts, "fps": stats.fps,
@@ -245,7 +334,7 @@ impl Pool {
                 });
             }
         }
-        json!({ "state": SessionState::Idle, "label": "Idle", "stats": null })
+        json!({ "state": SessionState::Idle, "label": "Idle", "transport": null, "codec": null, "stats": null })
     }
 
     pub(crate) fn snapshot(
@@ -287,6 +376,117 @@ impl Pool {
             "image/jpeg",
         )
         .boxed())
+    }
+
+    pub(crate) fn fmp4(
+        &self,
+        session: Arc<SessionInfo>,
+        id: ChannelId,
+        quality: StreamQuality,
+    ) -> Result<ResponseBox> {
+        let viewer = Viewer::claim(&self.viewers, MAX_VIEWERS)?;
+        let key = (id, quality);
+        let (slot, mut stream) = self.get_fmp4(&session.app, &key)?;
+        let available = || {
+            !slot.evicted.load(Ordering::Acquire)
+                && session.fresh()
+                && session.app.can_on_channel(&key.0, Action::ViewLive)
+        };
+        let init = match stream.wait_for_init(available) {
+            None if stream.sub_missing() => {
+                stream = slot.refresh(&session.app, &key)?;
+                stream.wait_for_init(available)
+            }
+            init => init,
+        };
+        let init = match init {
+            Some(init) => init,
+            None if stream.codec_unsupported() => return Err(unsupported_fmp4()),
+            None => return Err(no_frame()),
+        };
+        let codec = init.codec.clone();
+        let generation = init.generation;
+        *slot.touched.lock() = Instant::now();
+        let reader = Fmp4LiveReader {
+            slot,
+            stream,
+            session,
+            key,
+            _viewer: viewer,
+            generation,
+            last_seq: 0,
+            chunk: Cursor::new(init.bytes),
+            checked: None,
+        };
+        let response = content(
+            Response::new(200.into(), Vec::new(), reader, None, None),
+            MP4_MIME,
+        );
+        let response = with_header(response, "X-VMS-Codec", &codec);
+        Ok(with_header(response, "X-VMS-Transport", "fmp4").boxed())
+    }
+
+    pub(crate) fn playback_fmp4(
+        &self,
+        session: Arc<SessionInfo>,
+        id: ChannelId,
+        range: TimeRange,
+    ) -> Result<ResponseBox> {
+        let viewer = self.claim_playback(false)?;
+        let d = session.app.playback_stream(&id, range)?;
+        let source = if d.uri.starts_with("https://") {
+            return Err(unsupported_fmp4());
+        } else {
+            MediaSource::Rtsp {
+                uri: d.uri,
+                username: d.username,
+                password: d.password,
+                prefer_tcp: d.prefer_tcp,
+            }
+        };
+        let stream = Fmp4Stream {
+            session: Some(Fmp4Session::start(
+                source,
+                Fmp4Config {
+                    end_on_eos: true,
+                    ..Fmp4Config::default()
+                },
+            )),
+            started: Instant::now(),
+            requested_uri: None,
+            uri: String::new(),
+            using_main: true,
+            stopped: AtomicBool::new(false),
+        };
+        let init = stream.wait_for_init(|| {
+            session.fresh() && session.app.can_on_channel(&id, Action::ViewRecording)
+        });
+        let init = match init {
+            Some(init) => init,
+            None if stream.codec_unsupported() => return Err(unsupported_fmp4()),
+            None => return Err(no_frame()),
+        };
+        let duration = (range.end - range.start)
+            .to_std()
+            .map_err(|_| ApiError::invalid("Invalid playback range."))?;
+        let codec = init.codec.clone();
+        let generation = init.generation;
+        let reader = Fmp4PlaybackReader {
+            stream,
+            session,
+            id,
+            generation,
+            last_seq: 0,
+            end: Instant::now() + duration.min(Duration::from_secs(3600)),
+            chunk: Cursor::new(init.bytes),
+            _viewer: viewer,
+        };
+        let response = content(
+            Response::new(200.into(), Vec::new(), reader, None, None),
+            MP4_MIME,
+        );
+        let response = with_header(response, "X-VMS-Codec", &codec);
+        Ok(with_header(response, "X-VMS-Transport", "fmp4").boxed())
     }
 
     pub(crate) fn mjpeg(
@@ -404,6 +604,269 @@ fn no_frame() -> ApiError {
         504,
         "No camera frame available. Check the live status and try again.",
     )
+}
+
+fn unsupported_fmp4() -> ApiError {
+    ApiError::new(
+        415,
+        "Camera stream does not support H.264/fMP4 passthrough; use MJPEG fallback.",
+    )
+}
+
+impl Fmp4Slot {
+    fn evict(&self) {
+        self.evicted.store(true, Ordering::Release);
+        if let Some(guard) = self.stream.try_lock()
+            && let Some(stream) = guard.as_ref()
+        {
+            stream.stop();
+        }
+    }
+
+    fn refresh(&self, app: &AppService, key: &Key) -> Result<Arc<Fmp4Stream>> {
+        let mut guard = self.stream.lock();
+        let current = guard.as_ref();
+        if self.evicted.load(Ordering::Acquire) {
+            if let Some(stream) = current {
+                stream.stop();
+            }
+            return Err(no_frame());
+        }
+        let should_restart = |stream: &Fmp4Stream| {
+            stream.started.elapsed() > Duration::from_secs(15)
+                && stream
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.state().is_terminal())
+        };
+        let (descriptor, requested_uri, using_main) = match app.live_stream(&key.0, key.1) {
+            Ok(requested) => {
+                let requested_uri = Some(requested.uri.clone());
+                if key.1 == StreamQuality::Sub
+                    && current.is_some_and(|stream| {
+                        stream.requested_uri == requested_uri
+                            && (stream.using_main || stream.sub_missing())
+                    })
+                {
+                    (
+                        app.live_stream(&key.0, StreamQuality::Main)?,
+                        requested_uri,
+                        true,
+                    )
+                } else {
+                    (requested, requested_uri, key.1 == StreamQuality::Main)
+                }
+            }
+            Err(VmsError::Validation(_)) if key.1 == StreamQuality::Sub => {
+                (app.live_stream(&key.0, StreamQuality::Main)?, None, true)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if descriptor.uri.starts_with("https://") {
+            return Err(unsupported_fmp4());
+        }
+        if let Some(stream) = current
+            && stream.uri == descriptor.uri
+            && stream.requested_uri == requested_uri
+            && !should_restart(stream)
+            && stream.using_main == using_main
+        {
+            return Ok(stream.clone());
+        }
+        if self.evicted.load(Ordering::Acquire) {
+            return Err(no_frame());
+        }
+        if let Some(stream) = current {
+            stream.stop();
+        }
+        let uri = descriptor.uri.clone();
+        let source = MediaSource::Rtsp {
+            uri: descriptor.uri,
+            username: descriptor.username,
+            password: descriptor.password,
+            prefer_tcp: descriptor.prefer_tcp,
+        };
+        let stream = Arc::new(Fmp4Stream {
+            session: Some(Fmp4Session::start(source, Fmp4Config::default())),
+            started: Instant::now(),
+            requested_uri,
+            uri,
+            using_main,
+            stopped: AtomicBool::new(false),
+        });
+        *guard = Some(stream.clone());
+        drop(guard);
+        if self.evicted.load(Ordering::Acquire) {
+            stream.stop();
+            return Err(no_frame());
+        }
+        Ok(stream)
+    }
+}
+
+impl Fmp4Stream {
+    fn sub_missing(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| missing_sub_stream(self.using_main, session.state()))
+    }
+
+    fn codec_unsupported(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| {
+            matches!(
+                session.state(),
+                SessionState::Offline {
+                    failure: FailureKind::Codec,
+                    ..
+                }
+            )
+        })
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(session) = &self.session {
+            session.request_stop();
+        }
+    }
+
+    fn wait_for_init(&self, mut allowed: impl FnMut() -> bool) -> Option<vms_media::Fmp4Init> {
+        let session = self.session.as_ref()?;
+        session.wait_for_init(FRAME_WAIT, || {
+            !self.stopped.load(Ordering::Acquire) && allowed()
+        })
+    }
+}
+
+impl Drop for Fmp4Stream {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.stop_in_background();
+        }
+    }
+}
+
+struct Fmp4LiveReader {
+    slot: Arc<Fmp4Slot>,
+    stream: Arc<Fmp4Stream>,
+    session: Arc<SessionInfo>,
+    key: Key,
+    _viewer: Viewer,
+    generation: u64,
+    last_seq: u64,
+    chunk: Cursor<Arc<[u8]>>,
+    checked: Option<(Instant, bool)>,
+}
+
+impl Fmp4LiveReader {
+    fn allowed(&mut self) -> bool {
+        if self.slot.evicted.load(Ordering::Acquire) || self.stream.stopped.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        if let Some((at, ok)) = self.checked
+            && at.elapsed() < Duration::from_secs(1)
+        {
+            return ok;
+        }
+        let ok = self.session.fresh()
+            && self
+                .session
+                .app
+                .can_on_channel(&self.key.0, Action::ViewLive);
+        self.checked = Some((Instant::now(), ok));
+        ok
+    }
+
+    fn next_chunk(&mut self) -> bool {
+        let Some(fmp4) = self.stream.session.as_ref() else {
+            return false;
+        };
+        let generation = self.generation;
+        let last_seq = self.last_seq;
+        let result = {
+            let slot = &self.slot;
+            let stream = &self.stream;
+            let session = &self.session;
+            let key = &self.key;
+            let checked = &mut self.checked;
+            fmp4.next_fragment(generation, last_seq, FRAME_WAIT, || {
+                if slot.evicted.load(Ordering::Acquire) || stream.stopped.load(Ordering::Acquire) {
+                    return false;
+                }
+                if let Some((at, ok)) = *checked
+                    && at.elapsed() < Duration::from_secs(1)
+                {
+                    return ok;
+                }
+                let ok = session.fresh() && session.app.can_on_channel(&key.0, Action::ViewLive);
+                *checked = Some((Instant::now(), ok));
+                ok
+            })
+        };
+        match result {
+            FragmentWait::Fragment(fragment) => {
+                self.last_seq = fragment.seq;
+                self.chunk = Cursor::new(fragment.bytes);
+                *self.slot.touched.lock() = Instant::now();
+                true
+            }
+            FragmentWait::Reset | FragmentWait::Eos | FragmentWait::Timeout => false,
+        }
+    }
+}
+
+impl Read for Fmp4LiveReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.chunk.position() as usize >= self.chunk.get_ref().len()
+            && (!self.allowed() || !self.next_chunk())
+        {
+            return Ok(0);
+        }
+        self.chunk.read(buf)
+    }
+}
+
+struct Fmp4PlaybackReader {
+    stream: Fmp4Stream,
+    session: Arc<SessionInfo>,
+    id: ChannelId,
+    generation: u64,
+    last_seq: u64,
+    end: Instant,
+    chunk: Cursor<Arc<[u8]>>,
+    _viewer: Viewer,
+}
+
+impl Read for Fmp4PlaybackReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.chunk.position() as usize >= self.chunk.get_ref().len() {
+            let Some(fmp4) = self.stream.session.as_ref() else {
+                return Ok(0);
+            };
+            match fmp4.next_fragment(self.generation, self.last_seq, FRAME_WAIT, || {
+                Instant::now() < self.end
+                    && self.session.fresh()
+                    && self
+                        .session
+                        .app
+                        .can_on_channel(&self.id, Action::ViewRecording)
+            }) {
+                FragmentWait::Fragment(fragment) => {
+                    self.last_seq = fragment.seq;
+                    self.chunk = Cursor::new(fragment.bytes);
+                }
+                FragmentWait::Reset | FragmentWait::Eos | FragmentWait::Timeout => return Ok(0),
+            }
+        }
+        self.chunk.read(buf)
+    }
 }
 
 impl Stream {

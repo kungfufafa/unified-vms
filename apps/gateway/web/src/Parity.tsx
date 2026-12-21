@@ -2,10 +2,10 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, cameraPath, downloadPath, message, type Channel, type Quality } from './api';
 import { TalkButton } from './Talk';
 
-type Span = { range: { start: string; end: string }; kind: string };
+export type PlaybackRange = { start: string; end: string };
+type Span = { range: PlaybackRange; kind: string };
 type Clip = { filename: string; sha256: string; bytes: number; download_url: string };
 type ExportFile = Omit<Clip, 'filename' | 'sha256'> & { name: string; modified_at: string };
-export type PlaybackRange = { start: string; end: string };
 
 const displayTime = (value: string) => new Date(value).toLocaleString();
 const size = (bytes: number) => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`;
@@ -15,11 +15,55 @@ function localInput(time: number) {
   return new Date(time - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }
 
-function RecordingTools({ channel }: { channel: Channel }) {
-  const [range] = useState(() => {
-    const now = Date.now();
-    return { start: localInput(now - 3_600_000), end: localInput(now) };
-  });
+function inlinePreviewUrl(downloadUrl: string) {
+  const safe = downloadPath(downloadUrl);
+  return safe ? `${safe}?inline=1` : undefined;
+}
+
+function spanDuration(start: string, end: string) {
+  const secs = Math.max(0, Math.round((new Date(end).getTime() - new Date(start).getTime()) / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ${secs % 60}s`;
+  return `${Math.floor(mins / 60)}h ${mins % 60}m`;
+}
+
+function canShareFiles() {
+  return typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+}
+
+async function shareClip(url: string, title: string) {
+  const safe = downloadPath(url);
+  if (!canShareFiles() || !safe) return;
+  try {
+    await navigator.share({
+      title,
+      url: new URL(safe, window.location.origin).toString(),
+    });
+  } catch {
+    // User cancelled share sheet
+  }
+}
+
+const QUICK_RANGES: { label: string; ms: number | 'today' }[] = [
+  { label: '15m', ms: 15 * 60_000 },
+  { label: '1h', ms: 3_600_000 },
+  { label: '6h', ms: 6 * 3_600_000 },
+  { label: '24h', ms: 24 * 3_600_000 },
+  { label: 'Today', ms: 'today' },
+];
+
+function RecordingTools({
+  channel,
+  onPlay,
+  activePlayback,
+}: {
+  channel: Channel;
+  onPlay?: (range: PlaybackRange) => void;
+  activePlayback?: PlaybackRange | null;
+}) {
+  const [startValue, setStartValue] = useState(() => localInput(Date.now() - 3_600_000));
+  const [endValue, setEndValue] = useState(() => localInput(Date.now()));
   const [spans, setSpans] = useState<Span[] | null>(null);
   const [clip, setClip] = useState<Clip | null>(null);
   const [error, setError] = useState('');
@@ -27,53 +71,131 @@ function RecordingTools({ channel }: { channel: Channel }) {
   const controller = useRef<AbortController | null>(null);
   useEffect(() => () => controller.current?.abort(), []);
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const exporting = (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'export';
-    const fields = new FormData(event.currentTarget);
-    const start = new Date(String(fields.get('start')));
-    const end = new Date(String(fields.get('end')));
-    if (!(start < end)) { setError('The end time must follow the start time.'); return; }
-    if (exporting && +end - +start > 3_600_000) { setError('Choose a clip of one hour or less.'); return; }
+  function applyQuickRange(ms: number | 'today') {
+    const now = Date.now();
+    const startMs = ms === 'today'
+      ? new Date(new Date(now).setHours(0, 0, 0, 0)).getTime()
+      : now - ms;
+    setStartValue(localInput(startMs));
+    setEndValue(localInput(now));
+    setError('');
+  }
+
+  async function runExport(startIso: string, endIso: string) {
+    const durationMs = new Date(endIso).getTime() - new Date(startIso).getTime();
+    if (!(durationMs > 0)) { setError('The end time must follow the start time.'); return; }
+    if (durationMs > 3_600_000) { setError('Choose a clip of one hour or less.'); return; }
     controller.current?.abort();
     const task = new AbortController();
     controller.current = task;
     setError('');
-    setBusy(exporting ? 'export' : 'search');
-    const data = { start: start.toISOString(), end: end.toISOString() };
+    setBusy('export');
+    setClip(null);
     try {
-      if (exporting) {
-        setClip(null);
-        setClip(await api<Clip>(cameraPath(channel.id, 'exports'), { data, signal: task.signal }));
-      } else {
-        setSpans(null);
-        setSpans(await api<Span[]>(cameraPath(channel.id, 'recordings') + '?' + new URLSearchParams(data), { signal: task.signal }));
-      }
+      setClip(await api<Clip>(cameraPath(channel.id, 'exports'), {
+        data: { start: startIso, end: endIso },
+        signal: task.signal,
+      }));
+    } catch (err) {
+      if (!task.signal.aborted) setError(message(err));
+    } finally {
+      if (!task.signal.aborted) setBusy(null);
+    }
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const action = (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') ?? 'search';
+    const start = new Date(startValue);
+    const end = new Date(endValue);
+    if (!(start < end)) { setError('The end time must follow the start time.'); return; }
+    const data = { start: start.toISOString(), end: end.toISOString() };
+
+    if (action === 'play') {
+      setError('');
+      onPlay?.(data);
+      return;
+    }
+
+    if (action === 'export') {
+      await runExport(data.start, data.end);
+      return;
+    }
+
+    controller.current?.abort();
+    const task = new AbortController();
+    controller.current = task;
+    setError('');
+    setBusy('search');
+    try {
+      setSpans(null);
+      setSpans(await api<Span[]>(cameraPath(channel.id, 'recordings') + '?' + new URLSearchParams(data), { signal: task.signal }));
     } catch (err) { if (!task.signal.aborted) setError(message(err)); }
     finally { if (!task.signal.aborted) setBusy(null); }
   }
 
+  function exportSpan(span: PlaybackRange) {
+    const startMs = new Date(span.start).getTime();
+    const endMs = Math.min(new Date(span.end).getTime(), startMs + 3_600_000);
+    void runExport(new Date(startMs).toISOString(), new Date(endMs).toISOString());
+  }
+
   return <section className="panel">
     <h2>Recordings</h2>
+    <div className="quick-ranges" role="group" aria-label="Quick time range">
+      {QUICK_RANGES.map(preset => (
+        <button key={preset.label} type="button" onClick={() => applyQuickRange(preset.ms)}>
+          {preset.label}
+        </button>
+      ))}
+    </div>
     <form onSubmit={submit}>
       <div className="form-row datetime-row">
-        <label>From (local time)<input type="datetime-local" name="start" defaultValue={range.start} required /></label>
-        <label>To (local time)<input type="datetime-local" name="end" defaultValue={range.end} required /></label>
+        <label>From (local time)<input type="datetime-local" name="start" value={startValue} onChange={e => setStartValue(e.target.value)} required /></label>
+        <label>To (local time)<input type="datetime-local" name="end" value={endValue} onChange={e => setEndValue(e.target.value)} required /></label>
       </div>
       <div className="actions">
         {channel.capabilities.recordings && <button type="submit" value="search" disabled={busy !== null}>{busy === 'search' ? 'Searching…' : 'Search'}</button>}
-        {channel.capabilities.export && <button type="submit" value="export" disabled={busy !== null}>{busy === 'export' ? 'Exporting…' : 'Export MP4'}</button>}
+        {channel.capabilities.recordings && onPlay && <button type="submit" value="play" disabled={busy !== null}>Play range</button>}
+        {channel.capabilities.export && <button type="submit" value="export" className="primary" disabled={busy !== null}>{busy === 'export' ? 'Exporting…' : 'Export MP4'}</button>}
       </div>
     </form>
     {error && <p className="error" role="alert">{error}</p>}
-    {clip && <p role="status"><a className="button" href={downloadPath(clip.download_url)} download={clip.filename}>Download MP4 · {size(clip.bytes)}</a></p>}
-    {spans && (spans.length ? <ul className="items">{spans.map(({ range: span, kind }, index) => <li key={`${span.start}:${index}`}>
-      <span>{displayTime(span.start)} – {displayTime(span.end)}</span><small>{kind}</small>
-    </li>)}</ul> : <p className="muted">No recordings in this time range.</p>)}
+    {clip && <div className="export-card" role="status">
+      <video className="export-preview" controls playsInline preload="metadata" src={inlinePreviewUrl(clip.download_url)} />
+      <div className="export-actions">
+        <a className="button primary" href={downloadPath(clip.download_url)} download={clip.filename}>Download MP4 · {size(clip.bytes)}</a>
+        {canShareFiles() && <button type="button" onClick={() => void shareClip(clip.download_url, clip.filename)}>Share</button>}
+      </div>
+      <small className="meta">SHA-256: {clip.sha256.slice(0, 16)}…</small>
+    </div>}
+    {spans && (spans.length ? <ul className="items span-list">{spans.map(({ range: span, kind }, index) => {
+      const isPlaying = activePlayback?.start === span.start && activePlayback?.end === span.end;
+      return <li key={`${span.start}:${index}`} className="span-item">
+        <div className="span-meta">
+          <strong>{displayTime(span.start)}</strong>
+          <small>{spanDuration(span.start, span.end)} · {kind}</small>
+        </div>
+        <div className="actions">
+          {onPlay && <button type="button" aria-pressed={isPlaying} onClick={() => onPlay(span)}>{isPlaying ? 'Playing' : 'Play'}</button>}
+          {channel.capabilities.export && <button type="button" disabled={busy !== null} onClick={() => exportSpan(span)}>Export</button>}
+        </div>
+      </li>;
+    })}</ul> : <p className="muted">No recordings in this time range.</p>)}
   </section>;
 }
 
-export function CameraTools({ channel, quality, preRoll }: { channel: Channel; quality: Quality; preRoll?: PlaybackRange }) {
+export function CameraTools({
+  channel,
+  quality,
+  onPlay,
+  activePlayback,
+}: {
+  channel: Channel;
+  quality: Quality;
+  onPlay?: (range: PlaybackRange) => void;
+  activePlayback?: PlaybackRange | null;
+}) {
   const [error, setError] = useState('');
   const [moving, setMoving] = useState(false);
   const live = channel.enabled && channel.capabilities.live;
@@ -100,11 +222,9 @@ export function CameraTools({ channel, quality, preRoll }: { channel: Channel; q
       </>}
       {error && <p className="error" role="alert">{error}</p>}
     </section>}
-    {preRoll && channel.capabilities.recordings && <section className="panel">
-      <h2>Alarm playback</h2>
-      <img key={preRoll.start} className="alarm-playback" src={'/api' + cameraPath(channel.id, 'playback.mjpeg') + '?' + new URLSearchParams(preRoll)} alt="Alarm recording playback" />
-    </section>}
-    {(channel.capabilities.recordings || channel.capabilities.export) && <RecordingTools channel={channel} />}
+    {(channel.capabilities.recordings || channel.capabilities.export) && (
+      <RecordingTools channel={channel} onPlay={onPlay} activePlayback={activePlayback} />
+    )}
   </div>;
 }
 
@@ -112,6 +232,7 @@ export function ExportsPanel() {
   const [files, setFiles] = useState<ExportFile[] | null>(null);
   const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);
+  const [previewName, setPreviewName] = useState<string | null>(null);
   useEffect(() => {
     const controller = new AbortController();
     api<ExportFile[]>('/exports', { signal: controller.signal }).then(result => {
@@ -124,9 +245,24 @@ export function ExportsPanel() {
     {error && <p className="error" role="alert">{error}</p>}
     {!files && !error && <p className="muted">Loading exports…</p>}
     {files?.length === 0 && <p className="muted">No exports yet. Open a camera with recordings to export a clip.</p>}
-    <ul className="items">{files?.map(file => <li key={file.name}>
-      <div><strong>{file.name}</strong><small>{displayTime(file.modified_at)} · {size(file.bytes)}</small></div>
-      <a className="button" href={downloadPath(file.download_url)} download={file.name}>Download MP4</a>
-    </li>)}</ul>
+    <ul className="items">{files?.map(file => {
+      const open = previewName === file.name;
+      return <li key={file.name} className="export-row">
+        <div className="export-row-head">
+          <div>
+            <strong>{file.name}</strong>
+            <small>{displayTime(file.modified_at)} · {size(file.bytes)}</small>
+          </div>
+          <div className="export-actions">
+            <button type="button" aria-pressed={open} onClick={() => setPreviewName(open ? null : file.name)}>
+              {open ? 'Hide preview' : 'Preview'}
+            </button>
+            <a className="button primary" href={downloadPath(file.download_url)} download={file.name}>Download MP4</a>
+            {canShareFiles() && <button type="button" onClick={() => void shareClip(file.download_url, file.name)}>Share</button>}
+          </div>
+        </div>
+        {open && <video className="export-preview" controls playsInline preload="metadata" src={inlinePreviewUrl(file.download_url)} />}
+      </li>;
+    })}</ul>
   </section>;
 }
