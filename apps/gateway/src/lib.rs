@@ -4,6 +4,7 @@ mod alarms;
 mod api;
 mod auth;
 mod exports;
+mod health;
 mod parity;
 mod push;
 mod streams;
@@ -33,6 +34,7 @@ pub struct Gateway {
     streams: streams::Pool,
     exports: exports::Exports,
     alarm_workers: Arc<Mutex<usize>>,
+    health: health::Health,
     push: Option<push::Push>,
     talk: talk::Manager,
     secure_cookies: bool,
@@ -60,6 +62,7 @@ impl Gateway {
             streams: streams::Pool::default(),
             exports: exports::Exports::new(data_dir.join("exports")),
             alarm_workers: Arc::default(),
+            health: health::Health::default(),
             push,
             talk: talk::Manager::default(),
             secure_cookies,
@@ -73,6 +76,7 @@ impl Gateway {
 
     pub fn serve_until(self, server: Server, stopping: &AtomicBool) -> io::Result<()> {
         let gateway = Arc::new(self);
+        let health = health::Health::start(&gateway)?;
         let workers = Arc::new(AtomicUsize::new(0));
         let maintenance_interval = Duration::from_secs(5);
         let mut last_maintenance = Instant::now();
@@ -101,6 +105,7 @@ impl Gateway {
                 gateway.handle(request);
             })?;
         }
+        drop(health);
         drop(server);
         // Streaming responses can outlive shutdown. Give workers a bounded window
         // to finish before the Sentry guard drains and closes the transport.

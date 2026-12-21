@@ -56,7 +56,7 @@ pub(crate) struct RtspSession<'a> {
 }
 
 /// Why a request got no usable answer.
-enum Failure {
+pub(super) enum Failure {
     /// The device closed the connection before answering.
     Closed,
     /// The deadline passed.
@@ -231,7 +231,7 @@ impl<'a> RtspSession<'a> {
     }
 
     /// Try every address of the host, sharing the time left evenly between them.
-    fn connect(&mut self) -> Result<TcpStream, Failure> {
+    pub(super) fn connect(&mut self) -> Result<TcpStream, Failure> {
         let addrs = self.resolve()?;
         let mut refused = false;
         for (i, addr) in addrs.iter().enumerate() {

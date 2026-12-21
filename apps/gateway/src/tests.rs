@@ -1420,8 +1420,7 @@ fn alarm_endpoints_report_supported_devices_and_handle_empty_watches() {
     let login = f.bootstrap();
     let cookie = session(&login);
     let enabled = json!({"enabled":true});
-    let empty =
-        json!({"supported_devices": [], "events": [], "watching": false, "push_available": true});
+    let empty = json!({"supported_devices": [], "events": [], "watching": false, "push_available": true, "health_available": false});
     assert_eq!(f.get("/api/alarms", "").status(), 401);
     assert_eq!(
         f.post("/api/alarms/watch", enabled.clone(), "").status(),
@@ -1505,6 +1504,18 @@ fn push_subscriptions_are_scoped_to_an_authorized_active_watch() {
     let f = Fixture::new();
     let login = f.bootstrap();
     let cookie = session(&login);
+    assert_eq!(
+        f.put(
+            "/api/alarms/device-health",
+            json!({
+                "enabled": false, "offline_after_seconds": 300, "check_interval_seconds": 30,
+                "cooldown_seconds": 300
+            }),
+            cookie
+        )
+        .status(),
+        200
+    );
     let key = "/api/push/vapid-public-key";
     let endpoint = "https://fcm.googleapis.com/fcm/send/fixture";
     let mut sub = json!({"endpoint":endpoint,"keys":{
@@ -1594,6 +1605,161 @@ fn push_subscriptions_are_scoped_to_an_authorized_active_watch() {
     );
     assert_eq!(status(cookie), false);
     held.respond(tiny_http::Response::empty(403)).unwrap();
+}
+
+#[test]
+fn device_health_is_automatic_persisted_and_scoped_to_live_access() {
+    use std::net::TcpListener;
+    use vms_domain::DeviceKind;
+
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let admin = session(&login);
+    let path = "/api/alarms/device-health";
+    let defaults = body(f.get(path, admin), 200);
+    assert_eq!(defaults["offline_after_seconds"], 300);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let db = Database::open(f.data_dir.join("vms.sqlite3")).unwrap();
+    let site = Site::new("Monitored devices", "UTC").unwrap();
+    db.upsert_site(&site).unwrap();
+    let mut camera = Device::new(
+        site.id.clone(),
+        "Entry camera",
+        Vendor::GenericRtsp,
+        "127.0.0.1",
+    );
+    camera.kind = DeviceKind::IpCamera;
+    camera.rtsp_port = listener.local_addr().unwrap().port();
+    db.upsert_device(&camera).unwrap();
+    let channel = Channel::new(camera.id.clone(), 1, "Entry").unwrap();
+    db.upsert_channel(&channel).unwrap();
+    assert_eq!(f.get(path, "").status(), 401);
+
+    let operator = |username, grants| {
+        json!({
+            "username": username, "display_name":username, "password":ACCOUNT,
+            "role":"operator", "grants":grants
+        })
+    };
+    assert_eq!(
+        f.post(
+            "/api/users",
+            operator(
+                "viewer",
+                json!([
+                    {"site_id": site.id, "action": "view_live"}
+                ])
+            ),
+            admin
+        )
+        .status(),
+        201
+    );
+    assert_eq!(
+        f.post("/api/users", operator("other", json!([])), admin)
+            .status(),
+        201
+    );
+    let viewer_login = f.login("viewer", ACCOUNT);
+    let other_login = f.login("other", ACCOUNT);
+    let viewer = session(&viewer_login);
+    let other = session(&other_login);
+    assert_eq!(f.get(path, viewer).status(), 403);
+    assert_eq!(f.put(path, defaults, viewer).status(), 403);
+    let mut config = json!({
+        "enabled": true, "offline_after_seconds": 2, "check_interval_seconds": 3, "cooldown_seconds": 5
+    });
+    assert_eq!(f.put(path, config.clone(), admin).status(), 400);
+    config["check_interval_seconds"] = json!(1);
+    assert_eq!(body(f.put(path, config.clone(), admin), 200), config);
+    assert_eq!(body(f.get(path, admin), 200), config);
+    assert_eq!(
+        serde_json::from_str::<Value>(&db.setting("alarms.device_health").unwrap().unwrap())
+            .unwrap(),
+        config
+    );
+    let status = body(f.get("/api/alarms", viewer), 200);
+    assert_eq!(status["watching"], false);
+    assert_eq!(status["health_available"], true);
+    assert_eq!(f.get("/api/push/vapid-public-key", viewer).status(), 200);
+    assert_eq!(f.get("/api/push/vapid-public-key", other).status(), 403);
+    let subscription = json!({
+        "endpoint": "https://fcm.googleapis.com/fcm/send/device-health-fixture",
+        "keys": {
+            "p256dh": "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+            "auth": "BTBZMqHH6r4Tts7J_aSIgg"
+        }
+    });
+    assert_eq!(
+        f.post("/api/push/subscribe", subscription.clone(), other)
+            .status(),
+        403
+    );
+    assert_eq!(
+        f.post("/api/push/subscribe", subscription, viewer).status(),
+        204
+    );
+
+    let socket = listener.local_addr().unwrap();
+    let health_server = Server::http("127.0.0.1:0").unwrap();
+    let health_base = format!("http://{}", health_server.server_addr());
+    let gateway = Gateway::new(
+        f.app.isolated_session(),
+        false,
+        &f.data_dir,
+        &MemorySecretStore::default(),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let worker = thread::spawn(move || gateway.serve_until(health_server, &stopped).unwrap());
+    let access = |username| {
+        f.http
+            .post(format!("{health_base}/api/auth/login"))
+            .header("Content-Type", "application/json")
+            .send(json!({"username":username,"password":ACCOUNT}).to_string())
+            .unwrap()
+    };
+    let viewer_login = access("viewer");
+    let other_login = access("other");
+    let alarms = |cookie| {
+        body(
+            f.http
+                .get(format!("{health_base}/api/alarms"))
+                .header("Cookie", cookie)
+                .call()
+                .unwrap(),
+            200,
+        )
+    };
+    let wait = |kind| {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = alarms(session(&viewer_login));
+            let events = status["events"].as_array().unwrap();
+            if events.first().is_some_and(|event| event["kind"] == kind) {
+                return events.clone();
+            }
+            assert!(Instant::now() < until, "missing {kind}: {status}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_eq!(alarms(session(&viewer_login))["events"], json!([]));
+        drop(listener);
+        let events = wait("Device offline");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["device_name"], "Entry camera");
+        assert!(events[0].get("channel_id").is_none());
+        assert_eq!(alarms(session(&other_login))["events"], json!([]));
+        let _listener = TcpListener::bind(socket).unwrap();
+        let events = wait("Device recovered");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["device_id"], camera.id.as_str());
+        assert_eq!(alarms(session(&other_login))["events"], json!([]));
+    }));
+    stop.store(true, Ordering::Release);
+    worker.join().unwrap();
+    result.unwrap();
 }
 
 #[test]

@@ -133,8 +133,21 @@ impl Sessions {
             {
                 setup.take();
             }
-            session.fresh()
+            let fresh = session.fresh();
+            if !fresh {
+                session.revoke();
+            }
+            fresh
         });
+    }
+
+    pub(crate) fn publish_health(&self, push: &crate::push::Push, event: &crate::alarms::Event) {
+        let sessions: Vec<_> = self.0.read().values().cloned().collect();
+        for session in sessions {
+            if session.fresh() {
+                session.alarms.publish_health(&session.app, push, event);
+            }
+        }
     }
 }
 
