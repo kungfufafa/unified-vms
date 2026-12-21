@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { api, brands, message, type Brand, type Device, type Site } from './api';
 import { BrandCard, BrandMark, Icon, nativeBrands } from './Chrome';
+import { SitePicker } from './SiteMap';
 
 export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -18,9 +19,23 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
 export function SiteForm({ site, close, saved, needsSite }: { site?: Site; close: () => void; saved: () => void; needsSite: boolean }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [latitude, setLatitude] = useState(site?.latitude?.toString() ?? '');
+  const [longitude, setLongitude] = useState(site?.longitude?.toString() ?? '');
+  const [showPicker, setShowPicker] = useState(false);
+  const point = useMemo((): [number, number] | null => {
+    const lat = Number(latitude), lng = Number(longitude);
+    return latitude !== '' && longitude !== '' && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180 ? [lat, lng] : null;
+  }, [latitude, longitude]);
+  const pick = useCallback(([lat, lng]: [number, number]) => {
+    setLatitude(String(lat)); setLongitude(String(lng));
+  }, []);
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const data = Object.fromEntries(new FormData(event.currentTarget));
+    if ((latitude || longitude) && !point) {
+      setError('Enter both latitude and longitude, or leave both blank.');
+      return;
+    }
+    const data = { ...Object.fromEntries(new FormData(event.currentTarget)), latitude: point?.[0] ?? null, longitude: point?.[1] ?? null };
     setBusy(true);
     setError('');
     try {
@@ -35,6 +50,15 @@ export function SiteForm({ site, close, saved, needsSite }: { site?: Site; close
     <form onSubmit={submit}>
       <label>Name<input name="name" defaultValue={site?.name} required maxLength={120} /></label>
       <label>Time zone<input name="timezone" defaultValue={site?.timezone ?? 'Asia/Jakarta'} required /></label>
+      <div className="form-row">
+        <label>Latitude (optional)<input type="number" min="-90" max="90" step="any" value={latitude} onChange={event => setLatitude(event.target.value)} /></label>
+        <label>Longitude (optional)<input type="number" min="-180" max="180" step="any" value={longitude} onChange={event => setLongitude(event.target.value)} /></label>
+      </div>
+      <div className="actions">
+        <button type="button" aria-expanded={showPicker} onClick={() => setShowPicker(!showPicker)}><Icon name="map-pin" />{showPicker ? 'Hide map' : 'Pick on map'}</button>
+        {(latitude || longitude) && <button type="button" onClick={() => { setLatitude(''); setLongitude(''); }}>Clear coordinates</button>}
+      </div>
+      {showPicker && <div className="site-picker"><p className="muted">Click or tap the map to set the site’s coordinates.</p><SitePicker point={point} pick={pick} /></div>}
       {error && <p className="error" role="alert">{error}</p>}
       <div className="actions"><button className="primary" disabled={busy}>Save site</button><button type="button" onClick={close}>Cancel</button></div>
     </form>

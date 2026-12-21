@@ -94,7 +94,7 @@ impl fmt::Debug for ImportUser {
 /// [`Database::plan_import`] makes it. Hand it unchanged to [`Database::apply_import`], which
 /// plans again inside its transaction (keeping the ids this plan made up) and refuses when
 /// the result differs in any way.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ImportPlan {
     /// One row per site of the file.
     pub sites: Vec<SitePlan>,
@@ -225,7 +225,7 @@ pub struct PlanRow<Id> {
 }
 
 /// A site of the file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SitePlan {
     /// The site's id in the file.
     pub file_id: SiteId,
@@ -252,12 +252,16 @@ impl SitePlan {
 }
 
 /// What an update changes on a local site. Its sort order stays as it is here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SiteChange {
     /// Its name, which becomes [`SitePlan::name`]; never changes on a merge.
     pub name: Change<String>,
     /// Its IANA time zone, which becomes the file's.
     pub timezone: Change<String>,
+    /// Its latitude, taking the file's value when set.
+    pub latitude: Change<Option<f64>>,
+    /// Its longitude, taking the file's value when set.
+    pub longitude: Change<Option<f64>>,
 }
 
 /// A device of the file.

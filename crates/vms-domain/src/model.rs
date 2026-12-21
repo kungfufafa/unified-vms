@@ -130,6 +130,8 @@ pub struct Site {
     /// IANA timezone used for display (e.g. `Asia/Jakarta`). Storage is always UTC.
     pub timezone: String,
     pub sort_order: i64,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
 }
 
 impl Site {
@@ -139,6 +141,8 @@ impl Site {
             name: name.into().trim().to_string(),
             timezone: timezone.into().trim().to_string(),
             sort_order: 0,
+            latitude: None,
+            longitude: None,
         };
         site.validate()?;
         Ok(site)
@@ -147,7 +151,40 @@ impl Site {
     pub fn validate(&self) -> VmsResult<()> {
         require_name("site name", &self.name)?;
         crate::parse_timezone(&self.timezone)?;
+        Self::validate_coordinates(self.latitude, self.longitude)
+    }
+
+    pub fn set_coordinates(
+        &mut self,
+        latitude: Option<f64>,
+        longitude: Option<f64>,
+    ) -> VmsResult<()> {
+        Self::validate_coordinates(latitude, longitude)?;
+        self.latitude = latitude;
+        self.longitude = longitude;
         Ok(())
+    }
+
+    fn validate_coordinates(latitude: Option<f64>, longitude: Option<f64>) -> VmsResult<()> {
+        match (latitude, longitude) {
+            (None, None) => Ok(()),
+            (Some(lat), Some(lng)) => {
+                if !(-90.0..=90.0).contains(&lat) {
+                    return Err(VmsError::Validation(
+                        "latitude must be between -90 and 90".into(),
+                    ));
+                }
+                if !(-180.0..=180.0).contains(&lng) {
+                    return Err(VmsError::Validation(
+                        "longitude must be between -180 and 180".into(),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Err(VmsError::Validation(
+                "enter both latitude and longitude, or leave both blank".into(),
+            )),
+        }
     }
 }
 
@@ -541,6 +578,28 @@ mod tests {
     fn site_requires_valid_timezone() {
         assert!(Site::new("Cabang A", "Mars/Olympus").is_err());
         assert!(Site::new("  ", "Asia/Jakarta").is_err());
+    }
+
+    #[test]
+    fn site_coordinates_are_optional_but_must_be_a_finite_pair_in_range() {
+        let mut site = Site::new("Jakarta", "Asia/Jakarta").unwrap();
+        assert_eq!((site.latitude, site.longitude), (None, None));
+        for (lat, lng) in [
+            (Some(0.0), None),
+            (None, Some(0.0)),
+            (Some(90.1), Some(0.0)),
+            (Some(0.0), Some(-180.1)),
+            (Some(f64::NAN), Some(0.0)),
+            (Some(0.0), Some(f64::INFINITY)),
+        ] {
+            assert!(site.set_coordinates(lat, lng).is_err());
+        }
+        site.set_coordinates(Some(-90.0), Some(180.0)).unwrap();
+        assert!(site.validate().is_ok());
+        site.latitude = None;
+        assert!(site.validate().is_err());
+        site.set_coordinates(None, None).unwrap();
+        assert!(site.validate().is_ok());
     }
 
     #[test]

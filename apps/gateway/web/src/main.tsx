@@ -38,7 +38,7 @@ function App() {
   }
   if (health?.authenticated && health.user) return <>
     {notice && <p className="error banner" role="alert">{notice}</p>}
-    <Workspace user={health.user} permissions={health.permissions} signOut={() => void signOut()} theme={theme} toggleTheme={toggleTheme} version={health.version} />
+    <Workspace key={health.user.id} user={health.user} permissions={health.permissions} signOut={() => void signOut()} theme={theme} toggleTheme={toggleTheme} version={health.version} />
   </>;
   return <Auth health={health} notice={notice} signedIn={result => { setHealth(previous => ({ version: previous?.version, authenticated: true, needs_bootstrap: false, ...result })); setNotice(''); }} theme={theme} toggleTheme={toggleTheme} />;
 }

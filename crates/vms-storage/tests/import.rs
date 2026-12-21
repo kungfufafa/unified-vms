@@ -639,6 +639,14 @@ fn merging_by_name_moves_the_file_rows_into_the_local_site() {
             old: timezone[0].into(),
             new: timezone[1].into(),
         },
+        latitude: Change {
+            old: None,
+            new: None,
+        },
+        longitude: Change {
+            old: None,
+            new: None,
+        },
     };
     assert_eq!(
         plan.sites,
