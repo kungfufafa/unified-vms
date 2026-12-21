@@ -180,6 +180,45 @@ fn device_service(ctx: &DeviceContext) -> String {
     format!("{}/onvif/device_service", ctx.base_url())
 }
 
+fn read_device_time(ctx: &DeviceContext) -> VmsResult<Option<DateTime<Utc>>> {
+    let soap = Soap {
+        credential: None,
+        ..Soap::new(ctx)
+    };
+    let body = match soap.request(&device_service(ctx), DEVICE, "GetSystemDateAndTime", "") {
+        Ok(body) => body,
+        Err(error)
+            if matches!(
+                error.device_problem(),
+                DeviceProblem::CredentialsRejected { .. }
+                    | DeviceProblem::AccessDenied
+                    | DeviceProblem::ApiUnavailable
+                    | DeviceProblem::Other
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let doc = parse(&body)?;
+    Ok(descendant(doc.root(), "UTCDateTime").and_then(|utc| {
+        let date = children(utc, "Date").next()?;
+        let time = children(utc, "Time").next()?;
+        let number = |node, key| value(node, key)?.parse::<u32>().ok();
+        chrono::NaiveDate::from_ymd_opt(
+            value(date, "Year")?.parse().ok()?,
+            number(date, "Month")?,
+            number(date, "Day")?,
+        )?
+        .and_hms_opt(
+            number(time, "Hour")?,
+            number(time, "Minute")?,
+            number(time, "Second")?,
+        )
+        .map(|t| t.and_utc())
+    }))
+}
+
 // Service addresses are supplied by the device, but credentials stay on the configured
 // origin, including for a pull-point with a unique path or query.
 fn service_url(base: &str, advertised: &str) -> VmsResult<String> {
@@ -364,8 +403,15 @@ impl VendorAdapter for OnvifAdapter {
     }
 
     fn probe(&self, ctx: &DeviceContext) -> VmsResult<ProbeResult> {
-        let now = Utc::now();
+        let started = Utc::now();
+        let device_time = read_device_time(ctx)?;
+        let now = started + (Utc::now() - started) / 2;
         let mut result = ProbeResult::new(DeviceKind::IpCamera, now);
+        result.device_time = device_time;
+        let mut device = ctx.device.clone();
+        device.clock_offset_ms = result.clock_offset_ms().or(device.clock_offset_ms);
+        let ctx =
+            &DeviceContext::new(&device, ctx.credential, ctx.http).with_channels(ctx.channels);
         let body =
             Soap::new(ctx).request(&device_service(ctx), DEVICE, "GetDeviceInformation", "")?;
         let doc = parse(&body)?;
@@ -764,6 +810,7 @@ mod tests {
                 assert_eq!(req.method, "POST");
                 let action = req.header("content-type").unwrap();
                 let (path, response) = [
+                ("GetSystemDateAndTime", "/onvif/device_service", "<GetSystemDateAndTimeResponse><SystemDateAndTime><UTCDateTime><Time><Hour>5</Hour><Minute>4</Minute><Second>3</Second></Time><Date><Year>2025</Year><Month>1</Month><Day>2</Day></Date></UTCDateTime></SystemDateAndTime></GetSystemDateAndTimeResponse>"),
                 ("GetDeviceInformation", "/onvif/device_service", "<GetDeviceInformationResponse><Model>Test camera</Model></GetDeviceInformationResponse>"),
                 ("GetCapabilities", "/onvif/device_service", "<Capabilities><Media><XAddr>/media</XAddr></Media><PTZ><XAddr>/ptz</XAddr></PTZ><Events><XAddr>/events</XAddr></Events></Capabilities>"),
                 ("GetServices", "/onvif/device_service", "<GetServicesResponse><Service><Namespace>http://www.onvif.org/ver10/search/wsdl</Namespace><XAddr>/search</XAddr></Service><Service><Namespace>http://www.onvif.org/ver10/replay/wsdl</Namespace><XAddr>/replay</XAddr></Service></GetServicesResponse>"),
@@ -799,6 +846,18 @@ mod tests {
         let credential = DeviceCredential::new("operator", "test-password");
         let ctx = DeviceContext::new(&device, Some(&credential), &http);
         let probe = OnvifAdapter.probe(&ctx).unwrap();
+        assert_eq!(
+            mock.seen()[0]
+                .header("content-type")
+                .unwrap()
+                .split('/')
+                .next_back(),
+            Some("GetSystemDateAndTime\"")
+        );
+        assert_eq!(
+            probe.device_time,
+            Some("2025-01-02T05:04:03Z".parse().unwrap())
+        );
         assert_eq!(probe.model.as_deref(), Some("Test camera"));
         let channel = Channel::new(device.id.clone(), 1, &probe.channels[0].name).unwrap();
         let stream = OnvifAdapter
