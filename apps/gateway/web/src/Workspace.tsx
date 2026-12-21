@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, brands, message, type Brand, type Channel, type Device, type Permissions, type Quality, type Site, type User } from './api';
 import { DeviceForm, Management, Modal, SiteForm } from './Catalog';
 import { FocusVideo, Wall } from './Video';
-import { CameraTools, ExportsPanel, AlarmsPanel } from './Parity';
+import { CameraTools, ExportsPanel, type PlaybackRange } from './Parity';
+import { Alarms } from './Alarms';
 import { BrandCard, Icon, nativeBrands, StatusBar, ThemeButton } from './Chrome';
 import { Users } from './Users';
 import { AuditTrail, FindDevices, SetupImport } from './GatewayTools';
@@ -46,6 +47,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
   const [quality, setQuality] = useState<Quality>('sub');
   const [page, setPage] = useState(0);
   const [focusId, setFocus] = useState<string | null>(null);
+  const [preRoll, setPreRoll] = useState<(PlaybackRange & { channelId: string })>();
   const [brand, setBrand] = useState<Brand | 'all'>('all');
   const [siteId, setSite] = useState('');
   const [search, setSearch] = useState('');
@@ -93,7 +95,22 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
     ? active.slots.map(id => channels.find(channel => channel.id === id) ?? null)
     : visible, [active, channels, visible]);
   const focus = channels.find(channel => channel.id === focusId);
-  const openCamera = (id: string) => { setFocus(id); setView('live'); setJump(false); if (window.innerWidth < 768) setDrawer(false); };
+  const openCamera = (id: string, range?: PlaybackRange) => {
+    setPreRoll(range && { ...range, channelId: id }); setFocus(id); setView('live'); setJump(false);
+    if (window.innerWidth < 768) setDrawer(false);
+  };
+  useEffect(() => {
+    if (loading) return;
+    const url = new URL(window.location.href);
+    const id = url.searchParams.get('alarm');
+    if (!id) return;
+    if (channels.some(channel => channel.id === id && channel.enabled && channel.capabilities.live)) {
+      setFocus(id);
+      setView('live');
+    }
+    url.searchParams.delete('alarm');
+    window.history.replaceState(null, '', url);
+  }, [channels, loading]);
   const selectView = (next: View) => { setView(next); setAccount(false); setJump(false); if (window.innerWidth < 768) setDrawer(false); };
   const resetWall = () => { savedActive.current = undefined; setActive(undefined); setEditing(false); setSelectedTile(0); setPage(0); setFocus(null); setView('live'); };
   const resetFilteredWall = () => { if (!active) resetWall(); };
@@ -246,7 +263,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
       <main className={view === 'live' ? 'content live-content' : 'content page-content'}>
         {error && <div className="error banner" role="alert">{error}<button onClick={() => { setError(''); void refreshAfterImport(); }}>Retry</button></div>}
         {view === 'live' && (loading ? <div className="wall-message muted">Loading cameras…</div> : focus ? <div className="focus" key={focus.id}>
-          <div className="focus-stage"><FocusVideo key={`${quality}:${retry}`} channel={focus} quality={quality} /><div className="video-toolbar"><button onClick={() => setFocus(null)}><Icon name="arrow-left" />Back to wall</button><div className="segmented" aria-label="Video quality">{(['sub', 'main'] as const).map(value => <button key={value} aria-pressed={quality === value} onClick={() => setQuality(value)}>{value === 'sub' ? 'Sub' : 'Main'}</button>)}</div><button onClick={() => setRetry(value => value + 1)}><Icon name="refresh-cw" />Retry video</button></div></div><CameraTools channel={focus} quality={quality} />
+          <div className="focus-stage"><FocusVideo key={`${quality}:${retry}`} channel={focus} quality={quality} /><div className="video-toolbar"><button onClick={() => { setFocus(null); setPreRoll(undefined); }}><Icon name="arrow-left" />Back to wall</button><div className="segmented" aria-label="Video quality">{(['sub', 'main'] as const).map(value => <button key={value} aria-pressed={quality === value} onClick={() => setQuality(value)}>{value === 'sub' ? 'Sub' : 'Main'}</button>)}</div><button onClick={() => setRetry(value => value + 1)}><Icon name="refresh-cw" />Retry video</button></div></div><CameraTools channel={focus} quality={quality} preRoll={preRoll?.channelId === focus.id ? preRoll : undefined} />
         </div> : !active && !devices.length && canManageDevices ? <div className="onboarding-stage"><section className="onboarding"><header><h2>Connect your first recorder or camera</h2><p className="muted">Choose a brand below to connect your device.</p></header><div className="brand-grid">{nativeBrands.map(value => <BrandCard key={value} brand={value} onClick={() => addDevice(value)} />)}</div><div className="actions"><button className="primary" onClick={() => addDevice()}><Icon name="plus" />Add device</button><button onClick={() => addDevice('generic_rtsp')}><Icon name="video" />RTSP camera</button>{findDevices && <button onClick={findDevices}>Scan local network</button>}{importSetup && <button onClick={importSetup}>Import .uvms</button>}</div></section></div>
           : active || visible.length ? <>{active && <div className="layout-toolbar actions">
             <strong>{active.name}</strong>{canEditLayout(active) && (editing ? <>
@@ -258,7 +275,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
             selected={selectedTile} onSelect={editing && !layoutBusy ? setSelectedTile : undefined} />{!active && pageCount > 1 && <div className="wall-pagination pagination"><button className="icon-button" aria-label="Previous page" disabled={current === 0} onClick={() => setPage(current - 1)}><Icon name="chevron-left" /></button><span>{current + 1} / {pageCount}</span><button className="icon-button" aria-label="Next page" disabled={current + 1 >= pageCount} onClick={() => setPage(current + 1)}><Icon name="chevron-right" /></button></div>}</>
           : <div className="wall-message"><h2>No cameras match this view</h2><p className="muted">Change the filters or add a device to start monitoring.</p><button onClick={() => { setSearch(''); setBrand('all'); setSite(''); }}>Clear filters</button></div>)}
         {view === 'audit' && canViewAudit && <AuditTrail />}
-        {view === 'alarms' && <AlarmsPanel />}{view === 'exports' && <ExportsPanel />}
+        <Alarms visible={view === 'alarms'} channels={channels} open={openCamera} />{view === 'exports' && <ExportsPanel />}
         {view === 'manage' && <Management sites={sites} devices={devices} canManageDevices={canManageDevices}
           addSite={() => setModal({ kind: 'site' })} addDevice={() => addDevice()} findDevices={findDevices} importSetup={importSetup}
           editSite={site => setModal({ kind: 'site', site })} editDevice={device => setModal({ kind: 'device', device })}

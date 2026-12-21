@@ -55,6 +55,14 @@ gateway. Preserve the Host header, turn off buffering for MJPEG video, and resta
 with `--secure-cookies` after the first account is set up. Do not expose the plain HTTP listener
 to the public internet.
 
+On a supported browser, open **Events & Live Alarms**, select **Watch for alarms**, then enable
+**Push notifications** and grant browser permission. Notifications can arrive with the app closed
+while that gateway session is still watching. They stop when watching stops, the last alarm
+watcher exits, the gateway restarts, or you sign out or reach the 12-hour session limit. After
+signing in again, start watching and re-enable Push notifications. The normal secret store
+keeps the gateway's VAPID key across restarts; `--ephemeral-secrets` generates a fresh key for
+each process. On iOS, add the web app to the Home Screen before enabling notifications.
+
 To use the desktop app as a gateway client, set `UVMS_GATEWAY_URL` to the gateway's HTTPS address
 (`http://127.0.0.1:8080` also works on the same computer), then launch the app and sign in with a
 gateway account. The browser and connected desktop use the same catalog and permissions. Use the
@@ -91,7 +99,7 @@ video and clip export (`vms-media`, `vms-recording`), and data and credentials
 
 The gateway embeds its React frontend, so Rust builds don't need Node.js. If you edit
 [`apps/gateway/web`](apps/gateway/web), run `npm ci && npm run build` there and include the regenerated
-`index.html`, `app.js`, and `app.css` in [`apps/gateway/assets`](apps/gateway/assets).
+`index.html`, `app.js`, `app.css`, and `sw.js` in [`apps/gateway/assets`](apps/gateway/assets).
 
 Before submitting a change, run `cargo fmt --all --check` and use the [CI workflow](.github/workflows/ci.yml)
 for your platform's lint and test commands. The [verification guide](docs/VERIFICATION.md) covers

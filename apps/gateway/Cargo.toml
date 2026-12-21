@@ -26,9 +26,10 @@ hex.workspace = true
 base64 = "0.22"
 zeroize.workspace = true
 image = { workspace = true, features = ["jpeg", "png"] }
+ring.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
-ureq.workspace = true
 vms-simulator = { path = "../../tools/vms-simulator" }
 
 [lints]

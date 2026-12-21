@@ -180,6 +180,16 @@ input[type="checkbox"] { min-height: unset; width: 14px; height: 14px; accent-co
 .dpad { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
 .dpad-up { grid-column: 2; } .dpad-left { grid-column: 1; } .dpad-right { grid-column: 3; } .dpad-down { grid-column: 2; }
 .alarm-status { color: var(--warn); } .alarm-status.watching { color: var(--ok); }
+.alarm-rows li > button { width: 100%; justify-content: flex-start; flex-wrap: wrap; text-align: left; padding: 6px 8px; white-space: normal; }
+.alarm-rows li > button > span:last-child { margin-left: auto; }
+.alarm-toasts { position: fixed; top: 56px; right: 8px; z-index: 5; width: min(340px, calc(100vw - 16px)); display: grid; gap: 8px; }
+.alarm-toast { padding: 8px; background: var(--raised); border-color: var(--danger); box-shadow: 0 4px 16px #0006; }
+.alarm-toast header { gap: 8px; flex-wrap: wrap; }
+.alarm-toast header > .icon { color: var(--danger); }
+.alarm-toast header strong { flex: 1; overflow-wrap: anywhere; }
+.alarm-toast > * + * { margin-top: 4px; }
+.alarm-playback { display: block; max-width: 100%; }
+button[role="switch"][aria-checked="true"] { background: var(--selected); color: var(--accent-ink); }
 dialog { width: min(600px, calc(100% - 32px)); max-height: calc(100dvh - 32px); padding: 0; color: var(--text); }
 dialog::backdrop { background: #07090db3; }
 .dialog-header { display: flex; align-items: center; justify-content: space-between; padding: 16px 20px; border-bottom: 1px solid var(--border); }

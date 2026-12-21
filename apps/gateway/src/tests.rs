@@ -165,7 +165,15 @@ impl Fixture {
         std::fs::create_dir(&data_dir).unwrap();
         let db = Database::open(data_dir.join("vms.sqlite3")).unwrap();
         let app = AppService::new(db, Arc::new(MemorySecretStore::default()));
-        let gateway = Arc::new(Gateway::new(app.isolated_session(), false, &data_dir));
+        let gateway = Arc::new(
+            Gateway::new(
+                app.isolated_session(),
+                false,
+                &data_dir,
+                &MemorySecretStore::default(),
+            )
+            .unwrap(),
+        );
         let server = Server::http("127.0.0.1:0").unwrap();
         let address = format!("http://{}", server.server_addr());
         let stop = Arc::new(AtomicBool::new(false));
@@ -840,7 +848,13 @@ fn bootstrap_only_accepts_loopback_peers() {
     use tiny_http::{Header, Method, TestRequest};
 
     let f = Fixture::new();
-    let gateway = Gateway::new(f.app.isolated_session(), false, &f.data_dir);
+    let gateway = Gateway::new(
+        f.app.isolated_session(),
+        false,
+        &f.data_dir,
+        &MemorySecretStore::default(),
+    )
+    .unwrap();
     let request = |addr: &str| {
         TestRequest::new()
             .with_method(Method::Post)
@@ -1254,6 +1268,104 @@ fn alarm_endpoints_report_supported_devices_and_handle_empty_watches() {
 }
 
 #[test]
+fn push_subscriptions_are_scoped_to_an_authorized_active_watch() {
+    let recorder = Server::http("127.0.0.1:0").unwrap();
+    let port = recorder.server_addr().to_ip().unwrap().port();
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let key = "/api/push/vapid-public-key";
+    let endpoint = "https://fcm.googleapis.com/fcm/send/fixture";
+    let mut sub = json!({"endpoint":endpoint,"keys":{
+        "p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+        "auth":"BTBZMqHH6r4Tts7J_aSIgg"
+    }});
+    let status = |cookie| {
+        body(
+            f.post("/api/push/status", json!({"endpoint": endpoint}), cookie),
+            200,
+        )["subscribed"]
+            .clone()
+    };
+    assert_eq!(f.get(key, "").status(), 401);
+    assert_eq!(f.get(key, cookie).status(), 403);
+    let channel = f.add_channel(Vendor::Hikvision);
+    let device = Database::open(f.data_dir.join("vms.sqlite3"))
+        .unwrap()
+        .device(&channel.device_id)
+        .unwrap();
+    assert_eq!(
+        f.put(
+            &format!("/api/devices/{}", device.id),
+            json!({
+                "site_id":device.site_id,"name":device.name,"host":"127.0.0.1","http_port":port,
+                "rtsp_port":554,"https":false,"username":"camera-user","password":"fixture-password"
+            }),
+            cookie
+        )
+        .status(),
+        200
+    );
+    assert!(
+        body(f.get(key, cookie), 200)["public_key"]
+            .as_str()
+            .is_some_and(|s| s.len() == 87)
+    );
+    assert_eq!(
+        f.http
+            .get(format!("{}{key}", f.address))
+            .header("Cookie", cookie)
+            .header("Origin", "https://elsewhere.example")
+            .call()
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        f.post("/api/push/subscribe", sub.clone(), cookie).status(),
+        409
+    );
+    assert_eq!(
+        f.post("/api/alarms/watch", json!({"enabled":true}), cookie)
+            .status(),
+        200
+    );
+    let held = recorder
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap()
+        .unwrap();
+    sub["endpoint"] = json!("https://127.0.0.1/private");
+    assert_eq!(
+        f.post("/api/push/subscribe", sub.clone(), cookie).status(),
+        400
+    );
+    sub["endpoint"] = json!(endpoint);
+    assert_eq!(
+        f.post("/api/push/subscribe", sub.clone(), cookie).status(),
+        204
+    );
+    assert_eq!(status(cookie), true);
+    assert_eq!(
+        f.post(
+            "/api/push/unsubscribe",
+            json!({"endpoint":endpoint}),
+            cookie
+        )
+        .status(),
+        204
+    );
+    assert_eq!(status(cookie), false);
+    assert_eq!(f.post("/api/push/subscribe", sub, cookie).status(), 204);
+    assert_eq!(
+        f.post("/api/alarms/watch", json!({"enabled":false}), cookie)
+            .status(),
+        200
+    );
+    assert_eq!(status(cookie), false);
+    held.respond(tiny_http::Response::empty(403)).unwrap();
+}
+
+#[test]
 fn talk_endpoints_report_idle_and_reject_unknown_or_unsupported_channels() {
     let f = Fixture::new();
     let login = f.bootstrap();
@@ -1370,6 +1482,17 @@ fn serves_public_html_react_bundle_manifest_and_icon() {
         assert!(!asset.body_mut().read_to_string().unwrap().is_empty());
     }
     let manifest = f.get("/manifest.webmanifest", "");
+    let mut sw = f.get("/sw.js", "");
+    assert_eq!(
+        sw.headers()["content-type"],
+        "application/javascript; charset=utf-8"
+    );
+    assert!(
+        sw.body_mut()
+            .read_to_string()
+            .unwrap()
+            .contains("notificationclick")
+    );
     assert_eq!(
         manifest.headers()["content-type"],
         "application/manifest+json"

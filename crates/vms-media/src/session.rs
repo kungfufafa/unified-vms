@@ -398,6 +398,10 @@ fn play(
     };
     let started = Instant::now();
     let mut last_frame: Option<Instant> = None;
+    let frame_interval = match source {
+        MediaSource::Rtsp { .. } => cfg.max_fps.map(|fps| Duration::from_secs(1) / fps.max(1)),
+        _ => None,
+    };
     let mut window = (Instant::now(), 0u32);
     let mut held = false;
     let mut rate = 100u64;
@@ -484,10 +488,15 @@ fn play(
         }
         match sink.try_pull_sample(gst::ClockTime::from_mseconds(50)) {
             Some(sample) => {
+                let now = Instant::now();
+                if frame_interval.is_some_and(|interval| {
+                    last_frame.is_some_and(|previous| now.duration_since(previous) < interval)
+                }) {
+                    continue;
+                }
                 let Some(frame) = to_frame(&sample) else {
                     continue;
                 };
-                let now = Instant::now();
                 {
                     let mut st = shared.stats.lock();
                     st.frames += 1;
@@ -578,7 +587,11 @@ fn build_pipeline(
     pipeline
         .add_many([&convert, &scale, sink.upcast_ref()])
         .map_err(|e| e.to_string())?;
-    if matches!(source, MediaSource::GatewayMjpeg { .. }) {
+    // RTSP decoders can omit buffer durations; on older GStreamer videorate aborts on them.
+    if matches!(
+        source,
+        MediaSource::GatewayMjpeg { .. } | MediaSource::Rtsp { .. }
+    ) {
         convert.link(&scale).map_err(|e| e.to_string())?;
     } else {
         let rate = make("videorate")?;
@@ -865,6 +878,27 @@ mod tests {
         assert_eq!(f.data.len(), (f.width * f.height * 4) as usize);
         assert!(s.stats().frames > 0);
         s.stop();
+    }
+
+    #[test]
+    fn rtsp_does_not_send_frames_with_unknown_duration_through_videorate() {
+        crate::init().unwrap();
+        let (pipeline, _) = build_pipeline(
+            &MediaSource::Rtsp {
+                uri: "rtsp://127.0.0.1:1/live".into(),
+                username: None,
+                password: None,
+                prefer_tcp: true,
+            },
+            &LiveConfig::default(),
+            &RtspGuard::new(),
+        )
+        .unwrap();
+        assert!(!pipeline.children().iter().any(|element| {
+            element
+                .factory()
+                .is_some_and(|factory| factory.name() == "videorate")
+        }));
     }
 
     #[test]
