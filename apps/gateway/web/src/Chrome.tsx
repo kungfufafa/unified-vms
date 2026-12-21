@@ -12,10 +12,12 @@ export const brandDescriptions: Record<Brand, string> = {
   ezviz: 'Wi-Fi cameras on local network',
   imou: 'Wi-Fi cameras · serial or QR',
   generic_rtsp: 'Any camera with an RTSP stream',
+  onvif: 'ONVIF Profile S/G cameras and recorders',
 };
 export const nativeBrands = ['hikvision', 'dahua', 'ezviz', 'imou'] as const;
 export function BrandMark({ brand }: { brand: Brand }) {
   if (brand === 'generic_rtsp') return <strong>RTSP</strong>;
+  if (brand === 'onvif') return <strong>ONVIF</strong>;
   return <span className={`brand-mark brand-${brand}`}>
     <img className="dark-mark" src={`/brand/${brand}-dark.${brand === 'ezviz' ? 'png' : 'svg'}`} alt={brand} />
     <img className="light-mark" src={`/brand/${brand}-light.${brand === 'ezviz' ? 'png' : 'svg'}`} alt={brand} />

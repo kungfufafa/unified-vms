@@ -15,14 +15,16 @@ pub enum Vendor {
     EzvizCloud,
     /// Manually configured RTSP source; fallback when vendor discovery fails (PRD §4.4).
     GenericRtsp,
+    Onvif,
 }
 
 impl Vendor {
-    pub const ALL: [Vendor; 8] = [
+    pub const ALL: [Vendor; 9] = [
         Self::Dahua,
         Self::Hikvision,
         Self::Ezviz,
         Self::GenericRtsp,
+        Self::Onvif,
         Self::HikConnect,
         Self::DahuaEasy4ip,
         Self::Imou,
@@ -52,6 +54,7 @@ impl Vendor {
             Self::DahuaEasy4ip => "dahua_easy4ip",
             Self::Imou => "imou",
             Self::GenericRtsp => "generic_rtsp",
+            Self::Onvif => "onvif",
         }
     }
 
@@ -65,6 +68,7 @@ impl Vendor {
             Self::DahuaEasy4ip => "Dahua P2P",
             Self::Imou => "Imou",
             Self::GenericRtsp => "Generic RTSP",
+            Self::Onvif => "ONVIF",
         }
     }
 
@@ -349,6 +353,8 @@ pub struct Channel {
     pub device_id: DeviceId,
     /// Vendor channel number (1-based for Dahua/Hikvision).
     pub index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onvif_source_token: Option<String>,
     /// Friendly operator-facing label, e.g. "Parkiran".
     pub name: String,
     pub area_id: Option<AreaId>,
@@ -365,6 +371,7 @@ impl Channel {
             id: ChannelId::new(),
             device_id,
             index,
+            onvif_source_token: None,
             name: name.into().trim().to_string(),
             area_id: None,
             sort_order: i64::from(index),

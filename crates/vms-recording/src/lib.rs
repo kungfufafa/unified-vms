@@ -19,7 +19,9 @@ use gstreamer as gst;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use vms_domain::{DeviceProblem, FailureKind, VmsError, VmsResult};
-use vms_media::{Denied, MediaSource, Refused, RtspAttempt, classify_error, configure_rtspsrc};
+use vms_media::{
+    Denied, MediaSource, Refused, RtspAttempt, classify_error, configure_rtsp_playback,
+};
 
 /// How long the sign-in pre-check of an export may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -85,22 +87,17 @@ pub fn export_clip(
     cancel: &AtomicBool,
     meta: &ExportMetadata,
 ) -> VmsResult<ExportOutput> {
-    let MediaSource::Rtsp {
-        uri,
-        username,
-        password,
-        prefer_tcp,
-    } = source
-    else {
+    let Some(source_rtsp) = source.rtsp() else {
         return Err(VmsError::Validation(
             "export requires an RTSP playback source".into(),
         ));
     };
     let rtsp = Rtsp {
-        uri,
-        user: username.as_deref(),
-        pass: password.as_ref().map(|p| p.expose()),
-        tcp: *prefer_tcp,
+        uri: source_rtsp.uri,
+        user: source_rtsp.username.map(String::as_str),
+        pass: source_rtsp.password.map(|p| p.expose()),
+        tcp: source_rtsp.prefer_tcp,
+        onvif_range: source_rtsp.onvif_range,
     };
     if let Some(dir) = output.parent() {
         std::fs::create_dir_all(dir).map_err(|e| io_err("create export directory", e))?;
@@ -150,6 +147,7 @@ struct Rtsp<'a> {
     user: Option<&'a str>,
     pass: Option<&'a str>,
     tcp: bool,
+    onvif_range: Option<vms_domain::TimeRange>,
 }
 
 fn remux(
@@ -162,7 +160,15 @@ fn remux(
     let pipeline = gst::Pipeline::new();
     let src = make("rtspsrc")?;
     src.set_property("location", rtsp.uri);
-    configure_rtspsrc(&src, rtsp.user, rtsp.pass, rtsp.tcp, 500, attempt.guard());
+    configure_rtsp_playback(
+        &src,
+        rtsp.user,
+        rtsp.pass,
+        rtsp.tcp,
+        500,
+        attempt.guard(),
+        rtsp.onvif_range,
+    );
     let mux = make("mp4mux")?;
     let sink = make("filesink")?;
     sink.set_property("location", out.to_string_lossy().as_ref());

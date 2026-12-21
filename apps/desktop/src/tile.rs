@@ -140,15 +140,7 @@ pub fn store_failed(lookup: &Lookup) -> bool {
 }
 
 pub fn media_source(d: StreamDescriptor) -> MediaSource {
-    if d.uri.starts_with("https://") {
-        return MediaSource::Uri(d.uri);
-    }
-    MediaSource::Rtsp {
-        uri: d.uri,
-        username: d.username,
-        password: d.password,
-        prefer_tcp: d.prefer_tcp,
-    }
+    vms_application::media_source(d)
 }
 
 pub(crate) fn to_render_image(f: &Frame) -> Option<Arc<RenderImage>> {

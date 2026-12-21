@@ -33,11 +33,12 @@ use std::sync::{Arc, Once};
 
 use gstreamer as gst;
 use gstreamer::glib;
+use gstreamer::glib::translate::ToGlibPtr;
 use gstreamer::prelude::*;
 use gstreamer_rtsp::rtsp_message::RTSPMessage;
-use gstreamer_rtsp::{RTSPAuthMethod, ffi as rtsp_ffi};
+use gstreamer_rtsp::{RTSPAuthMethod, RTSPHeaderField, ffi as rtsp_ffi};
 use parking_lot::Mutex;
-use vms_domain::DeviceProblem;
+use vms_domain::{DeviceProblem, TimeRange};
 
 /// Why a video session may not sign in to a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -180,7 +181,7 @@ impl RtspGuard {
 
     /// Connects the guard to `src`'s `before-send` and `on-sdp` signals. Without them
     /// (GStreamer before 1.14) it logs once and leaves rtspsrc as it is.
-    pub(crate) fn install(&self, src: &gst::Element) {
+    pub(crate) fn install_with_range(&self, src: &gst::Element, onvif_range: Option<TimeRange>) {
         let ty = src.type_();
         let has = |name: &str| glib::subclass::SignalId::lookup(name, ty).is_some();
         if !has("before-send") || !has("on-sdp") {
@@ -194,10 +195,8 @@ impl RtspGuard {
         }
         let state = Arc::clone(&self.0);
         src.connect("before-send", false, move |args| {
-            let request = args
-                .get(1)
-                .and_then(|v| v.get::<&RTSPMessage>().ok())
-                .and_then(inspect);
+            let msg = args.get(1).and_then(|v| v.get::<&RTSPMessage>().ok());
+            let request = msg.and_then(inspect);
             let allow = match request {
                 Some((method, auth)) => {
                     let mut state = state.lock();
@@ -218,6 +217,12 @@ impl RtspGuard {
                 // Not a request (or unreadable): nothing to guard.
                 None => true,
             };
+            if allow
+                && matches!(request, Some((rtsp_ffi::GST_RTSP_PLAY, _)))
+                && let (Some(msg), Some(range)) = (msg, onvif_range)
+            {
+                onvif_play_headers(msg, range);
+            }
             Some(allow.to_value())
         });
         let state = Arc::clone(&self.0);
@@ -226,6 +231,21 @@ impl RtspGuard {
             None
         });
     }
+}
+
+fn onvif_play_headers(msg: &RTSPMessage, range: TimeRange) {
+    let start = range.start.format("%Y%m%dT%H%M%S%.3fZ");
+    let end = range.end.format("%Y%m%dT%H%M%S%.3fZ");
+    // SAFETY: the before-send signal lends a mutable RTSP request for header changes.
+    unsafe {
+        rtsp_ffi::gst_rtsp_message_remove_header(
+            msg.to_glib_none().0,
+            rtsp_ffi::GST_RTSP_HDR_RANGE,
+            -1,
+        );
+    }
+    msg.add_header(RTSPHeaderField::Range, &format!("clock={start}-{end}"));
+    msg.add_header(RTSPHeaderField::Require, "onvif-replay");
 }
 
 /// The method of a request and what its Authorization header holds; None for a message that

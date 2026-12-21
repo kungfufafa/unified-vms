@@ -453,7 +453,7 @@ pub fn brand_logo(vendor: Vendor, size: BrandLogoSize) -> Option<Img> {
         (Vendor::Dahua | Vendor::DahuaEasy4ip, BrandLogoSize::Compact) => (58., 18.),
         (Vendor::Ezviz | Vendor::EzvizCloud, BrandLogoSize::Compact) => (59., 18.),
         (Vendor::Imou, BrandLogoSize::Compact) => (52., 13.),
-        (Vendor::GenericRtsp, _) => return None,
+        (Vendor::GenericRtsp | Vendor::Onvif, _) => return None,
     };
     Some(
         img(path)

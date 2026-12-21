@@ -13,11 +13,13 @@ use crate::organize::grid_for;
 use crate::root::DeviceHealth;
 
 /// Brands the wizard offers, with concise captions (welcome card and Brand step).
-pub const BRANDS: [(Vendor, &str); 4] = [
+pub const BRANDS: [(Vendor, &str); 6] = [
     (Vendor::Hikvision, "NVRs, DVRs & IP cameras · HiLook"),
     (Vendor::Dahua, "NVRs, XVRs & IP cameras"),
     (Vendor::Ezviz, "Wi-Fi cameras on local network"),
     (Vendor::Imou, "Wi-Fi cameras · serial or QR"),
+    (Vendor::Onvif, "Profile S / G cameras and recorders"),
+    (Vendor::GenericRtsp, "Camera with an RTSP stream URL"),
 ];
 
 /// The username every EZVIZ camera uses for local video.
@@ -27,10 +29,39 @@ pub const WEB_PORT: u16 = 80;
 pub const HTTPS_PORT: u16 = 443;
 pub const VIDEO_PORT: u16 = 554;
 
-/// The hint under "Use HTTPS". The app checks device certificates against the public
-/// certificate authorities built into it, never the operating system's certificate store.
-pub const HTTPS_HINT: &str = "Only for devices with a certificate from a public certificate \
-                              authority. Most devices don't have one";
+pub const HTTPS_HINT: &str =
+    "Compare the device's SHA-256 certificate fingerprint before trusting it";
+
+pub fn parse_rtsp_url(input: &str) -> VmsResult<(String, u16, String)> {
+    let invalid =
+        || VmsError::Validation("Enter an RTSP URL, for example rtsp://camera:554/live".into());
+    let url = url::Url::parse(input.trim()).map_err(|_| invalid())?;
+    if url.scheme() != "rtsp" || url.fragment().is_some() {
+        return Err(invalid());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(VmsError::Validation(
+            "Remove credentials from the URL and use the username and password fields".into(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(invalid)?
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    vms_domain::validate_host(&host)?;
+    let port = url.port().unwrap_or(VIDEO_PORT);
+    if port == 0 {
+        return Err(invalid());
+    }
+    let path = if url.path().is_empty() {
+        format!("/{}", &url[url::Position::BeforePath..])
+    } else {
+        url[url::Position::BeforePath..].to_owned()
+    };
+    vms_domain::validate_rtsp_path(&path)?;
+    Ok((host, port, path))
+}
 
 /// Web ports people copy from SDK tools (Hikvision 8000, Dahua 37777 and 37778).
 const SDK_PORTS: [u16; 3] = [8000, 37777, 37778];
@@ -187,6 +218,7 @@ pub fn already_added_text(name: &str) -> String {
 pub struct Snapshot {
     pub draft: Device,
     pub credential: Option<DeviceCredential>,
+    pub rtsp_path: Option<String>,
 }
 
 /// A passed test: the values tested and what the device answered. Save uses only these.
@@ -321,7 +353,7 @@ pub fn lockout_line(vendor: Vendor) -> &'static str {
         Vendor::HikConnect | Vendor::EzvizCloud => {
             "Check the access token and its device permissions."
         }
-        Vendor::Hikvision | Vendor::GenericRtsp => {
+        Vendor::Hikvision | Vendor::GenericRtsp | Vendor::Onvif => {
             "If you're sure the password is right, this computer may be locked out. Wait 30 \
              minutes."
         }
@@ -894,12 +926,21 @@ pub fn connect_copy(vendor: Vendor) -> ConnectCopy {
             footnote: None,
         },
         Vendor::GenericRtsp => ConnectCopy {
-            title: "Connect to a device",
+            title: "Connect an RTSP camera",
             help: None,
-            placeholder: "192.168.1.64",
+            placeholder: "rtsp://192.168.1.64:554/live",
             address_hint: None,
             password_label: "Password",
-            password_hint: "The device's password",
+            password_hint: "Leave username and password empty for a public stream",
+            footnote: None,
+        },
+        Vendor::Onvif => ConnectCopy {
+            title: "Connect an ONVIF device",
+            help: Some("Enable ONVIF on the device, then enter its address and ONVIF account."),
+            placeholder: "192.168.1.64",
+            address_hint: None,
+            password_label: "ONVIF password",
+            password_hint: "Use the account configured for ONVIF on the device",
             footnote: None,
         },
     }
@@ -1552,13 +1593,24 @@ mod tests {
 
     #[test]
     fn https_copy_names_the_certificates_the_app_accepts() {
-        // The app checks certificates against the public authorities built into it, not the
-        // operating system's store, so "this computer trusts" would send people with a
-        // company certificate down the wrong path.
-        assert!(HTTPS_HINT.contains("public certificate authority"));
+        assert!(HTTPS_HINT.contains("SHA-256 certificate fingerprint"));
         assert!(!HTTPS_HINT.contains("this computer"));
         assert!(!HTTPS_HINT.ends_with('.'));
         assert!(!HTTPS_HINT.contains("  "));
+    }
+
+    #[test]
+    fn rtsp_url_preserves_path_and_query_but_disallows_credentials() {
+        assert_eq!(
+            parse_rtsp_url("rtsp://[::1]:8554/live%20one?stream=2").unwrap(),
+            ("::1".to_owned(), 8554, "/live%20one?stream=2".to_owned())
+        );
+        assert_eq!(
+            parse_rtsp_url("rtsp://camera").unwrap(),
+            ("camera".to_owned(), 554, "/".to_owned())
+        );
+        assert!(parse_rtsp_url("rtsp://user:password@camera/live").is_err());
+        assert!(parse_rtsp_url("https://camera/live").is_err());
     }
 
     fn device(vendor: Vendor, host: &str) -> Device {
@@ -1784,6 +1836,7 @@ mod tests {
         let tested = Snapshot {
             draft: draft.clone(),
             credential: Some(DeviceCredential::new("admin", "a")),
+            rtsp_path: None,
         };
         assert_eq!(tested.clone(), tested);
         let mut other = tested.clone();
