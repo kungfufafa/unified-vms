@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use tracing_subscriber::prelude::*;
 use unified_vms_gateway::Gateway;
 use vms_application::AppService;
 use vms_storage::Database;
@@ -51,8 +52,13 @@ fn main() -> Result<(), StartupError> {
         _ => return Err("--tls-cert and --tls-key must be supplied together".into()),
     };
     secure_cookies |= tls.is_some();
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+    let diagnostics = vms_diagnostics::Journal::default();
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_filter(tracing_subscriber::EnvFilter::from_default_env()),
+        )
+        .with(diagnostics.layer())
         .init();
     vms_media::init()?;
     let db = Database::open(data_dir.join("vms.sqlite3"))?;
@@ -65,9 +71,9 @@ fn main() -> Result<(), StartupError> {
         Some(config) => (tiny_http::Server::https(&listen, config)?, "https"),
         None => (tiny_http::Server::http(&listen)?, "http"),
     };
-    tracing::info!(address = %server.server_addr(), scheme, "gateway listening");
+    tracing::info!(name: "gateway.started", address = %server.server_addr(), scheme, "gateway listening");
     Gateway::new(
-        AppService::new(db, secrets.clone()),
+        AppService::new(db, secrets.clone()).with_diagnostics(diagnostics),
         secure_cookies,
         &data_dir,
         secrets.as_ref(),
