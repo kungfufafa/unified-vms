@@ -171,8 +171,16 @@ fn validate_json_path(path: &Path) -> Result<()> {
     let check = || -> Result<()> {
         let mut destination = path.to_path_buf();
         loop {
-            match OpenOptions::new().write(true).open(&destination) {
-                Ok(_) => return Ok(()),
+            match fs::metadata(&destination) {
+                Ok(metadata) => {
+                    if metadata.is_dir() {
+                        bail!("expected a file path, not a directory");
+                    }
+                    if metadata.is_file() {
+                        OpenOptions::new().write(true).open(&destination)?;
+                    }
+                    return Ok(());
+                }
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
@@ -282,6 +290,26 @@ mod tests {
     #[test]
     fn json_preflight_accepts_dev_null() {
         validate_json_path(Path::new("/dev/null")).expect("writable device");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_preflight_accepts_fifo_without_waiting_for_a_reader() {
+        let dir = tempfile::tempdir().expect("temporary output directory");
+        let fifo = dir.path().join("report.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("run mkfifo")
+                .success()
+        );
+        let (send, receive) = std::sync::mpsc::channel();
+        let _check = std::thread::spawn(move || send.send(validate_json_path(&fifo)));
+        receive
+            .recv_timeout(Duration::from_secs(5))
+            .expect("preflight must not wait for a FIFO reader")
+            .expect("valid FIFO destination");
     }
 
     #[cfg(unix)]
