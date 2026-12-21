@@ -677,7 +677,6 @@ fn recordings(ctx: &DeviceContext, svc: &Services, channel: &Channel) -> VmsResu
     let arg = format!("<m:SearchToken>{}</m:SearchToken>", xml::escape(token));
     let collected = (|| {
         let mut matches = Vec::new();
-        let mut unmatched = Vec::new();
         for _ in 0..12 {
             let body = soap.request(endpoint, SEARCH, "GetRecordingSearchResults",
                 &format!("{arg}<m:MinResults>1</m:MinResults><m:MaxResults>64</m:MaxResults><m:WaitTime>PT1S</m:WaitTime>"))?;
@@ -685,6 +684,9 @@ fn recordings(ctx: &DeviceContext, svc: &Services, channel: &Channel) -> VmsResu
             let list = descendant(doc.root(), "ResultList")
                 .ok_or_else(|| protocol("missing recording results"))?;
             for n in children(list, "RecordingInformation") {
+                if descendant(n, "Source").and_then(|s| value(s, "SourceId")) != Some(source) {
+                    continue;
+                }
                 let Some(token) = value(n, "RecordingToken") else {
                     continue;
                 };
@@ -696,20 +698,12 @@ fn recordings(ctx: &DeviceContext, svc: &Services, channel: &Channel) -> VmsResu
                 let range = time("EarliestRecording")
                     .zip(time("LatestRecording"))
                     .and_then(|(start, end)| TimeRange::new(start, end).ok());
-                let rec = Recording {
+                matches.push(Recording {
                     token: token.to_owned(),
                     range,
-                };
-                if descendant(n, "Source").and_then(|s| value(s, "SourceId")) == Some(source) {
-                    matches.push(rec);
-                } else {
-                    unmatched.push(rec);
-                }
+                });
             }
             if value(list, "SearchState") == Some("Completed") {
-                if matches.is_empty() && cams.len() == 1 && unmatched.len() == 1 {
-                    return Ok(unmatched);
-                }
                 return Ok(matches);
             }
         }
@@ -761,11 +755,15 @@ mod tests {
     #[test]
     fn uses_discovered_onvif_media_ptz_events_and_recording_endpoints() {
         use crate::test_support::{FakeDevice, Reply};
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        let mock = FakeDevice::http(|req| {
-            assert_eq!(req.method, "POST");
-            let action = req.header("content-type").unwrap();
-            let (path, response) = [
+        let replaced_source = Arc::new(AtomicBool::new(false));
+        let mock = FakeDevice::http({
+            let replaced_source = replaced_source.clone();
+            move |req| {
+                assert_eq!(req.method, "POST");
+                let action = req.header("content-type").unwrap();
+                let (path, response) = [
                 ("GetDeviceInformation", "/onvif/device_service", "<GetDeviceInformationResponse><Model>Test camera</Model></GetDeviceInformationResponse>"),
                 ("GetCapabilities", "/onvif/device_service", "<Capabilities><Media><XAddr>/media</XAddr></Media><PTZ><XAddr>/ptz</XAddr></PTZ><Events><XAddr>/events</XAddr></Events></Capabilities>"),
                 ("GetServices", "/onvif/device_service", "<GetServicesResponse><Service><Namespace>http://www.onvif.org/ver10/search/wsdl</Namespace><XAddr>/search</XAddr></Service><Service><Namespace>http://www.onvif.org/ver10/replay/wsdl</Namespace><XAddr>/replay</XAddr></Service></GetServicesResponse>"),
@@ -785,8 +783,15 @@ mod tests {
             .into_iter()
             .find_map(|(op, path, response)| action.ends_with(&format!("/{op}\"")).then_some((path, response)))
             .expect("known ONVIF operation");
-            assert_eq!(req.target, path);
-            Reply::ok(&format!("<Envelope><Body>{response}</Body></Envelope>"))
+                assert_eq!(req.target, path);
+                let envelope = format!("<Envelope><Body>{response}</Body></Envelope>");
+                let envelope = if replaced_source.load(Ordering::Relaxed) {
+                    envelope.replace("<SourceId>video</SourceId>", "<SourceId>retired</SourceId>")
+                } else {
+                    envelope
+                };
+                Reply::ok(&envelope)
+            }
         });
         let mut device = Device::new(SiteId::new(), "Camera", Vendor::Onvif, "127.0.0.1");
         device.http_port = mock.port;
@@ -835,5 +840,16 @@ mod tests {
         assert_eq!(replay.uri, "rtsp://127.0.0.1:8554/replay");
         assert_eq!(replay.range, Some(range));
         assert!(replay.onvif_replay);
+        replaced_source.store(true, Ordering::Relaxed);
+        assert!(
+            OnvifAdapter
+                .search_recordings(&ctx, &channel, range)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            OnvifAdapter.playback_stream(&ctx, &channel, range),
+            Err(VmsError::RecordingGap { .. }),
+        ));
     }
 }
