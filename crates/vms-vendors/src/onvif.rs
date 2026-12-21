@@ -1104,6 +1104,43 @@ mod tests {
     }
 
     #[test]
+    fn availability_keeps_video_gaps_and_recording_token_boundaries() {
+        let base: DateTime<Utc> = "2025-01-02T03:10:00Z".parse().unwrap();
+        let at = |seconds| base + chrono::Duration::seconds(seconds);
+        let interval = |start, end| TimeRange::new(at(start), at(end)).unwrap();
+        let recordings = [
+            Recording {
+                token: "first".into(),
+                tracks: vec!["video".into()],
+            },
+            Recording {
+                token: "second".into(),
+                tracks: vec!["video".into()],
+            },
+        ];
+        let event = |token: &str, track: &str, seconds, present| {
+            (token.to_owned(), track.to_owned(), at(seconds), present)
+        };
+        let events = vec![
+            event("first", "video", 0, true),
+            event("first", "video", 10, false),
+            event("first", "audio", 10, true),
+            event("first", "video", 20, true),
+            event("first", "video", 30, false),
+            event("second", "video", 30, true),
+            event("second", "video", 40, false),
+        ];
+        assert_eq!(
+            track_segments(&recordings, events, interval(0, 40)),
+            [
+                ("first".into(), interval(0, 10)),
+                ("first".into(), interval(20, 30)),
+                ("second".into(), interval(30, 40)),
+            ]
+        );
+    }
+
+    #[test]
     fn advertised_services_cannot_change_origin() {
         let url = service_url(
             "https://camera:8443/onvif/device_service",
