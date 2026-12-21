@@ -890,6 +890,32 @@ fn alarm_history_scopes_filters_pages_and_audits_acknowledgments() {
         1
     );
     db.verify_audit_chain().unwrap();
+    let latest = &first["events"][0];
+    let acknowledged = body(
+        f.post(
+            "/api/alarms/acknowledge",
+            json!({"id":latest["id"]}),
+            operator,
+        ),
+        200,
+    );
+    record(vms_domain::AlarmKind::Motion, 150);
+    let repeated = body(
+        f.post("/api/alarms/history", json!({"filter":filter}), operator),
+        200,
+    );
+    assert_eq!(repeated["events"].as_array().unwrap().len(), 1);
+    assert_ne!(repeated["events"][0]["id"], acknowledged["id"]);
+    assert_eq!(
+        repeated["events"][0]["first_at"],
+        json!(at + chrono::Duration::seconds(150))
+    );
+    assert_eq!(
+        db.alarm(&vms_domain::AlarmId::parse(acknowledged["id"].as_str().unwrap()).unwrap())
+            .unwrap()
+            .last_at,
+        at + chrono::Duration::seconds(120)
+    );
     assert_eq!(
         f.put(
             "/api/alarms/notification-rules",

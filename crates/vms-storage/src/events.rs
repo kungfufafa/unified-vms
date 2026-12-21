@@ -74,7 +74,7 @@ impl Database {
                 .conn()
                 .query_row(
                     "SELECT id FROM events WHERE channel_id = ?1 AND kind = ?2
-                 AND last_at >= ?3 AND site_id = ?4 ORDER BY last_at DESC LIMIT 1",
+                 AND last_at >= ?3 AND site_id = ?4 AND ack_at IS NULL ORDER BY last_at DESC LIMIT 1",
                     params![
                         channel.id.as_str(),
                         kind.as_str(),
