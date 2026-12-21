@@ -340,6 +340,11 @@ pub fn measure(
             .context("current process unavailable in resource sampler")?;
         Ok((f64::from(process.cpu_usage()), process.memory()))
     };
+    let _ = refresh(&mut system)?;
+    // On Windows the first eligible refresh computes usage against zeroed counters.
+    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+    let _ = refresh(&mut system)?;
+
     let sampling = Duration::from_millis(250).max(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
     let start = Instant::now() + Duration::from_millis(10);
     let end = start + duration;
@@ -350,7 +355,6 @@ pub fn measure(
             .window = Some((start, end));
     }
     std::thread::sleep(start.saturating_duration_since(Instant::now()));
-    let _ = refresh(&mut system)?;
     let mut sample_at = (start + sampling).min(end);
     let mut cpu = Vec::new();
     let mut rss = Vec::new();
