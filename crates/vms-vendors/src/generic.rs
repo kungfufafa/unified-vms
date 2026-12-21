@@ -21,23 +21,19 @@ impl VendorAdapter for GenericRtspAdapter {
         let mut live = probe::LiveCheck::skipped();
         let checked = if let Some(main) = main {
             let check = ctx.rtsp_session().describe(main)?;
-            if !check.has_video {
-                return Err(VmsError::device(
-                    DeviceProblem::StreamNotFound,
-                    format!("no video track at {}", redact_text(main)),
-                ));
-            }
+            require_video(main, &check)?;
             live.main_answered(ctx, main, check);
             channel = ProbedChannel::new(1, &ctx.device.name).with_live_path(main);
             if let Some(sub) = sub {
                 if sub != main {
-                    ctx.rtsp_session().describe(sub).map_err(|err| match err {
+                    let check = ctx.rtsp_session().describe(sub).map_err(|err| match err {
                         VmsError::AuthenticationFailed => VmsError::device(
                             DeviceProblem::StreamNotFound,
                             format!("no sub stream at {} for this account", redact_text(sub)),
                         ),
                         err => err,
                     })?;
+                    require_video(sub, &check)?;
                 }
                 live.sub_verified = true;
                 channel = channel.with_sub_path(sub);
@@ -120,6 +116,17 @@ impl VendorAdapter for GenericRtspAdapter {
     }
 }
 
+fn require_video(path: &str, check: &rtsp::RtspCheck) -> VmsResult<()> {
+    if check.has_video {
+        Ok(())
+    } else {
+        Err(VmsError::device(
+            DeviceProblem::StreamNotFound,
+            format!("no video track at {}", redact_text(path)),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +184,21 @@ mod tests {
         let err = probe_camera(camera.port, None, None).unwrap_err();
         assert_eq!(err.device_problem(), DeviceProblem::StreamNotFound);
         assert!(err.to_string().contains("no video track at /main"));
+    }
+
+    #[test]
+    fn an_audio_only_sub_path_is_not_verified_as_video() {
+        let camera = FakeDevice::rtsp(|req| {
+            if req.method == "OPTIONS" {
+                Reply::ok("")
+            } else if req.target.ends_with("/audio") {
+                Reply::ok("v=0\r\nm=audio 0 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\n")
+            } else {
+                Reply::ok(SDP)
+            }
+        });
+        let err = probe_camera(camera.port, None, Some("/audio")).unwrap_err();
+        assert_eq!(err.device_problem(), DeviceProblem::StreamNotFound);
+        assert!(err.to_string().contains("no video track at /audio"));
     }
 }
