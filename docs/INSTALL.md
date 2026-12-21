@@ -8,6 +8,8 @@
 
 `SHA256SUMS.txt` lists the checksum of every download.
 
+For the optional browser and phone gateway, see [Remote access](REMOTE_ACCESS.md).
+
 ## Updates
 
 Unified VMS checks GitHub Releases in the background a few seconds after startup (staying silent when the computer is offline). You can also check manually at any time by clicking the version in the bottom-right status bar, or click **Update** in the top bar when a new version is found.
