@@ -7410,6 +7410,7 @@ dependencies = [
  "unified-vms-gateway",
  "ureq",
  "vms-application",
+ "vms-diagnostics",
  "vms-domain",
  "vms-media",
  "vms-security",
@@ -7439,6 +7440,7 @@ dependencies = [
  "ureq",
  "uuid",
  "vms-application",
+ "vms-diagnostics",
  "vms-domain",
  "vms-media",
  "vms-security",
@@ -7653,6 +7655,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tracing",
+ "vms-diagnostics",
  "vms-domain",
  "vms-media",
  "vms-recording",
@@ -7665,6 +7668,15 @@ dependencies = [
 [[package]]
 name = "vms-diagnostics"
 version = "0.1.7"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+ "vms-domain",
+]
 
 [[package]]
 name = "vms-domain"

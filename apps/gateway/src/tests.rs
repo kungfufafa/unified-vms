@@ -17,6 +17,84 @@ use super::*;
 const ACCOUNT: &str = "Admin-Password1";
 
 #[test]
+fn diagnostics_download_is_authorized_audited_and_sanitized() {
+    use tracing_subscriber::prelude::*;
+    use vms_security::DeviceCredential;
+
+    let journal = vms_diagnostics::Journal::default();
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(journal.layer()), || {
+        tracing::warn!(
+            token = "trace-token",
+            "rtsp://trace-user:trace-password@host/private-path /home/trace-home"
+        );
+    });
+    let f = Fixture::with_diagnostics(&MemorySecretStore::default(), journal);
+    let owner = f.bootstrap();
+    let cookie = session(&owner).to_owned();
+    let admin = cookie.as_str();
+    f.app.login("admin", ACCOUNT).unwrap();
+    let site = Site::new("private-site", "UTC").unwrap();
+    f.app.save_site(&site).unwrap();
+    let mut device = Device::new(site.id, "private-device", Vendor::Hikvision, "private-host");
+    device.model = Some("private-model".into());
+    device.firmware = Some("private-firmware".into());
+    device.serial = Some("private-serial".into());
+    let credential = DeviceCredential::new("private-user", "private-password");
+    f.app.save_device(&mut device, Some(&credential)).unwrap();
+
+    let operator = json!({ "username":"operator", "display_name":"Operator", "password":ACCOUNT, "role":"operator", "grants":[] });
+    assert_eq!(f.post("/api/users", operator, admin).status(), 201);
+    let login = f.login("operator", ACCOUNT);
+    let op = session(&login).to_owned();
+    assert_eq!(body(login, 200)["permissions"]["export_diagnostics"], false);
+    assert_eq!(body(owner, 201)["permissions"]["export_diagnostics"], true);
+
+    let path = "/api/diagnostics/export";
+    assert_eq!(f.post(path, Value::Null, "").status(), 401);
+    assert_eq!(f.post(path, Value::Null, &op).status(), 403);
+    assert_eq!(
+        f.http
+            .post(format!("{}{path}", f.address))
+            .header("Cookie", admin)
+            .header("Origin", "https://example.invalid")
+            .send_empty()
+            .unwrap()
+            .status(),
+        403
+    );
+    let mut result = f.post(path, Value::Null, admin);
+    assert_eq!(result.status(), 200);
+    assert_eq!(result.headers()["Content-Type"], "application/json");
+    assert_eq!(result.headers()["Cache-Control"], "no-store");
+    assert_eq!(
+        result.headers()["Content-Disposition"],
+        "attachment; filename=\"unified-vms-diagnostics.json\""
+    );
+    let text = result.body_mut().read_to_string().unwrap();
+    assert!(!text.contains("trace-"));
+    assert!(!text.contains("private-"));
+    assert!(!text.contains(ACCOUNT));
+    assert!(!text.contains(device.credential_ref.unwrap().as_str()));
+    let bundle: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(bundle["system"]["service"], "gateway");
+    assert_eq!(
+        bundle["devices"],
+        json!([{ "vendor": "hikvision", "kind": "unknown", "count": 1 }])
+    );
+    assert_eq!(bundle["logs"][0]["level"], "WARN");
+    let audit = body(f.get("/api/audit", admin), 200);
+    let events: Vec<_> = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["action"] == "diagnostics.export")
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["outcome"], "success");
+    assert_eq!(events[0]["detail"], "");
+}
+
+#[test]
 fn parity_audit_filters_csv_and_verification_require_view_audit() {
     let f = Fixture::new();
     let owner = f.bootstrap();
@@ -169,17 +247,37 @@ impl Fixture {
     }
 
     fn with_push_secrets(secrets: &dyn vms_security::SecretStore) -> Self {
-        Self::with_telemetry(secrets, None)
+        Self::with_diagnostics(secrets, vms_diagnostics::Journal::default())
     }
 
     fn with_telemetry(
         secrets: &dyn vms_security::SecretStore,
         browser_telemetry: Option<telemetry::BrowserConfig>,
     ) -> Self {
+        Self::with_config(
+            secrets,
+            vms_diagnostics::Journal::default(),
+            browser_telemetry,
+        )
+    }
+
+    fn with_diagnostics(
+        secrets: &dyn vms_security::SecretStore,
+        journal: vms_diagnostics::Journal,
+    ) -> Self {
+        Self::with_config(secrets, journal, None)
+    }
+
+    fn with_config(
+        secrets: &dyn vms_security::SecretStore,
+        journal: vms_diagnostics::Journal,
+        browser_telemetry: Option<telemetry::BrowserConfig>,
+    ) -> Self {
         let data_dir = std::env::temp_dir().join(format!("uvms-gateway-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&data_dir).unwrap();
         let db = Database::open(data_dir.join("vms.sqlite3")).unwrap();
-        let app = AppService::new(db, Arc::new(MemorySecretStore::default()));
+        let app =
+            AppService::new(db, Arc::new(MemorySecretStore::default())).with_diagnostics(journal);
         let mut gateway = Gateway::new(app.isolated_session(), false, &data_dir, secrets);
         gateway.browser_telemetry = browser_telemetry;
         let gateway = Arc::new(gateway);
@@ -323,7 +421,8 @@ fn catalog_edits_and_removals_are_scoped_and_validate_existing_records() {
     let admin = session(&bootstrap).to_string();
     let all = json!({
         "manage_users": true, "manage_devices": true, "view_audit": true,
-        "manage_shared_layouts": true, "import_setup": true, "discover_devices": true
+        "manage_shared_layouts": true, "import_setup": true, "discover_devices": true,
+        "export_diagnostics": true
     });
     assert_eq!(body(bootstrap, 201)["permissions"], all);
     assert_eq!(body(f.get("/api/health", &admin), 200)["permissions"], all);
@@ -405,7 +504,8 @@ fn catalog_edits_and_removals_are_scoped_and_validate_existing_records() {
         body(login, 200)["permissions"],
         json!({
             "manage_users": false, "manage_devices": false, "view_audit": false,
-            "manage_shared_layouts": false, "import_setup": false, "discover_devices": false
+            "manage_shared_layouts": false, "import_setup": false, "discover_devices": false,
+            "export_diagnostics": false
         })
     );
     assert_eq!(f.put(&site_path, rename.clone(), &op).status(), 403);
