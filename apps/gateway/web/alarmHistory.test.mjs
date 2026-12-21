@@ -26,6 +26,13 @@ test('site time crosses midnight without changing the exact playback window', ()
   });
 });
 
+test('site time falls back to labeled UTC for unsupported time zones', () => {
+  const at = '2026-12-20T23:59:50Z';
+  const fallback = siteTime(at, 'Unsupported/Timezone');
+  assert.equal(fallback, siteTime(at, 'UTC'));
+  assert.match(fallback, /\bUTC\b/);
+});
+
 test('notification windows preserve minute values and end-of-day midnight', () => {
   for (const minute of [0, 561, 1439, 1440]) assert.equal(clockMinute(clock(minute)), minute);
   assert.equal(clock(NaN), '');

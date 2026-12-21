@@ -4,10 +4,18 @@ export const alarmKinds = {
 };
 
 export function siteTime(value: string, timeZone = 'UTC') {
-  return new Intl.DateTimeFormat(undefined, {
-    timeZone, year: 'numeric', month: 'short', day: 'numeric',
+  const options = {
+    year: 'numeric', month: 'short', day: 'numeric',
     hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'short',
-  }).format(new Date(value));
+  } as const;
+  let formatter;
+  try {
+    formatter = new Intl.DateTimeFormat(undefined, { ...options, timeZone });
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    formatter = new Intl.DateTimeFormat(undefined, { ...options, timeZone: 'UTC' });
+  }
+  return formatter.format(new Date(value));
 }
 
 export function alarmPlayback(value: string) {
