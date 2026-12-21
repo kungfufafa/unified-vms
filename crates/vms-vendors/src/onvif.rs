@@ -32,6 +32,7 @@ struct Camera {
 #[derive(Clone)]
 struct Profile {
     token: String,
+    source_configuration: Option<String>,
     name: String,
     pixels: u64,
     ptz: bool,
@@ -311,10 +312,10 @@ fn cameras(body: &str) -> VmsResult<Vec<Camera>> {
         let Some(token) = p.attribute("token").filter(|t| !t.is_empty()) else {
             continue;
         };
-        let Some(source) = children(p, "VideoSourceConfiguration")
-            .next()
-            .and_then(|n| value(n, "SourceToken"))
-        else {
+        let Some(configuration) = children(p, "VideoSourceConfiguration").next() else {
+            continue;
+        };
+        let Some(source) = value(configuration, "SourceToken") else {
             continue;
         };
         let size = children(p, "VideoEncoderConfiguration")
@@ -330,6 +331,7 @@ fn cameras(body: &str) -> VmsResult<Vec<Camera>> {
             .or_default()
             .push(Profile {
                 token: token.to_string(),
+                source_configuration: configuration.attribute("token").map(str::to_owned),
                 name: value(p, "Name").unwrap_or(token).to_string(),
                 pixels: u64::from(dim("Width")) * u64::from(dim("Height")),
                 ptz: children(p, "PTZConfiguration").next().is_some(),
@@ -578,10 +580,22 @@ impl VendorAdapter for OnvifAdapter {
         let endpoint = svc.events.as_deref().ok_or_else(|| {
             VmsError::unsupported(CapabilityKind::Events, "no ONVIF events service")
         })?;
+        let cameras = get_cameras(ctx, &svc)?;
         let sources = ctx
             .channels
             .iter()
-            .filter_map(|c| Some((c.onvif_source_token.clone()?, c.index)))
+            .filter_map(|c| {
+                let camera = camera(&cameras, c).ok()?;
+                Some(AlarmSource {
+                    index: c.index,
+                    token: camera.source.clone(),
+                    configurations: camera
+                        .profiles
+                        .iter()
+                        .filter_map(|p| p.source_configuration.clone())
+                        .collect(),
+                })
+            })
             .collect::<Vec<_>>();
         let soap = Soap::new(ctx);
         let body = soap.call(
@@ -687,7 +701,7 @@ impl PullPoint {
         )
     }
 
-    fn poll(&mut self, sources: &[(String, u32)]) -> VmsResult<Vec<AlarmEvent>> {
+    fn poll(&mut self, sources: &[AlarmSource]) -> VmsResult<Vec<AlarmEvent>> {
         if std::time::Instant::now() >= self.renew_at {
             let response = self.call(
                 NOTIFY,
@@ -813,7 +827,13 @@ fn write_parameter(node: Node<'_, '_>, xml: &str, out: &mut String, depth: usize
     Ok(())
 }
 
-fn alarms_from(body: &str, sources: &[(String, u32)]) -> VmsResult<Vec<AlarmEvent>> {
+struct AlarmSource {
+    index: u32,
+    token: String,
+    configurations: Vec<String>,
+}
+
+fn alarms_from(body: &str, sources: &[AlarmSource]) -> VmsResult<Vec<AlarmEvent>> {
     let doc = parse(body)?;
     Ok(doc
         .descendants()
@@ -861,14 +881,22 @@ fn alarms_from(body: &str, sources: &[(String, u32)]) -> VmsResult<Vec<AlarmEven
             }) {
                 return None;
             }
-            let index = children(msg, "Source").next().and_then(|s| {
-                children(s, "SimpleItem")
-                    .filter(|i| i.attribute("Name") == Some("VideoSourceToken"))
-                    .filter_map(|i| i.attribute("Value"))
-                    .find_map(|token| sources.iter().find(|(s, _)| s == token).map(|(_, i)| *i))
-            })?;
+            let source = children(msg, "Source").next()?;
+            let token = |name| {
+                children(source, "SimpleItem")
+                    .find(|i| i.attribute("Name") == Some(name))
+                    .and_then(|i| i.attribute("Value"))
+            };
+            let matched = if let Some(token) = token("VideoSourceToken") {
+                sources.iter().find(|s| s.token == token)?
+            } else {
+                let token = token("VideoSourceConfigurationToken")?;
+                sources
+                    .iter()
+                    .find(|s| s.configurations.iter().any(|c| c == token))?
+            };
             Some(AlarmEvent {
-                channel: index,
+                channel: matched.index,
                 kind,
             })
         })
@@ -1192,7 +1220,7 @@ mod tests {
                 ("GetDeviceInformation", "/onvif/device_service", "<GetDeviceInformationResponse><Model>Test camera</Model></GetDeviceInformationResponse>"),
                 ("GetCapabilities", "/onvif/device_service", "<Capabilities><Media><XAddr>/media</XAddr></Media><PTZ><XAddr>/ptz</XAddr></PTZ><Events><XAddr>/events</XAddr></Events></Capabilities>"),
                 ("GetServices", "/onvif/device_service", "<GetServicesResponse><Service><Namespace>http://www.onvif.org/ver10/search/wsdl</Namespace><XAddr>/search</XAddr></Service><Service><Namespace>http://www.onvif.org/ver10/replay/wsdl</Namespace><XAddr>/replay</XAddr></Service></GetServicesResponse>"),
-                ("GetProfiles", "/media", "<Profiles token='profile'><Name>Entrance</Name><VideoSourceConfiguration><SourceToken>video</SourceToken></VideoSourceConfiguration><PTZConfiguration/></Profiles>"),
+                ("GetProfiles", "/media", "<Profiles token='profile'><Name>Entrance</Name><VideoSourceConfiguration token='configuration'><SourceToken>video</SourceToken></VideoSourceConfiguration><PTZConfiguration/></Profiles>"),
                 ("GetStreamUri", "/media", "<MediaUri><Uri>rtsp://untrusted.example:8554/camera?stream=1</Uri></MediaUri>"),
                 ("ContinuousMove", "/ptz", "<ContinuousMoveResponse/>"),
                 ("Stop", "/ptz", "<StopResponse/>"),
@@ -1200,7 +1228,7 @@ mod tests {
                 ("GotoPreset", "/ptz", "<GotoPresetResponse/>"),
                 ("CreatePullPointSubscriptionRequest", "/events", "<SubscriptionReference><Address>/pull?subscription=1</Address></SubscriptionReference><CurrentTime>2025-01-02T03:00:00Z</CurrentTime><TerminationTime>2025-01-02T03:00:04Z</TerminationTime>"),
                 ("RenewRequest", "/pull?subscription=1", "<RenewResponse><CurrentTime>2025-01-02T03:00:00Z</CurrentTime><TerminationTime>2025-01-02T03:01:00Z</TerminationTime></RenewResponse>"),
-                ("PullMessagesRequest", "/pull?subscription=1", "<NotificationMessage><Topic>v:RuleEngine/CellMotionDetector/Motion</Topic><Message><Source><SimpleItem Name='VideoSourceToken' Value='video'/></Source><Data><SimpleItem Name='IsMotion' Value='true'/></Data></Message></NotificationMessage>"),
+                ("PullMessagesRequest", "/pull?subscription=1", "<NotificationMessage><Topic>v:RuleEngine/CellMotionDetector/Motion</Topic><Message><Source><SimpleItem Name='VideoSourceConfigurationToken' Value='configuration'/></Source><Data><SimpleItem Name='IsMotion' Value='true'/></Data></Message></NotificationMessage>"),
                 ("UnsubscribeRequest", "/pull?subscription=1", "<UnsubscribeResponse/>"),
                 ("FindRecordings", "/search", "<FindRecordingsResponse><SearchToken>search</SearchToken></FindRecordingsResponse>"),
                 ("GetRecordingSearchResults", "/search", "<ResultList><SearchState>Completed</SearchState><RecordingInformation><RecordingToken>recording</RecordingToken><Source><SourceId>urn:device:video</SourceId><VideoSourceToken>video</VideoSourceToken></Source><EarliestRecording>2025-01-02T03:00:00Z</EarliestRecording><LatestRecording>2025-01-02T04:00:00Z</LatestRecording><Track><TrackToken>video-track</TrackToken><TrackType>Video</TrackType></Track></RecordingInformation></ResultList>"),
