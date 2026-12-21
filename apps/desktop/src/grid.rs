@@ -546,7 +546,7 @@ impl Root {
                 *locked = !*locked;
             }
             ActiveView::Layout { id, locked } => {
-                let can_edit = admin
+                let can_edit = self.app.can_connect_devices()
                     || self
                         .layouts
                         .iter()
@@ -993,7 +993,7 @@ impl Root {
                 }
             }
             ActiveView::Layout { id, locked } => {
-                let can_edit = admin
+                let can_edit = self.app.can_connect_devices()
                     || self
                         .layouts
                         .iter()

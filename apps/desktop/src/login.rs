@@ -744,7 +744,7 @@ impl Root {
         );
         self.reload();
         self.pending_restore = true;
-        if self.app.can(Action::ManageDevice) {
+        if self.app.can_connect_devices() {
             self.check_secrets(false, cx);
         }
     }

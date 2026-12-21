@@ -781,6 +781,7 @@ mod tests {
         assert!(catalog.devices[0].device.credential_ref.is_none());
         assert_eq!(catalog.devices[0].channels[0].actions, [Action::ViewLive]);
         let desktop = Backend::Remote(client.clone());
+        assert!(!desktop.can_connect_devices());
         let range = TimeRange::new(
             Utc::now() - chrono::Duration::seconds(20),
             Utc::now() - chrono::Duration::seconds(17),
@@ -825,6 +826,9 @@ mod tests {
         assert!(desktop.current_user().is_none());
 
         desktop.login("admin", ADMIN).unwrap();
+        assert!(desktop.can_connect_devices());
+        assert!(!desktop.can(Action::ManageDevice));
+        assert!(desktop.can(Action::ViewAudit));
         client.request_snapshot(&channel.id, "test.jpg").unwrap();
         assert!(app.audit_events(100).unwrap().iter().any(|event| {
             event.action == "live.snapshot.request" && event.detail == "test.jpg"

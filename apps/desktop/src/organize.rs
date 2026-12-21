@@ -868,6 +868,7 @@ impl Root {
             })));
         }
 
+        let manage_shared = self.app.can_connect_devices();
         out = out.child(section("Saved layouts")).child(
             div()
                 .flex()
@@ -881,7 +882,7 @@ impl Root {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(div().when(admin, |d| {
+                        .child(div().when(manage_shared, |d| {
                             d.child(
                                 checkbox("layout-shared", "Shared", self.layout_shared).on_click(
                                     cx.listener(|this, _, _, cx| {
@@ -901,7 +902,7 @@ impl Root {
             if !hit(&l.name) {
                 continue;
             }
-            out = out.child(self.render_layout_row(i, l, admin, cx));
+            out = out.child(self.render_layout_row(i, l, manage_shared, cx));
         }
         out
     }

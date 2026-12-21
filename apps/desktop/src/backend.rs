@@ -123,9 +123,14 @@ impl Backend {
     pub fn can(&self, action: Action) -> bool {
         match self {
             Self::Local(app) => app.can(action),
-            Self::Remote(gateway) => {
-                matches!(action, Action::ManageDevice | Action::ViewAudit) && gateway.can(action)
-            }
+            Self::Remote(gateway) => action == Action::ViewAudit && gateway.can(action),
+        }
+    }
+
+    pub fn can_connect_devices(&self) -> bool {
+        match self {
+            Self::Local(app) => app.can(Action::ManageDevice),
+            Self::Remote(gateway) => gateway.can(Action::ManageDevice),
         }
     }
 

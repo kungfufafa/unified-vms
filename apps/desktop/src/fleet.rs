@@ -162,7 +162,7 @@ impl Root {
 
     /// Runs connection checks across eligible devices while respecting lockout shields.
     pub fn check_all_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.perms.manage_device {
+        if !self.app.can_connect_devices() {
             return;
         }
         let (targets, skipped) = batch_check_targets(&self.devices, &self.device_health, &|id| {
@@ -270,7 +270,7 @@ impl Root {
                 ),
             )
             .child(div().flex_1())
-            .when(admin, |d| {
+            .when(self.app.can_connect_devices(), |d| {
                 d.child(
                     icon_label_button("fleet-check-all", crate::assets::ICON_PROBE, "Check all")
                         .on_click(

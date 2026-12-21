@@ -183,7 +183,7 @@ impl Root {
                         }),
                     ),
                 )
-                .when(self.perms.manage_device, |d| {
+                .when(self.app.can_connect_devices(), |d| {
                     d.child(
                         rail_btn(
                             "rail-fleet",
@@ -428,7 +428,7 @@ impl Root {
                                 if this.page == Page::Live {
                                     this.attention_open = !this.attention_open;
                                     cx.notify();
-                                } else if this.perms.manage_device {
+                                } else if this.app.can_connect_devices() {
                                     this.switch_page(Page::Fleet, window, cx);
                                 } else {
                                     this.switch_page(Page::Live, window, cx);
@@ -693,7 +693,7 @@ impl Root {
     /// The grid area while there are no devices: role-aware onboarding for admins, clear notice
     /// for operators/supervisors.
     fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let admin = self.perms.manage_device;
+        let admin = self.app.can_connect_devices();
         let content = if admin {
             div()
                 .w(px(600.))
@@ -1171,7 +1171,7 @@ impl Root {
                             .justify_between()
                             .gap(px(6.))
                             .child(section_label("CAMERA DRAWER"))
-                            .when(admin, |d| {
+                            .when(self.app.can_connect_devices(), |d| {
                                 d.child(
                                     icon_button(
                                         "drawer-add-top",
@@ -1228,7 +1228,7 @@ impl Root {
                         }
                     }),
             )
-            .when(admin, |d| {
+            .when(self.app.can_connect_devices(), |d| {
                 d.child(
                     div()
                         .flex_none()

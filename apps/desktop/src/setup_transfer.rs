@@ -1168,7 +1168,7 @@ impl Root {
     pub fn open_import_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let first_run = match self.screen {
             Screen::Login if self.bootstrap && !self.login.busy => true,
-            Screen::Main if self.app.can(Action::ManageDevice) => false,
+            Screen::Main if self.app.can_connect_devices() => false,
             Screen::Login | Screen::Main => return,
         };
         let dialog = ImportSetup::new(first_run, cx);
