@@ -217,6 +217,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scan_drops_alerts_for_sites_without_monitored_devices() {
+        let secrets = Arc::new(vms_security::MemorySecretStore::default());
+        let app = vms_application::AppService::new(
+            vms_storage::Database::open_in_memory().unwrap(),
+            secrets.clone(),
+        );
+        let gateway = Gateway::new(app, false, &std::env::temp_dir(), secrets.as_ref());
+        let device = Device::new(
+            SiteId::new(),
+            "Lobby",
+            vms_domain::Vendor::GenericRtsp,
+            "127.0.0.1",
+        );
+        gateway.health.record(
+            &device.site_id,
+            &alarms::Event::device_health(&device, "Device offline", Utc::now()),
+        );
+        assert_eq!(gateway.health.events().len(), 1);
+        let (_stop, receiver) = mpsc::channel();
+        assert!(gateway.health.scan(
+            Vec::new(),
+            DeviceHealthSettings::default(),
+            &mut HashMap::new(),
+            &gateway,
+            &receiver,
+        ));
+        assert!(gateway.health.events().is_empty());
+    }
+
+    #[test]
     fn busy_site_cannot_evict_another_sites_health_alert() {
         let health = Health::default();
         let camera = |name| {
