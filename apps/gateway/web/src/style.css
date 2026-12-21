@@ -181,6 +181,7 @@ input[type="checkbox"] { min-height: unset; width: 14px; height: 14px; accent-co
 .dpad-up { grid-column: 2; } .dpad-left { grid-column: 1; } .dpad-right { grid-column: 3; } .dpad-down { grid-column: 2; }
 .alarm-status { color: var(--warn); } .alarm-status.watching { color: var(--ok); }
 .alarm-rows li > button { width: 100%; justify-content: flex-start; flex-wrap: wrap; text-align: left; padding: 6px 8px; white-space: normal; }
+.alarm-rows li > button:nth-child(2) { width: auto; flex-shrink: 0; }
 .alarm-rows li > button > span:last-child { margin-left: auto; }
 .alarm-toasts { position: fixed; top: 56px; right: 8px; z-index: 5; width: min(340px, calc(100vw - 16px)); display: grid; gap: 8px; }
 .alarm-toast { padding: 8px; background: var(--raised); border-color: var(--danger); box-shadow: 0 4px 16px #0006; }
