@@ -217,6 +217,25 @@ fn sink_pad(sink: &gst::Element) -> Result<gst::Pad> {
         .context("benchmark sink must have a static 'sink' pad")
 }
 
+fn configure_sink(sink: &gst::Element) {
+    if sink.find_property("sync").is_some() {
+        sink.set_property("sync", false);
+    }
+    if sink.find_property("enable-last-sample").is_some() {
+        sink.set_property("enable-last-sample", false);
+    }
+    if let Some(appsink) = sink.downcast_ref::<gst_app::AppSink>() {
+        appsink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(|sink| {
+                    sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+    }
+}
+
 pub fn validate_sink(cfg: &Config) -> Result<()> {
     let check = || -> Result<()> {
         let sink = element(&cfg.sink)?;
@@ -231,6 +250,18 @@ pub fn validate_sink(cfg: &Config) -> Result<()> {
             .can_intersect(&decoded_caps(cfg))
         {
             bail!("benchmark sink must accept the decoded BGRA video");
+        }
+        configure_sink(&sink);
+        let pipeline = Running(gst::Pipeline::new());
+        pipeline.0.add(&sink)?;
+        let ready = pipeline.0.set_state(gst::State::Ready).is_ok()
+            && matches!(
+                pipeline.0.state(gst::ClockTime::from_seconds(5)),
+                (Ok(_), gst::State::Ready, _)
+            );
+        check_bus(&pipeline.0, false).context("checking sink READY with benchmark defaults")?;
+        if !ready {
+            bail!("sink did not reach READY with benchmark defaults");
         }
         Ok(())
     };
@@ -262,22 +293,7 @@ impl Attempt {
         } else {
             "fakesink"
         })?;
-        if sink.find_property("sync").is_some() {
-            sink.set_property("sync", false);
-        }
-        if sink.find_property("enable-last-sample").is_some() {
-            sink.set_property("enable-last-sample", false);
-        }
-        if let Some(appsink) = sink.downcast_ref::<gst_app::AppSink>() {
-            appsink.set_callbacks(
-                gst_app::AppSinkCallbacks::builder()
-                    .new_sample(|sink| {
-                        sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                        Ok(gst::FlowSuccess::Ok)
-                    })
-                    .build(),
-            );
-        }
+        configure_sink(&sink);
         pipeline.0.add(&sink)?;
 
         if let Some(factory) = decoder {
@@ -503,6 +519,17 @@ mod tests {
             cfg.sink = sink.into();
             assert!(validate_sink(&cfg).is_err(), "{sink}");
         }
+    }
+
+    #[test]
+    fn preflight_rejects_filesink_without_a_location() {
+        gst::init().expect("GStreamer");
+        let cfg = Config {
+            sink: "filesink".into(),
+            ..Config::default()
+        };
+        let error = validate_sink(&cfg).expect_err("filesink needs a location");
+        assert!(format!("{error:#}").contains("READY with benchmark defaults"));
     }
 
     #[test]

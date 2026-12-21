@@ -4,6 +4,8 @@ mod stats;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -176,6 +178,10 @@ fn validate_json_path(path: &Path) -> Result<()> {
                     if metadata.is_dir() {
                         bail!("expected a file path, not a directory");
                     }
+                    #[cfg(unix)]
+                    if metadata.file_type().is_socket() {
+                        bail!("cannot write a JSON report to a Unix socket");
+                    }
                     if metadata.is_file() {
                         OpenOptions::new().write(true).open(&destination)?;
                     }
@@ -290,6 +296,19 @@ mod tests {
     #[test]
     fn json_preflight_accepts_dev_null() {
         validate_json_path(Path::new("/dev/null")).expect("writable device");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_preflight_rejects_unix_sockets() {
+        let dir = tempfile::tempdir().expect("temporary output directory");
+        let socket = dir.path().join("report.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind Unix socket");
+        let error = validate_json_path(&socket).expect_err("socket is not a report destination");
+        assert_eq!(
+            error.root_cause().to_string(),
+            "cannot write a JSON report to a Unix socket"
+        );
     }
 
     #[cfg(unix)]
