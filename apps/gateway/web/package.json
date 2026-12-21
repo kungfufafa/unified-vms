@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "build": "npm run typecheck && vite build"
+    "test": "node --test",
+    "build": "npm run typecheck && npm test && vite build"
   },
   "dependencies": {
     "leaflet": "^1.9.4",

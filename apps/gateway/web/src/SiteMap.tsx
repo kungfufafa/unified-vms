@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { divIcon, map, marker, tileLayer, type Map as LeafletMap, type Marker } from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import type { Channel, Site } from './api';
+import { observeTileFailures } from './mapTiles';
 
 type Point = [latitude: number, longitude: number];
 const indonesia: [Point, Point] = [[-11, 95], [6, 141]];
@@ -18,15 +19,11 @@ function MapCanvas({ label, pick, renderLayers, picker = false }: {
     if (!container) return;
     const leaflet = map(container, { scrollWheelZoom: !picker, minZoom: 2, maxZoom: 19 });
     leaflet.fitBounds(indonesia, { padding: [16, 16] });
-    let loaded = false;
-    tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    const tiles = tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>',
-    }).on('tileload', () => {
-      loaded = true;
-      setUnavailable(false);
-    }).on('tileerror', () => {
-      if (!loaded) setUnavailable(true);
-    }).addTo(leaflet);
+    });
+    observeTileFailures(tiles, setUnavailable);
+    tiles.addTo(leaflet);
     if (pick) leaflet.on('click', ({ latlng }) => {
       const { lat, lng } = latlng.wrap();
       pick([Number(lat.toFixed(6)), Number(lng.toFixed(6))]);
@@ -41,7 +38,7 @@ function MapCanvas({ label, pick, renderLayers, picker = false }: {
   }, [instance, renderLayers]);
   return <>
     <div className={`map-canvas${picker ? ' map-picker' : ''}`} ref={element} role="region" aria-label={label} />
-    {unavailable && <p className="muted" role="status">Map tiles unavailable. Check your connection to OpenStreetMap.</p>}
+    {unavailable && <p className="muted" role="status">Some map tiles could not load. Check your connection to OpenStreetMap.</p>}
   </>;
 }
 
