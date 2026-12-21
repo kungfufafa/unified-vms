@@ -171,17 +171,21 @@ pub fn classify_error(text: &str) -> FailureKind {
     let t = text.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| t.contains(n));
     let status = |codes: &[u16]| codes.iter().any(|code| has_status(&t, *code));
-    if has(&["forbidden"]) || status(&[403]) {
-        FailureKind::AccessDenied
-    } else if has(&["unauthorized", "authentication", "not authorized"]) || status(&[401]) {
-        FailureKind::Authentication
-    } else if (has(&["not found", "no such stream"]) || status(&[404]))
-        && !has(&["plugin", "element"])
-    {
+    if status(&[404]) {
         FailureKind::NotFound
-    } else if has(&["not enough bandwidth", "service unavailable", "too many"])
-        || status(&[453, 503])
-    {
+    } else if status(&[403]) {
+        FailureKind::AccessDenied
+    } else if status(&[401]) {
+        FailureKind::Authentication
+    } else if status(&[453, 503]) {
+        FailureKind::DeviceLimit
+    } else if has(&["forbidden"]) {
+        FailureKind::AccessDenied
+    } else if has(&["not found", "no such stream"]) && !has(&["plugin", "element"]) {
+        FailureKind::NotFound
+    } else if has(&["unauthorized", "authentication failed", "not authorized"]) {
+        FailureKind::Authentication
+    } else if has(&["not enough bandwidth", "service unavailable", "too many"]) {
         FailureKind::DeviceLimit
     } else if has(&[
         "missing plugin",
@@ -288,6 +292,20 @@ mod tests {
         assert_eq!(
             classify_error(&debug(7502, "Gone (404)")),
             FailureKind::NotFound
+        );
+        assert_eq!(
+            classify_error(&debug(
+                7502,
+                "Authentication failed: stream not found (404)"
+            )),
+            FailureKind::NotFound
+        );
+        assert_eq!(
+            classify_error(&debug(
+                7502,
+                "Stream unavailable; no authentication required (503)"
+            )),
+            FailureKind::DeviceLimit
         );
         // Line numbers that look like statuses don't count.
         for line in [401, 403, 404, 453, 503, 7403, 5401] {
