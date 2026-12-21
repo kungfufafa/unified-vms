@@ -8,16 +8,19 @@ mod parity;
 mod push;
 mod streams;
 mod talk;
+mod telemetry;
 #[cfg(test)]
 mod tests;
 mod web;
 
+pub use telemetry::{init as init_telemetry, shutdown as shutdown_telemetry};
+
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tiny_http::{Request, Server};
@@ -33,6 +36,7 @@ pub struct Gateway {
     push: Option<push::Push>,
     talk: talk::Manager,
     secure_cookies: bool,
+    browser_telemetry: Option<telemetry::BrowserConfig>,
 }
 
 impl Gateway {
@@ -59,20 +63,34 @@ impl Gateway {
             push,
             talk: talk::Manager::default(),
             secure_cookies,
+            browser_telemetry: telemetry::BrowserConfig::from_env(),
         }
     }
 
     pub fn serve(self, server: Server) -> io::Result<()> {
+        self.serve_until(server, &AtomicBool::new(false))
+    }
+
+    pub fn serve_until(self, server: Server, stopping: &AtomicBool) -> io::Result<()> {
         let gateway = Arc::new(self);
         let workers = Arc::new(AtomicUsize::new(0));
-        loop {
-            let Some(request) = server.recv_timeout(Duration::from_secs(5))? else {
+        let maintenance_interval = Duration::from_secs(5);
+        let mut last_maintenance = Instant::now();
+        while !stopping.load(Ordering::Acquire) {
+            let request = server.recv_timeout(Duration::from_millis(250))?;
+            if stopping.load(Ordering::Acquire) {
+                break;
+            }
+            if request.is_some() || last_maintenance.elapsed() >= maintenance_interval {
                 gateway.maintain();
+                last_maintenance = Instant::now();
+            }
+            let Some(request) = request else {
                 continue;
             };
-            gateway.maintain();
             if workers.fetch_add(1, Ordering::Relaxed) >= 64 {
                 workers.fetch_sub(1, Ordering::Relaxed);
+                telemetry::capture_http_error("gateway capacity", 503);
                 let _ = request.respond(tiny_http::Response::empty(503));
                 continue;
             }
@@ -83,6 +101,14 @@ impl Gateway {
                 gateway.handle(request);
             })?;
         }
+        drop(server);
+        // Streaming responses can outlive shutdown. Give workers a bounded window
+        // to finish before the Sentry guard drains and closes the transport.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while workers.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
     }
 
     fn maintain(&self) {
@@ -92,9 +118,9 @@ impl Gateway {
     }
 
     pub fn handle(&self, mut request: Request) {
-        let response = self
-            .route(&mut request)
-            .unwrap_or_else(api::ApiError::response);
+        let response = telemetry::trace_request(&mut request, |request| {
+            self.route(request).unwrap_or_else(api::ApiError::response)
+        });
         let _ = request.respond(response);
     }
 }
@@ -103,6 +129,6 @@ struct Worker(Arc<AtomicUsize>);
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
