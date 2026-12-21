@@ -141,6 +141,7 @@ export function SetupImport({ close, canImportUsers, imported }: { close: () => 
   const [error, setError] = useState('');
   const [checks, setChecks] = useState<{ total: number; done: number; connected: number }>();
   const checking = useRef<AbortController>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
   useEffect(() => () => checking.current?.abort(), []);
   function discard() {
     if (opened) void api('/setup/open', { method: 'DELETE', data: { ticket: opened.ticket } }).catch(() => undefined);
@@ -212,7 +213,10 @@ export function SetupImport({ close, canImportUsers, imported }: { close: () => 
       <div className="actions"><button onClick={discard} disabled={busy}>Back</button><button onClick={() => { discard(); close(); }} disabled={busy}>Cancel</button><button className="primary" onClick={() => void apply()} disabled={busy}>{busy ? 'Importing…' : 'Import'}</button></div>
     </> : <form onSubmit={preview}>
       <p className="muted">Choose a Unified VMS setup file and enter its passphrase to preview what changes on the gateway.</p>
-      <label>Setup file (.uvms)<input type="file" accept=".uvms" onChange={event => setFile(event.target.files?.[0])} disabled={busy} />{file?.name}</label>
+      <div>
+        <input hidden ref={fileInput} type="file" accept=".uvms" onChange={event => setFile(event.target.files?.[0])} disabled={busy} />
+        <div className="actions"><button type="button" onClick={() => fileInput.current?.click()} disabled={busy}>Choose setup file (.uvms)</button><span aria-live="polite">{file?.name ?? 'No file chosen'}</span></div>
+      </div>
       <label>Passphrase<input name="passphrase" type="password" autoComplete="off" required disabled={busy} /></label>
       <div className="actions"><button type="button" onClick={close} disabled={busy}>Cancel</button><button className="primary" type="submit" disabled={busy || !file}>{busy ? 'Opening…' : 'Open file'}</button></div>
     </form>}

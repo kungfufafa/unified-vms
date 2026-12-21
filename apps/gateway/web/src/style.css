@@ -305,7 +305,8 @@ dd { margin: 0; } dt { color: var(--muted); }
 .layout-row > button:first-child { flex: 1; min-width: 0; text-align: left; overflow-wrap: anywhere; }
 .layout-row small { color: var(--muted); padding-left: .4rem; }
 .layout-save { flex-wrap: wrap; }
-.layout-save > input { flex: 1; min-width: 6rem; }
+.layout-save > input { flex: 0 0 100%; min-width: 0; }
+.layout-save > button { margin-left: auto; }
 .layout-toolbar { padding: .4rem .65rem; background: var(--raised); }
 .tile[aria-pressed=true] { outline: 2px solid var(--accent); outline-offset: -2px; }
 @media (min-width: 768px) and (max-width: 980px), (max-width: 650px) {
