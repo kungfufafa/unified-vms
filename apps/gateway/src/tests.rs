@@ -87,7 +87,8 @@ fn parity_setup_preview_is_session_bound_and_discovery_rejects_operators() {
     let source = Fixture::new();
     assert_eq!(source.bootstrap().status(), 201);
     source.app.login("admin", ACCOUNT).unwrap();
-    let site = Site::new("Imported annex", "UTC").unwrap();
+    let mut site = Site::new("Imported annex", "UTC").unwrap();
+    site.set_coordinates(Some(-6.2), Some(106.84)).unwrap();
     source.app.save_site(&site).unwrap();
     let exported = source
         .app
@@ -138,6 +139,9 @@ fn parity_setup_preview_is_session_bound_and_discovery_rejects_operators() {
         body(f.get("/api/sites", admin), 200)[0]["name"],
         "Imported annex"
     );
+    let imported = body(f.get("/api/sites", admin), 200);
+    assert_eq!(imported[0]["latitude"], -6.2);
+    assert_eq!(imported[0]["longitude"], 106.84);
     let camera = f.add_channel(Vendor::GenericRtsp);
     assert_eq!(
         f.post(
@@ -975,6 +979,47 @@ fn health_bootstrap_login_and_logout_isolate_users() {
 }
 
 #[test]
+fn site_coordinates_are_editable_and_filtered_by_site_grants() {
+    let f = Fixture::new();
+    let owner = f.bootstrap();
+    let admin = session(&owner);
+    let mut jakarta = json!({"name":"Jakarta", "timezone":"Asia/Jakarta", "latitude":-6.2088, "longitude":106.8456});
+    let mut maluku =
+        json!({"name":"Maluku", "timezone":"Asia/Jayapura", "latitude":-3.7, "longitude":128.19});
+    let private = body(f.post("/api/sites", maluku.clone(), admin), 201);
+    let public = body(f.post("/api/sites", jakarta.clone(), admin), 201);
+    assert_eq!(public["latitude"], jakarta["latitude"]);
+    assert_eq!(public["longitude"], jakarta["longitude"]);
+    let site_path = format!("/api/sites/{}", public["id"].as_str().unwrap());
+    let account = json!({"username":"jakarta", "display_name":"Jakarta operator", "password":ACCOUNT,
+        "role":"operator", "grants":[{"site_id":public["id"], "action":"view_live"}]});
+    assert_eq!(f.post("/api/users", account, admin).status(), 201);
+    let login = f.login("jakarta", ACCOUNT);
+    let operator = session(&login);
+    assert_eq!(body(f.get("/api/sites", operator), 200), json!([public]));
+    assert_eq!(
+        body(f.get("/api/sites", admin), 200),
+        json!([public, private])
+    );
+    assert_eq!(f.put(&site_path, jakarta.clone(), operator).status(), 403);
+    maluku["longitude"] = json!(181);
+    assert_eq!(f.post("/api/sites", maluku, admin).status(), 400);
+    jakarta["latitude"] = json!(null);
+    assert_eq!(f.put(&site_path, jakarta.clone(), admin).status(), 400);
+    jakarta["latitude"] = json!(-6.22);
+    assert_eq!(
+        body(f.put(&site_path, jakarta.clone(), admin), 200)["latitude"],
+        -6.22
+    );
+    jakarta["latitude"] = json!(null);
+    jakarta["longitude"] = json!(null);
+    let cleared = body(f.put(&site_path, jakarta, admin), 200);
+    assert_eq!(cleared["latitude"], Value::Null);
+    assert_eq!(cleared["longitude"], Value::Null);
+    assert_eq!(body(f.get("/api/sites", operator), 200), json!([cleared]));
+}
+
+#[test]
 fn sites_devices_and_channels_normal_empty_and_invalid() {
     let f = Fixture::new();
     let login = f.bootstrap();
@@ -1021,6 +1066,7 @@ fn sites_devices_and_channels_normal_empty_and_invalid() {
     assert_eq!(channels[0]["device_name"], "Entrance");
     assert_eq!(channels[0]["site_name"], "Office");
     assert_eq!(channels[0]["brand"], "generic_rtsp");
+    assert_eq!(channels[0]["live_status"], "unknown");
     assert_eq!(
         channels[0]["capabilities"],
         json!({"live": true,"snapshot": true,"ptz": false,"recordings": false,
@@ -1506,8 +1552,24 @@ fn serves_public_html_react_bundle_manifest_and_icon() {
     let mut html = f.get("/", "");
     assert_eq!(html.status(), 200);
     assert_eq!(html.headers()["content-type"], "text/html; charset=utf-8");
+    assert!(
+        html.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("img-src 'self' blob: data: https://tile.openstreetmap.org;")
+    );
     let html = html.body_mut().read_to_string().unwrap();
     assert!(html.contains("id=\"root\""));
+    assert!(html.contains("href=\"/licenses.txt\""));
+    let mut licenses = f.get("/licenses.txt", "");
+    assert_eq!(licenses.status(), 200);
+    assert!(
+        licenses
+            .body_mut()
+            .read_to_string()
+            .unwrap()
+            .contains("leaflet")
+    );
     for (path, mime) in [
         ("/app.js", "application/javascript; charset=utf-8"),
         ("/app.css", "text/css; charset=utf-8"),

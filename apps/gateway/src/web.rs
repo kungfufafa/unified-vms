@@ -17,6 +17,10 @@ pub(crate) fn asset(path: &str) -> Option<ResponseBox> {
             "application/javascript; charset=utf-8",
         ),
         "/app.css" => (include_str!("../assets/app.css"), "text/css; charset=utf-8"),
+        "/licenses.txt" => (
+            include_str!("../assets/licenses.txt"),
+            "text/plain; charset=utf-8",
+        ),
         "/sw.js" => (
             include_str!("../assets/sw.js"),
             "application/javascript; charset=utf-8",
@@ -30,7 +34,7 @@ pub(crate) fn asset(path: &str) -> Option<ResponseBox> {
     };
     let response = content(Response::from_string(data), mime);
     Some(with_header(response, "Content-Security-Policy",
-        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'").boxed())
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data: https://tile.openstreetmap.org; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'").boxed())
 }
 
 fn brand_asset(path: &str) -> Option<(&'static [u8], &'static str)> {

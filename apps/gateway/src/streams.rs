@@ -225,6 +225,25 @@ impl Pool {
         }
     }
 
+    pub(crate) fn map_status(&self, id: &ChannelId) -> &'static str {
+        let mut offline = false;
+        for quality in [StreamQuality::Main, StreamQuality::Sub] {
+            let slot = self.entries.lock().get(&(id.clone(), quality)).cloned();
+            let Some(slot) = slot else { continue };
+            let Some(guard) = slot.stream.try_lock() else {
+                continue;
+            };
+            if let Some(live) = guard.as_ref().and_then(|stream| stream.live.as_ref()) {
+                match live.state() {
+                    SessionState::Playing | SessionState::Paused => return "online",
+                    SessionState::Offline { .. } => offline = true,
+                    _ => {}
+                }
+            }
+        }
+        if offline { "offline" } else { "unknown" }
+    }
+
     pub(crate) fn status(&self, id: &ChannelId, quality: StreamQuality) -> Value {
         let slot = self.entries.lock().get(&(id.clone(), quality)).cloned();
         if let Some(slot) = slot {

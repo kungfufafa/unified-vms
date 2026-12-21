@@ -1697,6 +1697,8 @@ struct SiteDto {
     name: String,
     timezone: String,
     sort_order: i64,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
 }
 
 impl From<&Site> for SiteDto {
@@ -1706,6 +1708,8 @@ impl From<&Site> for SiteDto {
             name: s.name.clone(),
             timezone: s.timezone.clone(),
             sort_order: s.sort_order,
+            latitude: s.latitude,
+            longitude: s.longitude,
         }
     }
 }
@@ -2071,6 +2075,8 @@ fn site(d: &SiteDto) -> Option<Site> {
         name: d.name.trim().to_string(),
         timezone: text(&d.timezone)?.to_string(),
         sort_order: d.sort_order,
+        latitude: d.latitude,
+        longitude: d.longitude,
     };
     site.validate().ok()?;
     Some(site)

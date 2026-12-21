@@ -278,7 +278,8 @@ impl Gateway {
             (Method::Get, "/api/sites") => Ok(json_response(200, app.sites()?)),
             (Method::Post, "/api/sites") => {
                 let input: SiteInput = json_body(request)?;
-                let site = Site::new(input.name, input.timezone)?;
+                let mut site = Site::new(input.name, input.timezone)?;
+                site.set_coordinates(input.latitude, input.longitude)?;
                 app.save_site(&site)?;
                 Ok(json_response(201, site))
             }
@@ -348,6 +349,7 @@ impl Gateway {
                             "id": channel.id, "name": channel.name, "index": channel.index,
                             "enabled": channel.enabled, "device_id": device.id, "device_name": device.name,
                             "brand": brand(device.vendor), "site_id": device.site_id, "site_name": site_name,
+                            "live_status": if live && channel.enabled { self.streams.map_status(&channel.id) } else { "unknown" },
                             "capabilities": {
                                 "live": live,
                                 "snapshot": app.can_on_channel(&channel.id, Action::Snapshot),
@@ -386,6 +388,7 @@ impl Gateway {
                     let input: SiteInput = json_body(request)?;
                     site.name = input.name.trim().into();
                     site.timezone = input.timezone.trim().into();
+                    site.set_coordinates(input.latitude, input.longitude)?;
                     app.save_site(&site)?;
                     Ok(json_response(200, site))
                 }
@@ -701,6 +704,8 @@ struct AlarmInput {
 struct SiteInput {
     name: String,
     timezone: String,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
 }
 
 #[derive(Deserialize)]

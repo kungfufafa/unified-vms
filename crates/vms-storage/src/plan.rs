@@ -498,6 +498,8 @@ impl Planner<'_, '_> {
             updates.push(Site {
                 name: name.clone(),
                 timezone: file.timezone.clone(),
+                latitude: file.latitude.or(here.latitude),
+                longitude: file.longitude.or(here.longitude),
                 ..here.clone()
             });
             *row = Some(SitePlan {
@@ -540,6 +542,8 @@ impl Planner<'_, '_> {
                 Some(here) if input.merge_sites_by_name => {
                     updates.push(Site {
                         timezone: file.timezone.clone(),
+                        latitude: file.latitude.or(here.latitude),
+                        longitude: file.longitude.or(here.longitude),
                         ..here.clone()
                     });
                     (here.name.clone(), site_update(here, file, &here.name))

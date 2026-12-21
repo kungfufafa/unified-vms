@@ -7,6 +7,7 @@ import { Alarms } from './Alarms';
 import { BrandCard, Icon, nativeBrands, StatusBar, ThemeButton } from './Chrome';
 import { Users } from './Users';
 import { AuditTrail, FindDevices, SetupImport } from './GatewayTools';
+import { SiteMap } from './SiteMap';
 
 type Layout = 1 | 2 | 3 | 4;
 const grids = { 1: 'One', 2: 'Four', 3: 'Nine', 4: 'Sixteen' } as const;
@@ -14,12 +15,13 @@ type SavedLayout = { id: string; name: string; owner: string | null; site_id: st
 const sameLayout = (a: SavedLayout, b: SavedLayout) =>
   a.id === b.id && a.name === b.name && a.owner === b.owner && a.site_id === b.site_id &&
   a.grid === b.grid && a.slots.length === b.slots.length && a.slots.every((slot, index) => slot === b.slots[index]);
-type View = 'live' | 'alarms' | 'exports' | 'manage' | 'users' | 'audit' | 'settings';
+type View = 'live' | 'map' | 'alarms' | 'exports' | 'manage' | 'users' | 'audit' | 'settings';
 type Prefill = { initialBrand?: Brand; initialAddress?: string };
 type CatalogModal = ({ kind: 'site'; site?: Site; needsSite?: boolean } | { kind: 'device'; device?: Device }) & Prefill
   | { kind: 'find' } | { kind: 'import' };
 const views: Record<View, [string, string, string]> = {
   live: ['Live wall', 'video', ''], alarms: ['Events & Live Alarms', 'bell', 'Motion and alarm clips across sites'],
+  map: ['Map', 'map-pin', 'Explore camera locations across Indonesia'],
   manage: ['Fleet & Devices', 'activity', 'Recorder health, locks, and batch diagnostics'],
   exports: ['Exports', 'download', 'Exported clips from your cameras'], settings: ['System Settings', 'settings-2', 'Appearance and session'],
   users: ['Users', 'users', 'Accounts, roles, and camera access'],
@@ -77,6 +79,12 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
     return () => controller.abort();
   }, [refresh, refreshLayouts]);
   useEffect(() => {
+    if (view !== 'map' || loading) return;
+    const controller = new AbortController();
+    refresh(controller.signal).catch(err => { if (!controller.signal.aborted) setError(message(err)); });
+    return () => controller.abort();
+  }, [view, loading, refresh]);
+  useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); setJump(value => !value); }
       if (event.key === 'Escape') { setAccount(false); if (window.innerWidth < 768) setDrawer(false); }
@@ -112,7 +120,11 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
     window.history.replaceState(null, '', url);
   }, [channels, loading]);
   const selectView = (next: View) => { setView(next); setAccount(false); setJump(false); if (window.innerWidth < 768) setDrawer(false); };
-  const resetWall = () => { savedActive.current = undefined; setActive(undefined); setEditing(false); setSelectedTile(0); setPage(0); setFocus(null); setView('live'); };
+  const resetWall = useCallback(() => { savedActive.current = undefined; setActive(undefined); setEditing(false); setSelectedTile(0); setPage(0); setFocus(null); setView('live'); }, []);
+  const openSite = useCallback((site: Site) => {
+    resetWall();
+    setBrand('all'); setSearch(''); setSite(site.id); setPreRoll(undefined);
+  }, [resetWall]);
   const resetFilteredWall = () => { if (!active) resetWall(); };
   const saved = async () => {
     await refresh();
@@ -211,7 +223,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
   return <div className="workspace">
     <nav className="rail" aria-label="Workspace">
       <div className="rail-logo"><img src="/brand/logo.png" alt="Unified VMS" /></div>
-      {(['live', 'alarms', 'manage', 'exports', ...(canManageUsers ? ['users'] : []), ...(canViewAudit ? ['audit'] : [])] as View[]).map(value => <button key={value} className="rail-button" title={views[value][0]} aria-label={views[value][0]} aria-current={view === value ? 'page' : undefined} onClick={() => selectView(value)}><Icon name={views[value][1]} /></button>)}
+      {(['live', 'map', 'alarms', 'manage', 'exports', ...(canManageUsers ? ['users'] : []), ...(canViewAudit ? ['audit'] : [])] as View[]).map(value => <button key={value} className="rail-button" title={views[value][0]} aria-label={views[value][0]} aria-current={view === value ? 'page' : undefined} onClick={() => selectView(value)}><Icon name={views[value][1]} /></button>)}
       <div className="rail-spacer" />
       <button className="rail-button" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => setShortcuts(true)}><Icon name="keyboard" /></button>
       <button className="rail-button" title="System settings" aria-label="System settings" aria-current={view === 'settings' ? 'page' : undefined} onClick={() => selectView('settings')}><Icon name="settings-2" /></button>
@@ -220,6 +232,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
       <div className="topbar-start">{view === 'live' ? <>
         <button className="icon-button drawer-toggle" aria-expanded={drawer} aria-controls="sidebar" aria-label={drawer ? 'Hide camera drawer' : 'Show camera drawer'} title={drawer ? 'Hide camera drawer' : 'Show camera drawer'} onClick={() => setDrawer(!drawer)}><Icon name={drawer ? 'panel-left-close' : 'panel-left-open'} /></button><span className="vrule" />
         <button className="view-tab" aria-pressed={!focus && !siteId && !active} onClick={() => { setSite(''); resetWall(); }}>Free view</button>
+        {!focus && !active && siteId && <span className="wall-site" title={sites.find(site => site.id === siteId)?.name}>{sites.find(site => site.id === siteId)?.name}</span>}
         {active && <button className="view-tab" aria-pressed={!focus} onClick={() => setFocus(null)}>{active.name}</button>}
         {focus && <button className="view-tab" aria-pressed="true" onClick={() => setFocus(null)}><Icon name="arrow-left" />{focus.name}</button>}
         {canManageDevices && <button className="location-button" onClick={() => setModal({ kind: 'site' })}><Icon name="plus" /><span>Location</span></button>}
@@ -264,7 +277,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
         {error && <div className="error banner" role="alert">{error}<button onClick={() => { setError(''); void refreshAfterImport(); }}>Retry</button></div>}
         {view === 'live' && (loading ? <div className="wall-message muted">Loading cameras…</div> : focus ? <div className="focus" key={focus.id}>
           <div className="focus-stage"><FocusVideo key={`${quality}:${retry}`} channel={focus} quality={quality} /><div className="video-toolbar"><button onClick={() => { setFocus(null); setPreRoll(undefined); }}><Icon name="arrow-left" />Back to wall</button><div className="segmented" aria-label="Video quality">{(['sub', 'main'] as const).map(value => <button key={value} aria-pressed={quality === value} onClick={() => setQuality(value)}>{value === 'sub' ? 'Sub' : 'Main'}</button>)}</div><button onClick={() => setRetry(value => value + 1)}><Icon name="refresh-cw" />Retry video</button></div></div><CameraTools channel={focus} quality={quality} preRoll={preRoll?.channelId === focus.id ? preRoll : undefined} />
-        </div> : !active && !devices.length && canManageDevices ? <div className="onboarding-stage"><section className="onboarding"><header><h2>Connect your first recorder or camera</h2><p className="muted">Choose a brand below to connect your device.</p></header><div className="brand-grid">{nativeBrands.map(value => <BrandCard key={value} brand={value} onClick={() => addDevice(value)} />)}</div><div className="actions"><button className="primary" onClick={() => addDevice()}><Icon name="plus" />Add device</button><button onClick={() => addDevice('generic_rtsp')}><Icon name="video" />RTSP camera</button>{findDevices && <button onClick={findDevices}>Scan local network</button>}{importSetup && <button onClick={importSetup}>Import .uvms</button>}</div></section></div>
+        </div> : !active && !siteId && !devices.length && canManageDevices ? <div className="onboarding-stage"><section className="onboarding"><header><h2>Connect your first recorder or camera</h2><p className="muted">Choose a brand below to connect your device.</p></header><div className="brand-grid">{nativeBrands.map(value => <BrandCard key={value} brand={value} onClick={() => addDevice(value)} />)}</div><div className="actions"><button className="primary" onClick={() => addDevice()}><Icon name="plus" />Add device</button><button onClick={() => addDevice('generic_rtsp')}><Icon name="video" />RTSP camera</button>{findDevices && <button onClick={findDevices}>Scan local network</button>}{importSetup && <button onClick={importSetup}>Import .uvms</button>}</div></section></div>
           : active || visible.length ? <>{active && <div className="layout-toolbar actions">
             <strong>{active.name}</strong>{canEditLayout(active) && (editing ? <>
               <button disabled={layoutBusy} onClick={() => assignSlot(null)}>Clear tile</button>
@@ -275,6 +288,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
             selected={selectedTile} onSelect={editing && !layoutBusy ? setSelectedTile : undefined} />{!active && pageCount > 1 && <div className="wall-pagination pagination"><button className="icon-button" aria-label="Previous page" disabled={current === 0} onClick={() => setPage(current - 1)}><Icon name="chevron-left" /></button><span>{current + 1} / {pageCount}</span><button className="icon-button" aria-label="Next page" disabled={current + 1 >= pageCount} onClick={() => setPage(current + 1)}><Icon name="chevron-right" /></button></div>}</>
           : <div className="wall-message"><h2>No cameras match this view</h2><p className="muted">Change the filters or add a device to start monitoring.</p><button onClick={() => { setSearch(''); setBrand('all'); setSite(''); }}>Clear filters</button></div>)}
         {view === 'audit' && canViewAudit && <AuditTrail />}
+        {view === 'map' && (loading ? <p className="muted">Loading locations…</p> : <SiteMap sites={sites} channels={channels} open={openSite} />)}
         <Alarms visible={view === 'alarms'} channels={channels} open={openCamera} />{view === 'exports' && <ExportsPanel />}
         {view === 'manage' && <Management sites={sites} devices={devices} canManageDevices={canManageDevices}
           addSite={() => setModal({ kind: 'site' })} addDevice={() => addDevice()} findDevices={findDevices} importSetup={importSetup}
