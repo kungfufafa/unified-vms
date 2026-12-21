@@ -10,6 +10,7 @@
     "build": "npm run typecheck && npm test && vite build"
   },
   "dependencies": {
+    "@sentry/react": "^11.28.0",
     "leaflet": "^1.9.4",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"

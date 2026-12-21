@@ -19,6 +19,7 @@ use vms_media::{
 
 use crate::api::{ApiError, content, with_header};
 use crate::auth::SessionInfo;
+use crate::telemetry;
 
 const IDLE: Duration = Duration::from_secs(60);
 const FRAME_WAIT: Duration = Duration::from_secs(10);
@@ -51,6 +52,7 @@ pub(crate) struct Pool {
     viewers: Arc<AtomicUsize>,
     playback_viewers: Arc<AtomicUsize>,
     preview_viewers: Arc<AtomicUsize>,
+    disconnect_poll: Mutex<Option<Instant>>,
 }
 
 pub(super) struct Fmp4Slot {
@@ -72,6 +74,7 @@ pub(super) struct Slot {
     stream: Mutex<Option<Arc<Stream>>>,
     touched: Mutex<Instant>,
     evicted: AtomicBool,
+    last_disconnect_report: Mutex<Option<Instant>>,
 }
 
 struct Stream {
@@ -82,6 +85,7 @@ struct Stream {
     uri: String,
     using_main: bool,
     stopped: AtomicBool,
+    reported_retries: Mutex<u64>,
 }
 
 #[derive(Clone)]
@@ -110,6 +114,7 @@ impl Pool {
             stream: Mutex::new(None),
             touched: Mutex::new(now),
             evicted: AtomicBool::new(false),
+            last_disconnect_report: Mutex::new(None),
         });
         entries.insert(key, slot.clone());
         slot
@@ -256,6 +261,7 @@ impl Slot {
             uri,
             using_main,
             stopped: AtomicBool::new(false),
+            reported_retries: Mutex::new(0),
         });
         *guard = Some(stream.clone());
         drop(guard);
@@ -269,12 +275,41 @@ impl Slot {
 
 impl Pool {
     pub(crate) fn reap(&self) {
-        self.entries
-            .lock()
-            .retain(|_, slot| Arc::strong_count(slot) > 1 || slot.touched.lock().elapsed() < IDLE);
-        self.fmp4_entries
-            .lock()
-            .retain(|_, slot| Arc::strong_count(slot) > 1 || slot.touched.lock().elapsed() < IDLE);
+        let now = Instant::now();
+        let poll = telemetry::enabled()
+            && due(
+                &mut self.disconnect_poll.lock(),
+                now,
+                Duration::from_secs(5),
+            );
+        let slots = {
+            let mut entries = self.entries.lock();
+            entries.retain(|_, slot| {
+                Arc::strong_count(slot) > 1 || slot.touched.lock().elapsed() < IDLE
+            });
+            self.fmp4_entries.lock().retain(|_, slot| {
+                Arc::strong_count(slot) > 1 || slot.touched.lock().elapsed() < IDLE
+            });
+            if !poll {
+                return;
+            }
+            entries.values().cloned().collect::<Vec<_>>()
+        };
+        for slot in slots {
+            let stream = slot.stream.try_lock().and_then(|stream| stream.clone());
+            if let Some(stream) = stream
+                && let Some(live) = &stream.live
+                && !stream.stopped.load(Ordering::Acquire)
+                && repeated_disconnects(
+                    &mut stream.reported_retries.lock(),
+                    live.stats().reconnect_attempts,
+                    &mut slot.last_disconnect_report.lock(),
+                    now,
+                )
+            {
+                telemetry::capture_disconnects();
+            }
+        }
     }
 
     pub(crate) fn remove(&self, channels: &[Channel]) {
@@ -599,6 +634,7 @@ impl Pool {
             uri: String::new(),
             using_main: true,
             stopped: AtomicBool::new(false),
+            reported_retries: Mutex::new(0),
         };
         let frame = stream
             .wait_for_jpeg(None, || {
@@ -910,6 +946,27 @@ impl Read for Fmp4PlaybackReader {
     }
 }
 
+fn due(last: &mut Option<Instant>, now: Instant, interval: Duration) -> bool {
+    if last.is_some_and(|last| now.saturating_duration_since(last) < interval) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+fn repeated_disconnects(
+    reported: &mut u64,
+    retries: u64,
+    last: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if retries.saturating_sub(*reported) < 3 || !due(last, now, Duration::from_secs(60)) {
+        return false;
+    }
+    *reported = retries;
+    true
+}
+
 impl Stream {
     fn sub_missing(&self) -> bool {
         self.live
@@ -1143,6 +1200,21 @@ fn encode(frame: &Frame) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disconnect_reports_require_new_retries_and_a_cooldown() {
+        let start = Instant::now();
+        let mut reported = 0;
+        let mut last = None;
+        assert!(!repeated_disconnects(&mut reported, 2, &mut last, start));
+        assert!(repeated_disconnects(&mut reported, 3, &mut last, start));
+        assert!(!repeated_disconnects(&mut reported, 6, &mut last, start));
+        let later = start + Duration::from_secs(60);
+        assert!(!repeated_disconnects(&mut reported, 3, &mut last, later));
+        assert!(repeated_disconnects(&mut reported, 6, &mut last, later));
+        reported = 0; // A replaced stream still shares the slot's cooldown.
+        assert!(!repeated_disconnects(&mut reported, 3, &mut last, later));
+    }
 
     #[test]
     fn a_full_desktop_grid_can_play_even_with_active_previews() {

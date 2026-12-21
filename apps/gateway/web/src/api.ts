@@ -1,3 +1,5 @@
+import { traceApiRequest } from './telemetry';
+
 export const brands = {
   dahua: 'Dahua',
   imou: 'Imou',
@@ -63,7 +65,7 @@ export function onSessionExpired(callback: () => void) {
 }
 
 export async function request(path: string, options: RequestInit = {}, auth = true) {
-  const response = await fetch('/api' + path, { cache: 'no-store', credentials: 'same-origin', ...options });
+  const response = await traceApiRequest(() => fetch('/api' + path, { cache: 'no-store', credentials: 'same-origin', ...options }));
   if (!response.ok) {
     if (response.status === 401 && auth && !options.signal?.aborted) onExpired?.();
     const detail = await response.json().catch(() => null);

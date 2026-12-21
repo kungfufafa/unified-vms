@@ -119,7 +119,7 @@ impl Gateway {
         let (path, query) = url.split_once('?').unwrap_or((&url, ""));
         let method = request.method().clone();
         if method == Method::Get
-            && let Some(asset) = web::asset(path)
+            && let Some(asset) = web::asset(path, self.browser_telemetry.as_ref())
         {
             return Ok(asset);
         }
@@ -131,6 +131,9 @@ impl Gateway {
             return Err(ApiError::new(403, "Cross-origin requests are not allowed."));
         }
         match (&method, path) {
+            (Method::Get, "/api/config/telemetry") => {
+                return Ok(json_response(200, &self.browser_telemetry));
+            }
             (Method::Get, "/api/health") => {
                 let session = self.sessions.get(request);
                 let user = session.as_ref().and_then(|s| s.app.current_user());

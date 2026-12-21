@@ -7,6 +7,7 @@ use std::{
     io::Cursor,
     path::{Path, PathBuf},
     sync::Arc,
+    sync::atomic::AtomicBool,
 };
 use tracing_subscriber::prelude::*;
 use unified_vms_gateway::Gateway;
@@ -17,6 +18,13 @@ use zeroize::{Zeroize, Zeroizing};
 type StartupError = Box<dyn std::error::Error + Send + Sync>;
 
 fn main() -> Result<(), StartupError> {
+    let telemetry = unified_vms_gateway::init_telemetry();
+    let result = run();
+    unified_vms_gateway::shutdown_telemetry(telemetry);
+    result
+}
+
+fn run() -> Result<(), StartupError> {
     let mut listen = env::var("VMS_GATEWAY_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let mut data_dir = vms_security::default_data_dir();
     let mut ephemeral = false;
@@ -52,6 +60,8 @@ fn main() -> Result<(), StartupError> {
         _ => return Err("--tls-cert and --tls-key must be supplied together".into()),
     };
     secure_cookies |= tls.is_some();
+    let stopping = Arc::new(AtomicBool::new(false));
+    install_shutdown_handlers(&stopping)?;
     let diagnostics = vms_diagnostics::Journal::default();
     tracing_subscriber::registry()
         .with(
@@ -78,8 +88,23 @@ fn main() -> Result<(), StartupError> {
         &data_dir,
         secrets.as_ref(),
     )
-    .serve(server)?;
+    .serve_until(server, &stopping)?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn install_shutdown_handlers(stopping: &Arc<AtomicBool>) -> std::io::Result<()> {
+    use signal_hook::consts::signal::{SIGINT, SIGTERM};
+
+    signal_hook::flag::register(SIGINT, stopping.clone())?;
+    signal_hook::flag::register(SIGTERM, stopping.clone())?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn install_shutdown_handlers(stopping: &Arc<AtomicBool>) -> Result<(), ctrlc::Error> {
+    let stopping = stopping.clone();
+    ctrlc::set_handler(move || stopping.store(true, std::sync::atomic::Ordering::Release))
 }
 
 fn path_arg(
