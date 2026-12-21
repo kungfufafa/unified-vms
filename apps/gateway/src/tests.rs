@@ -2294,3 +2294,57 @@ fn streams_h264_fmp4_playback_from_simulated_recorder() {
     assert!(bytes.windows(4).any(|w| w == b"moof"));
     assert!(bytes.windows(4).any(|w| w == b"mdat"));
 }
+
+#[test]
+fn slow_fmp4_response_delivers_the_requested_video_range() {
+    // The recorder keeps sending past the requested ten seconds.
+    let rtsp = vms_simulator::SimServer::start(&vms_simulator::SimConfig {
+        port: 0,
+        cameras: 1,
+        width: 320,
+        height: 180,
+        fps: 25,
+        credentials: Some(("viewer".into(), "Sim-pass-123".into())),
+        replay_secs: Some(13),
+        ..Default::default()
+    })
+    .unwrap();
+    let f = Fixture::new();
+    assert_eq!(f.bootstrap().status(), 201);
+    let channel = f.add_channel(Vendor::Hikvision);
+    let db = Database::open(f.data_dir.join("vms.sqlite3")).unwrap();
+    let mut device = db.device(&channel.device_id).unwrap();
+    device.rtsp_port = rtsp.port;
+    let app = f.app.isolated_session();
+    let user = app.login("admin", ACCOUNT).unwrap().user;
+    let credential = vms_security::DeviceCredential::new("viewer", "Sim-pass-123");
+    app.save_device(&mut device, Some(&credential)).unwrap();
+    let sessions = auth::Sessions::default();
+    let token = sessions.issue(app, user.id);
+    let request = tiny_http::TestRequest::new()
+        .with_header(
+            tiny_http::Header::from_bytes("Authorization", format!("Bearer {token}")).unwrap(),
+        )
+        .into();
+    let session = sessions.get(&request).unwrap();
+    let start = chrono::Utc::now() - chrono::Duration::minutes(1);
+    let range = TimeRange::new(start, start + chrono::Duration::seconds(10)).unwrap();
+    let response = streams::Pool::default()
+        .playback_fmp4(session, channel.id, range)
+        .unwrap_or_else(|err| err.response());
+    assert_eq!(response.status_code().0, 200);
+
+    // Pause the response reader itself so socket buffering cannot hide a full playback queue.
+    thread::sleep(Duration::from_secs(11));
+    let mut video = Vec::new();
+    response.into_reader().read_to_end(&mut video).unwrap();
+    let frames: u32 = video
+        .windows(12)
+        .filter(|w| &w[..4] == b"trun")
+        .map(|w| u32::from_be_bytes(w[8..12].try_into().unwrap()))
+        .sum();
+    assert!(
+        (245..=255).contains(&frames),
+        "received {frames} frames for a 10 s range at 25 fps"
+    );
+}
