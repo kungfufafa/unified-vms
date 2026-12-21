@@ -259,7 +259,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
       <button className="rail-button" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => setShortcuts(true)}><Icon name="keyboard" /></button>
       <button className="rail-button" title="System settings" aria-label="System settings" aria-current={view === 'settings' ? 'page' : undefined} onClick={() => selectView('settings')}><Icon name="settings-2" /></button>
     </nav>
-    <header className="topbar">
+    <header className={`topbar${view === 'live' && focus ? ' has-focus' : ''}`}>
       <div className="topbar-start">{view === 'live' ? <>
         <button className="icon-button drawer-toggle" aria-expanded={drawer} aria-controls="sidebar" aria-label={drawer ? 'Hide camera drawer' : 'Show camera drawer'} title={drawer ? 'Hide camera drawer' : 'Show camera drawer'} onClick={() => setDrawer(!drawer)}><Icon name={drawer ? 'panel-left-close' : 'panel-left-open'} /></button><span className="vrule" />
         <button className="view-tab" aria-pressed={!focus && !siteId && !active} onClick={() => { setSite(''); resetWall(); }}>Free view</button>

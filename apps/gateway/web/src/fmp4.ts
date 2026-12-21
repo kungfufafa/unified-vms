@@ -24,7 +24,13 @@ export function supportsFmp4(codec = 'avc1.42e01e'): boolean {
 export type Fmp4StreamOptions = {
   signal: AbortSignal;
   live: boolean;
+  /** The video element started or resumed playing. */
   onPlaying?: (codec: string) => void;
+  /** The browser refused to start playback (autoplay policy); a tap on Play starts it. */
+  onBlocked?: () => void;
+  /** The whole clip arrived; playback goes on until the buffered footage is played. */
+  onReceived?: () => void;
+  /** The video element played to the end of everything it received. */
   onEnded?: () => void;
   onFallback?: (reason: string) => void;
   onError?: (reason: string) => void;
@@ -35,7 +41,7 @@ export async function attachFmp4Stream(
   url: string,
   options: Fmp4StreamOptions,
 ): Promise<void> {
-  const { signal, live, onPlaying, onEnded, onFallback, onError } = options;
+  const { signal, live, onPlaying, onBlocked, onReceived, onEnded, onFallback, onError } = options;
   const mse = getMseConstructor();
   if (!mse) {
     onFallback?.('Browser does not support MediaSource Extensions.');
@@ -93,9 +99,27 @@ export async function attachFmp4Stream(
   let cleaned = false;
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
 
+  const handlePlaying = () => {
+    if (!signal.aborted) onPlaying?.(codec);
+  };
+  const handleEnded = () => {
+    if (!signal.aborted && !live) onEnded?.();
+  };
+  const handleMediaError = () => {
+    if (signal.aborted || cleaned) return;
+    const decode = video.error?.code === MediaError.MEDIA_ERR_DECODE
+      || video.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED;
+    cleanup();
+    if (decode) onFallback?.('This browser could not decode the H.264 stream.');
+    else onError?.(video.error?.message || 'H.264 playback error.');
+  };
+
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
+    video.removeEventListener('playing', handlePlaying);
+    video.removeEventListener('ended', handleEnded);
+    video.removeEventListener('error', handleMediaError);
     if (reader) {
       reader.cancel().catch(() => undefined);
       reader = null;
@@ -114,6 +138,9 @@ export async function attachFmp4Stream(
   };
 
   signal.addEventListener('abort', cleanup, { once: true });
+  video.addEventListener('playing', handlePlaying);
+  video.addEventListener('ended', handleEnded);
+  video.addEventListener('error', handleMediaError);
   video.src = objectUrl;
 
   try {
@@ -212,8 +239,9 @@ export async function attachFmp4Stream(
             video.currentTime = Math.max(0, end - 0.3);
           }
         }
-        video.play().catch(() => undefined);
-        onPlaying?.(codec);
+        video.play().catch((err: unknown) => {
+          if (!signal.aborted && err instanceof DOMException && err.name === 'NotAllowedError') onBlocked?.();
+        });
       } else if (live && sourceBuffer.buffered.length > 0) {
         const end = sourceBuffer.buffered.end(sourceBuffer.buffered.length - 1);
         if (end - video.currentTime > 2.2) {
@@ -238,11 +266,11 @@ export async function attachFmp4Stream(
       if (live) {
         onError?.('Stream disconnected.');
       } else {
-        onEnded?.();
+        onReceived?.();
       }
     }
   } catch (err) {
-    if (!signal.aborted) {
+    if (!signal.aborted && !cleaned) {
       cleanup();
       onError?.(err instanceof Error ? err.message : 'H.264 playback error.');
     }

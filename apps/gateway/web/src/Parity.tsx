@@ -28,21 +28,53 @@ function spanDuration(start: string, end: string) {
   return `${Math.floor(mins / 60)}h ${mins % 60}m`;
 }
 
-function canShareFiles() {
-  return typeof navigator !== 'undefined' && typeof navigator.share === 'function';
-}
-
-async function shareClip(url: string, title: string) {
-  const safe = downloadPath(url);
-  if (!canShareFiles() || !safe) return;
+const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+const canShareFiles = canShare && typeof navigator.canShare === 'function' && (() => {
   try {
-    await navigator.share({
-      title,
-      url: new URL(safe, window.location.origin).toString(),
-    });
+    return navigator.canShare({ files: [new File([], 'clip.mp4', { type: 'video/mp4' })] });
   } catch {
-    // User cancelled share sheet
+    return false;
   }
+})();
+const LINK_NOTE = 'Recipients need a gateway account with export access to open this link.';
+
+/** Shares the MP4 itself where the browser can, else a link that needs gateway access. */
+function ShareButton({ url, name }: { url: string; name: string }) {
+  const [file, setFile] = useState<File | null>(null);
+  const [busy, setBusy] = useState(false);
+  const safe = downloadPath(url);
+  if (!canShare || !safe) return null;
+
+  const shareFile = async (clip: File) => {
+    try {
+      await navigator.share({ files: [clip], title: name });
+      setFile(null);
+    } catch (err) {
+      // The download outlasted the tap's permission to open the share sheet: keep the file for another tap.
+      if (err instanceof DOMException && err.name === 'NotAllowedError') setFile(clip);
+    }
+  };
+  const share = async () => {
+    if (file) return shareFile(file);
+    if (!canShareFiles) {
+      await navigator.share({ title: name, text: LINK_NOTE, url: new URL(safe, window.location.origin).toString() }).catch(() => undefined);
+      return;
+    }
+    setBusy(true);
+    try {
+      const response = await fetch(safe, { credentials: 'same-origin' });
+      if (!response.ok) throw new Error(`Download failed (${response.status}).`);
+      const clip = new File([await response.blob()], name, { type: 'video/mp4' });
+      if (navigator.canShare({ files: [clip] })) await shareFile(clip);
+    } catch {
+      // The share sheet was dismissed or the download failed; Download MP4 still works.
+    } finally {
+      setBusy(false);
+    }
+  };
+  return <button type="button" disabled={busy} title={canShareFiles ? 'Share the MP4 file' : LINK_NOTE} onClick={() => void share()}>
+    {busy ? 'Preparing…' : file ? 'Share file' : canShareFiles ? 'Share' : 'Share link'}
+  </button>;
 }
 
 const QUICK_RANGES: { label: string; ms: number | 'today' }[] = [
@@ -169,7 +201,7 @@ function RecordingTools({
       <video className="export-preview" controls playsInline preload="metadata" src={inlinePreviewUrl(clip.download_url)} />
       <div className="export-actions">
         <a className="button primary" href={downloadPath(clip.download_url)} download={clip.filename}>Download MP4 · {size(clip.bytes)}</a>
-        {canShareFiles() && <button type="button" onClick={() => void shareClip(clip.download_url, clip.filename)}>Share</button>}
+        <ShareButton url={clip.download_url} name={clip.filename} />
       </div>
       {notice && <p className="meta">{notice}</p>}
       <small className="meta">SHA-256: {clip.sha256.slice(0, 16)}…</small>
@@ -263,7 +295,7 @@ export function ExportsPanel() {
               {open ? 'Hide preview' : 'Preview'}
             </button>
             <a className="button primary" href={downloadPath(file.download_url)} download={file.name}>Download MP4</a>
-            {canShareFiles() && <button type="button" onClick={() => void shareClip(file.download_url, file.name)}>Share</button>}
+            <ShareButton url={file.download_url} name={file.name} />
           </div>
         </div>
         {open && <video className="export-preview" controls playsInline preload="metadata" src={inlinePreviewUrl(file.download_url)} />}

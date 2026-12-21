@@ -88,7 +88,7 @@ export function Wall({ channels, quality, columns, onFocus, onSelect, selected }
       } catch {
         if (signal.aborted) return;
         try {
-          const { label } = await api<{ label: string }>(cameraPath(id, 'status', quality), { signal });
+          const { label } = await api<{ label: string }>(cameraPath(id, 'status', quality) + '&transport=mjpeg', { signal });
           state(id, label === 'Playing' ? 'Waiting for video' : label);
         } catch {
           state(id, 'Unavailable');
@@ -186,6 +186,9 @@ export function FocusVideo({
           attempt = 0;
           setLabel('Playing');
         },
+        onBlocked: () => {
+          if (!cancelled) setLabel('Paused · tap to play');
+        },
         onFallback: reason => {
           if (cancelled) return;
           setFallbackNote(reason);
@@ -235,7 +238,7 @@ export function FocusVideo({
     }
     async function status() {
       try {
-        const data = await api<{ label: string }>(cameraPath(channel.id, 'status', quality), { signal: controller.signal });
+        const data = await api<{ label: string }>(cameraPath(channel.id, 'status', quality) + '&transport=mjpeg', { signal: controller.signal });
         if (!controller.signal.aborted) setLabel(retry === undefined ? data.label : 'Reconnecting');
       } catch {
         if (!controller.signal.aborted) setLabel('Unavailable');
@@ -258,7 +261,7 @@ export function FocusVideo({
 
   return <div className="tile focus-video">
     {transport === 'fmp4'
-      ? <video ref={video} autoPlay muted playsInline />
+      ? <video ref={video} autoPlay muted playsInline onClick={() => { if (video.current?.paused) void video.current.play().catch(() => undefined); }} />
       : <img alt="" ref={image} />}
     <CameraLabel
       channel={channel}
@@ -289,17 +292,17 @@ export function PlaybackVideo({
   const [paused, setPaused] = useState(false);
   const [speed, setSpeed] = useState(1);
   const [elapsed, setElapsed] = useState(0);
-  const [buffered, setBuffered] = useState(0);
 
   const query = new URLSearchParams({ start: range.start, end: range.end }).toString();
-  const firstHourOnly = new Date(range.end).getTime() - new Date(range.start).getTime() > 3_600_000;
+  const rangeMs = new Date(range.end).getTime() - new Date(range.start).getTime();
+  const firstHourOnly = rangeMs > 3_600_000;
+  const clipSeconds = Math.min(rangeMs, 3_600_000) / 1000;
 
   useEffect(() => {
     setTransport(mode !== 'mjpeg' && supportsFmp4() ? 'fmp4' : 'mjpeg');
     setPaused(false);
     setSpeed(1);
     setElapsed(0);
-    setBuffered(0);
   }, [channel.id, range.start, range.end, mode]);
 
   useEffect(() => {
@@ -316,8 +319,16 @@ export function PlaybackVideo({
       onPlaying: () => {
         if (!controller.signal.aborted) setLabel('Playing');
       },
+      onBlocked: () => {
+        if (controller.signal.aborted) return;
+        setPaused(true);
+        setLabel('Paused · tap Play');
+      },
       onEnded: () => {
-        if (!controller.signal.aborted) setLabel(firstHourOnly ? 'End of first hour' : 'End of clip');
+        if (controller.signal.aborted) return;
+        // Footage that stops well short of the range means the recorder ended the replay early.
+        const complete = element.currentTime >= clipSeconds - 3;
+        setLabel(!complete ? 'Recording ended early' : firstHourOnly ? 'End of first hour' : 'End of clip');
       },
       onFallback: () => {
         if (!controller.signal.aborted) setTransport('mjpeg');
@@ -327,25 +338,28 @@ export function PlaybackVideo({
       },
     });
 
-    const onTime = () => {
-      setElapsed(element.currentTime);
-      if (element.buffered.length > 0) {
-        setBuffered(element.buffered.end(element.buffered.length - 1));
-      }
-    };
+    const onTime = () => setElapsed(element.currentTime);
     const onPlay = () => setPaused(false);
-    const onPause = () => setPaused(true);
+    const onPause = () => {
+      setPaused(true);
+      if (!element.ended) setLabel('Paused');
+    };
+    const onWaiting = () => {
+      if (!element.paused) setLabel('Buffering');
+    };
     element.addEventListener('timeupdate', onTime);
     element.addEventListener('play', onPlay);
     element.addEventListener('pause', onPause);
+    element.addEventListener('waiting', onWaiting);
 
     return () => {
       controller.abort();
       element.removeEventListener('timeupdate', onTime);
       element.removeEventListener('play', onPlay);
       element.removeEventListener('pause', onPause);
+      element.removeEventListener('waiting', onWaiting);
     };
-  }, [channel.id, query, transport]);
+  }, [channel.id, query, transport, clipSeconds, firstHourOnly]);
 
   useEffect(() => {
     if (transport !== 'mjpeg') return;
@@ -437,7 +451,7 @@ export function PlaybackVideo({
             </button>
           ))}
         </div>
-        <span className="meta playback-time">{formatDuration(elapsed)} / {formatDuration(buffered)}</span>
+        <span className="meta playback-time">{formatDuration(elapsed)} / {formatDuration(clipSeconds)}</span>
       </>}
       {firstHourOnly && <span className="meta">First hour only</span>}
       <button type="button" onClick={toggleFullscreen}>Fullscreen</button>

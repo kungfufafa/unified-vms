@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gst::prelude::*;
@@ -76,7 +76,10 @@ pub fn sha256_file(path: &Path) -> VmsResult<(String, u64)> {
     Ok((hex::encode(hasher.finalize()), total))
 }
 
-/// Remux `source` into `output` (MP4) for at most `max_duration`, then hash it and write
+/// How long past `max_duration` of wall time an export waits for a slow source.
+const STALL_SLACK: Duration = Duration::from_secs(10);
+
+/// Remux `source` into `output` (MP4) for at most `max_duration` of video, then hash it and write
 /// `output.json` with the metadata, size and SHA-256.
 pub fn export_clip(
     source: &MediaSource,
@@ -159,6 +162,7 @@ fn remux(
     cancel: &AtomicBool,
     attempt: &mut RtspAttempt,
 ) -> VmsResult<()> {
+    let limit = gst::ClockTime::from_nseconds(u64::try_from(max.as_nanos()).unwrap_or(u64::MAX));
     let pipeline = gst::Pipeline::new();
     let src = make("rtspsrc")?;
     src.set_property("location", rtsp.uri);
@@ -172,6 +176,8 @@ fn remux(
     gst::Element::link_many([&mux, &sink]).map_err(|e| media_err(e.to_string()))?;
 
     let linked = Arc::new(AtomicBool::new(false));
+    let full = Arc::new(AtomicBool::new(false));
+    let filled = full.clone();
     let (pl, mux_w, flag) = (pipeline.downgrade(), mux.downgrade(), linked.clone());
     src.connect_pad_added(move |_, pad| {
         if flag.load(Ordering::SeqCst) {
@@ -211,6 +217,21 @@ fn remux(
         if p_src.link(&mux_pad).is_err() {
             return;
         }
+        // The clip ends after `max` of video, however fast or long the source sends it.
+        let first = AtomicU64::new(u64::MAX);
+        let filled = filled.clone();
+        p_src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            let Some(ts) = info.buffer().and_then(|b| b.dts_or_pts()) else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let ts = ts.nseconds();
+            let _ = first.compare_exchange(u64::MAX, ts, Ordering::SeqCst, Ordering::SeqCst);
+            if ts.saturating_sub(first.load(Ordering::SeqCst)) >= limit.nseconds() {
+                filled.store(true, Ordering::SeqCst);
+                return gst::PadProbeReturn::Drop;
+            }
+            gst::PadProbeReturn::Ok
+        });
         let _ = d.sync_state_with_parent();
         let _ = p.sync_state_with_parent();
         if pad.link(&d_sink).is_ok() {
@@ -251,7 +272,10 @@ fn remux(
             }
         }
         match eos_deadline {
-            None if start.elapsed() >= max || cancel.load(Ordering::SeqCst) => {
+            None if full.load(Ordering::SeqCst)
+                || start.elapsed() >= max + STALL_SLACK
+                || cancel.load(Ordering::SeqCst) =>
+            {
                 // mp4mux only writes a playable file after EOS.
                 pipeline.send_event(gst::event::Eos::new());
                 eos_deadline = Some(Instant::now() + Duration::from_secs(10));

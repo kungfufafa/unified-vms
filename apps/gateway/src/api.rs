@@ -491,9 +491,14 @@ impl Gateway {
                             }
                             let quality = quality(query)?;
                             match *operation {
-                                "status" => {
-                                    Ok(json_response(200, self.streams.status(&id, quality)))
-                                }
+                                "status" => Ok(json_response(
+                                    200,
+                                    self.streams.status(
+                                        &id,
+                                        quality,
+                                        parameter(query, "transport") == Some("mjpeg"),
+                                    ),
+                                )),
                                 "snapshot.jpg" => self.streams.snapshot(app, id, quality),
                                 "stream.mp4" => self.streams.fmp4(session, id, quality),
                                 _ => self.streams.mjpeg(

@@ -26,6 +26,17 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(83);
 pub(super) const MAX_STREAMS: usize = 48;
 const MAX_VIEWERS: usize = 36;
 const MAX_PLAYBACK_VIEWERS: usize = 16;
+/// The longest stretch of recording one playback request asks the recorder for.
+const MAX_PLAYBACK_SECS: i64 = 3600;
+
+/// `range`, cut to its first hour, so the recorder is only asked for what is played.
+pub(crate) fn cap_playback_range(range: TimeRange) -> TimeRange {
+    let limit = range.start + chrono::Duration::seconds(MAX_PLAYBACK_SECS);
+    TimeRange {
+        start: range.start,
+        end: range.end.min(limit),
+    }
+}
 const MAX_PREVIEW_VIEWERS: usize = 4;
 const BOUNDARY: &str = "uvmsframe";
 const MULTIPART: &str = "multipart/x-mixed-replace; boundary=uvmsframe";
@@ -300,12 +311,17 @@ impl Pool {
         if offline { "offline" } else { "unknown" }
     }
 
-    pub(crate) fn status(&self, id: &ChannelId, quality: StreamQuality) -> Value {
-        let fmp4_slot = self
-            .fmp4_entries
-            .lock()
-            .get(&(id.clone(), quality))
-            .cloned();
+    /// The stream status of `id`: the H.264/fMP4 session when one is open, else MJPEG. With
+    /// `mjpeg_only`, always the MJPEG session, for a viewer showing the MJPEG fallback.
+    pub(crate) fn status(&self, id: &ChannelId, quality: StreamQuality, mjpeg_only: bool) -> Value {
+        let fmp4_slot = if mjpeg_only {
+            None
+        } else {
+            self.fmp4_entries
+                .lock()
+                .get(&(id.clone(), quality))
+                .cloned()
+        };
         if let Some(slot) = fmp4_slot {
             let Some(guard) = slot.stream.try_lock() else {
                 return json!({
@@ -451,6 +467,7 @@ impl Pool {
         id: ChannelId,
         range: TimeRange,
     ) -> Result<ResponseBox> {
+        let range = cap_playback_range(range);
         let viewer = self.claim_playback(false)?;
         let d = session.app.playback_stream(&id, range)?;
         let source = if d.uri.starts_with("https://") {
@@ -548,6 +565,7 @@ impl Pool {
         range: TimeRange,
         preview: bool,
     ) -> Result<ResponseBox> {
+        let range = cap_playback_range(range);
         let viewer = self.claim_playback(preview)?;
         let d = if preview {
             session.app.preview_stream(&id, range)?

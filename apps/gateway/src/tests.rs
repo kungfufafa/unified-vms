@@ -1905,6 +1905,9 @@ fn streams_h264_fmp4_passthrough_and_reports_codec_in_status() {
     assert_eq!(status["state"], "Playing");
     assert_eq!(status["transport"], "fmp4");
     assert_eq!(status["codec"], codec);
+    // A viewer showing the MJPEG fallback reads the MJPEG session, not the fMP4 one.
+    let mjpeg_status = body(f.get(&(path("status") + "&transport=mjpeg"), cookie), 200);
+    assert_ne!(mjpeg_status["transport"], "fmp4");
 
     // MJPEG fallback remains available alongside fMP4.
     let mut fallback = f.get(&(path("stream.mjpeg") + "&frames=1"), cookie);
@@ -1916,6 +1919,93 @@ fn streams_h264_fmp4_passthrough_and_reports_codec_in_status() {
         .read_to_end(&mut mjpeg_bytes)
         .unwrap();
     assert!(mjpeg_bytes.starts_with(b"--uvmsframe\r\n"));
+}
+
+/// The `mvhd` duration of an MP4, in seconds.
+fn mp4_duration_secs(bytes: &[u8]) -> f64 {
+    let at = bytes.windows(4).position(|w| w == b"mvhd").unwrap();
+    let body = &bytes[at + 4..];
+    let be32 = |range: std::ops::Range<usize>| u32::from_be_bytes(body[range].try_into().unwrap());
+    if body[0] == 1 {
+        let duration = u64::from_be_bytes(body[24..32].try_into().unwrap());
+        duration as f64 / f64::from(be32(20..24))
+    } else {
+        f64::from(be32(16..20)) / f64::from(be32(12..16))
+    }
+}
+
+#[test]
+fn recorder_exports_are_as_long_as_the_requested_range() {
+    use vms_simulator::isapi::{IsapiConfig, IsapiServer};
+
+    vms_media::init().unwrap();
+    // No replay length: the recorder keeps sending past the range end, as a live replay can.
+    let rtsp = vms_simulator::SimServer::start(&vms_simulator::SimConfig {
+        port: 0,
+        cameras: 1,
+        width: 320,
+        height: 180,
+        credentials: Some(("viewer".into(), "Sim-pass-123".into())),
+        ..Default::default()
+    })
+    .unwrap();
+    let isapi = IsapiServer::start(IsapiConfig {
+        port: 0,
+        cameras: 1,
+        username: "viewer".into(),
+        password: "Sim-pass-123".into(),
+    })
+    .unwrap();
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let site = body(
+        f.post("/api/sites", json!({"name":"Lab","timezone":"UTC"}), cookie),
+        201,
+    );
+    let recorder = body(
+        f.post(
+            "/api/devices",
+            json!({
+                "site_id":site["id"], "name":"Simulator", "brand":"hikvision", "mode":"local",
+                "host":"127.0.0.1", "http_port":isapi.port, "rtsp_port":rtsp.port,
+                "username":"viewer", "password":"Sim-pass-123",
+            }),
+            cookie,
+        ),
+        201,
+    );
+    let channel = recorder["channels"][0]["id"].as_str().unwrap();
+    let now = chrono::Utc::now();
+    let clip = body(
+        f.post(
+            &format!("/api/channels/{channel}/exports"),
+            json!({
+                "start": (now - chrono::Duration::seconds(60)).to_rfc3339(),
+                "end": (now - chrono::Duration::seconds(57)).to_rfc3339(),
+            }),
+            cookie,
+        ),
+        200,
+    );
+    let mut file = f.get(clip["download_url"].as_str().unwrap(), cookie);
+    assert_eq!(file.status(), 200);
+    let secs = mp4_duration_secs(&file.body_mut().read_to_vec().unwrap());
+    assert!(
+        (2.0..=3.2).contains(&secs),
+        "exported {secs:.2} s for a 3 s range"
+    );
+}
+
+#[test]
+fn playback_ranges_are_cut_to_one_hour_before_reaching_the_recorder() {
+    let start = chrono::Utc::now();
+    let day = TimeRange::new(start, start + chrono::Duration::hours(6)).unwrap();
+    let capped = crate::streams::cap_playback_range(day);
+    assert_eq!(capped.start, start);
+    assert_eq!(capped.end, start + chrono::Duration::hours(1));
+    let short = TimeRange::new(start, start + chrono::Duration::minutes(5)).unwrap();
+    assert_eq!(crate::streams::cap_playback_range(short), short);
 }
 
 #[test]
