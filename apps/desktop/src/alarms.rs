@@ -346,26 +346,20 @@ impl Root {
             changed = true;
             match msg {
                 Msg::GatewayAlarm(event) => {
-                    let Some(kind) = [
-                        AlarmKind::Motion,
-                        AlarmKind::LineCrossing,
-                        AlarmKind::Intrusion,
-                        AlarmKind::AlarmInput,
-                        AlarmKind::Tamper,
-                        AlarmKind::VideoLoss,
-                    ]
-                    .into_iter()
-                    .find(|kind| kind.label() == event.kind) else {
+                    let Some(kind) = AlarmKind::ALL
+                        .into_iter()
+                        .find(|kind| kind.label() == event.kind)
+                    else {
                         continue;
                     };
-                    self.push_alarm(event.channel_id, kind, event.received_at);
+                    self.push_alarm(event.channel_id, kind, event.received_at, event.notify);
                 }
                 Msg::Watch(device, AlarmWatch::Connected) => {
                     self.alarms.down.retain(|(id, ..)| *id != device);
                 }
                 Msg::Watch(_, AlarmWatch::Disconnected) => {}
-                Msg::Watch(_, AlarmWatch::Alarm(channel, kind)) => {
-                    self.push_alarm(channel, kind, Utc::now());
+                Msg::Watch(_, AlarmWatch::Alarm(channel, kind, at, notify)) => {
+                    self.push_alarm(channel, kind, at, notify);
                 }
                 Msg::Down(device, why) => {
                     let name = self
@@ -384,7 +378,7 @@ impl Root {
         }
     }
 
-    fn push_alarm(&mut self, channel: ChannelId, kind: AlarmKind, at: DateTime<Utc>) {
+    fn push_alarm(&mut self, channel: ChannelId, kind: AlarmKind, at: DateTime<Utc>, notify: bool) {
         let Some(ch) = self.find_channel(&channel) else {
             return;
         };
@@ -402,7 +396,7 @@ impl Root {
             first: at,
             last: at,
         };
-        if note_alarm(&mut self.alarms.rows, row.clone(), MAX_ALARMS) {
+        if note_alarm(&mut self.alarms.rows, row.clone(), MAX_ALARMS) && notify {
             if self.page != Page::Events {
                 self.alarms.unseen += 1;
             }
@@ -416,7 +410,12 @@ impl Root {
     }
 
     /// Shows the camera of an alarm in the live view.
-    fn view_alarm(&mut self, channel: &ChannelId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn view_alarm(
+        &mut self,
+        channel: &ChannelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.alarms.toasts.retain(|(r, _)| &r.channel != channel);
         let Some(ch) = self.find_channel(channel) else {
             self.set_status("That camera isn't in the list any more", true);
@@ -426,14 +425,19 @@ impl Root {
         let shown = self
             .tiles
             .iter()
-            .any(|t| t.channel.as_ref().is_some_and(|(id, _)| *id == ch.id));
-        if !shown {
+            .position(|t| t.channel.as_ref().is_some_and(|(id, _)| *id == ch.id));
+        if let Some(index) = shown {
+            self.select_tile(index, window, cx);
+        } else {
+            if self.active_view != crate::location_rules::ActiveView::Free {
+                self.open_free_view(window, cx);
+            }
             self.assign_channel(&ch, window, cx);
         }
         cx.notify();
     }
 
-    /// Jumps directly into under-wall playback starting 10 seconds before the alarm fired.
+    /// Jumps directly into under-wall playback 30 seconds either side of the alarm.
     pub fn play_alarm_pre_roll(
         &mut self,
         row: &AlarmRow,
@@ -459,13 +463,16 @@ impl Root {
                 .position(|t| t.channel.as_ref().is_some_and(|(id, _)| *id == ch.id))
         };
         if find_idx(self).is_none() {
+            if self.active_view != crate::location_rules::ActiveView::Free {
+                self.open_free_view(window, cx);
+            }
             self.assign_channel(&ch, window, cx);
         }
         let Some(idx) = find_idx(self) else {
             return cx.notify();
         };
-        let start = row.first - ChronoDuration::seconds(10);
-        let end = (row.last + ChronoDuration::seconds(20)).max(start + ChronoDuration::seconds(30));
+        let start = row.first - ChronoDuration::seconds(30);
+        let end = row.first + ChronoDuration::seconds(30);
         let Ok(range) = TimeRange::new(start, end) else {
             return cx.notify();
         };
@@ -576,7 +583,7 @@ impl Root {
                                             icon_label_button(
                                                 ("alarm-preroll", i),
                                                 crate::assets::ICON_HISTORY,
-                                                "Play 10s before",
+                                                "Play ±30s",
                                             )
                                             .h(px(26.))
                                             .on_click(

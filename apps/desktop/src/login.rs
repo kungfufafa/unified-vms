@@ -816,7 +816,7 @@ impl Root {
         self.stop_talk();
         self.sync_playback = false;
         self.found = crate::device_tools::FoundDevices::default();
-        self.events = crate::events::EventsState::new();
+        self.events = crate::events::EventsState::new(cx);
         self.alarms = crate::alarms::LiveAlarms::new();
         self.selected_row = None;
         self.active_view = crate::location_rules::ActiveView::Free;

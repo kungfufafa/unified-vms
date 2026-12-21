@@ -23,6 +23,8 @@ pub struct EventRow {
 }
 
 pub struct EventsState {
+    pub history: crate::alarm_history::HistoryState,
+    pub history_generation: u64,
     /// How far back the search looks.
     pub hours: i64,
     pub rows: Vec<EventRow>,
@@ -40,8 +42,10 @@ pub struct EventsState {
 }
 
 impl EventsState {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Root>) -> Self {
         Self {
+            history: crate::alarm_history::HistoryState::new(cx),
+            history_generation: 0,
             hours: 6,
             rows: Vec::new(),
             more: false,
@@ -305,6 +309,7 @@ impl Root {
             .flex_col()
             .gap(px(12.))
             .child(self.render_live_alarms(cx))
+            .child(self.render_alarm_history(cx))
             .child(div().h(px(1.)).my(px(8.)).bg(hairline()))
             .child(
                 div()

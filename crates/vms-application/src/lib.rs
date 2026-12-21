@@ -11,6 +11,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod devices;
+mod events;
 mod setup;
 #[cfg(test)]
 mod test_support;

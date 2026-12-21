@@ -35,6 +35,7 @@ struct Event {
     device_id: DeviceId,
     kind: &'static str,
     received_at: DateTime<Utc>,
+    notify: bool,
 }
 
 #[derive(Serialize)]
@@ -134,8 +135,8 @@ impl Hub {
                 let result = app.watch_alarms(&worker.id, &worker.stop, |event| match event {
                     AlarmWatch::Connected => worker.connected.store(true, Ordering::Release),
                     AlarmWatch::Disconnected => worker.connected.store(false, Ordering::Release),
-                    AlarmWatch::Alarm(channel_id, kind) => {
-                        let event = Event { device_id: worker.id.clone(), channel_id, kind: kind.label(), received_at: Utc::now() };
+                    AlarmWatch::Alarm(channel_id, kind, received_at, notify) => {
+                        let event = Event { device_id: worker.id.clone(), channel_id, kind: kind.label(), received_at, notify };
                         {
                             let mut events = events.lock();
                             if worker.stop.load(Ordering::Acquire) {
@@ -147,6 +148,7 @@ impl Hub {
                             events.push_front(event.clone());
                         }
                         if let Some(push) = &push
+                            && notify
                             && !worker.stop.load(Ordering::Acquire)
                         {
                             push.enqueue(&subscriptions, &event);

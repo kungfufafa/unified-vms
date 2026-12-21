@@ -714,6 +714,16 @@ fn check_alarm_watch_edit(change: &str) {
             .unwrap();
     }
     if change == "video" {
+        let target = json!({"kind":"channel","id":channel.id});
+        assert_eq!(
+            f.put(
+                "/api/alarms/notification-rules",
+                json!({"target":target,"rules":{"mutes":[{"from":"2020-01-01T00:00:00Z"}]}}),
+                cookie
+            )
+            .status(),
+            204
+        );
         let mut renamed = channel.clone();
         renamed.name = "Renamed camera".into();
         db.upsert_channel(&renamed).unwrap();
@@ -738,11 +748,15 @@ fn check_alarm_watch_edit(change: &str) {
             let status = body(f.get("/api/alarms", cookie), 200);
             if status["events"][0]["channel_id"] == channel.id.as_str() {
                 assert_eq!(status["supported_devices"][0]["connected"], true);
+                assert_eq!(status["events"][0]["notify"], false);
                 break;
             }
             assert!(std::time::Instant::now() < until, "alarm event was lost");
             thread::sleep(Duration::from_millis(10));
         }
+        let history = body(f.post("/api/alarms/history", json!({}), cookie), 200);
+        assert_eq!(history["events"][0]["channel_id"], channel.id.as_str());
+        assert_eq!(history["events"][0]["kind"], "motion");
         assert!(original.try_recv().unwrap().is_none());
         finish.send(()).unwrap();
         response.join().unwrap();
@@ -771,6 +785,121 @@ fn check_alarm_watch_edit(change: &str) {
 }
 
 const ALARM_XML: &str = "<EventNotificationAlert><channelID>1</channelID><eventType>VMD</eventType><eventState>active</eventState></EventNotificationAlert>";
+
+#[test]
+fn alarm_history_scopes_filters_pages_and_audits_acknowledgments() {
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let admin = session(&login);
+    let camera = f.add_channel(Vendor::Hikvision);
+    let private = f.add_channel(Vendor::GenericRtsp);
+    let db = Database::open(f.data_dir.join("vms.sqlite3")).unwrap();
+    let device = db.device(&camera.device_id).unwrap();
+    let at: chrono::DateTime<chrono::Utc> = "2026-05-04T10:00:00Z".parse().unwrap();
+    let record = |kind, seconds| {
+        db.record_alarm(
+            &device,
+            &camera,
+            kind,
+            at + chrono::Duration::seconds(seconds),
+        )
+        .unwrap()
+    };
+    record(vms_domain::AlarmKind::Motion, 0);
+    record(vms_domain::AlarmKind::Motion, 30);
+    record(vms_domain::AlarmKind::Motion, 120);
+    record(vms_domain::AlarmKind::Tamper, 130);
+    db.record_alarm(
+        &db.device(&private.device_id).unwrap(),
+        &private,
+        vms_domain::AlarmKind::Motion,
+        at + chrono::Duration::seconds(140),
+    )
+    .unwrap();
+    let account = json!({"username":"operator","display_name":"Operator","password":ACCOUNT,"role":"operator",
+        "grants":[{"site_id":device.site_id,"action":"view_live"}]});
+    assert_eq!(f.post("/api/users", account, admin).status(), 201);
+    let login = f.login("operator", ACCOUNT);
+    let operator = session(&login);
+    assert_eq!(f.post("/api/alarms/history", json!({}), "").status(), 401);
+    let private_filter = json!({"filter":{"channel_id":private.id}});
+    let hidden = body(
+        f.post("/api/alarms/history", private_filter.clone(), admin),
+        200,
+    );
+    let hidden_id = &hidden["events"][0]["id"];
+    assert_eq!(
+        body(f.post("/api/alarms/history", private_filter, operator), 200)["events"],
+        json!([])
+    );
+    assert_eq!(
+        f.post("/api/alarms/acknowledge", json!({"id":hidden_id}), operator)
+            .status(),
+        404
+    );
+    let filter = json!({"site_id":device.site_id,"channel_id":camera.id,"kind":"motion",
+        "from":at, "to":at+chrono::Duration::minutes(4),"acknowledged":false});
+    let first = body(
+        f.post(
+            "/api/alarms/history",
+            json!({"filter":filter,"limit":1}),
+            operator,
+        ),
+        200,
+    );
+    assert_eq!(first["events"].as_array().unwrap().len(), 1);
+    let second = body(
+        f.post(
+            "/api/alarms/history",
+            json!({"filter":filter,"limit":1,"cursor":first["next"]}),
+            operator,
+        ),
+        200,
+    );
+    let alarm = &second["events"][0];
+    assert_eq!(alarm["first_at"], json!(at));
+    assert_eq!(alarm["last_at"], json!(at + chrono::Duration::seconds(30)));
+    assert_eq!(second["next"], Value::Null);
+    let ack = json!({"id":alarm["id"]});
+    let updated = body(
+        f.post("/api/alarms/acknowledge", ack.clone(), operator),
+        200,
+    );
+    assert_eq!(updated["acknowledgment"]["username"], "operator");
+    assert_eq!(
+        body(f.post("/api/alarms/acknowledge", ack, admin), 200),
+        updated
+    );
+    assert_eq!(
+        body(
+            f.post(
+                "/api/alarms/history",
+                json!({"filter":{"acknowledged":true}}),
+                operator
+            ),
+            200
+        )["events"],
+        json!([updated])
+    );
+    assert_eq!(
+        db.audit_events(100)
+            .unwrap()
+            .iter()
+            .filter(|a| a.action == "alarm.acknowledge")
+            .count(),
+        1
+    );
+    db.verify_audit_chain().unwrap();
+    assert_eq!(
+        f.put(
+            "/api/alarms/notification-rules",
+            json!({"target":{"kind":"site","id":device.site_id},"rules":{}}),
+            operator
+        )
+        .status(),
+        403
+    );
+}
 
 #[test]
 fn user_management_round_trips_grants_and_enforces_roles() {

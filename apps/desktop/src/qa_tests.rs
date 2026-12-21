@@ -637,6 +637,36 @@ async fn qa_live_simulator_streaming_maximize_tour_inspector_and_playback(cx: &m
         rec_b.origin.y >= grid_b.bottom() - px(2.),
         "recordings tray ({rec_b:?}) must sit below live-grid ({grid_b:?})"
     );
+
+    vcx.update_window(win_handle, |_, window, cx| {
+        view.update(cx, |root, cx| {
+            let first = chrono::Utc::now() - chrono::Duration::hours(1);
+            let row = AlarmRow {
+                channel: channels[0].id.clone(),
+                camera: channels[0].name.clone(),
+                device: dev.name.clone(),
+                kind: AlarmKind::Motion,
+                first,
+                last: first + chrono::Duration::minutes(5),
+            };
+            root.switch_page(Page::Events, window, cx);
+            root.play_alarm_pre_roll(&row, window, cx);
+            assert_eq!(root.page, Page::Live);
+            assert!(root.show_recordings);
+            assert_eq!(root.rec.channel.as_ref(), Some(&row.channel));
+            assert_eq!(
+                root.rec.range,
+                Some(
+                    TimeRange::new(
+                        first - chrono::Duration::seconds(30),
+                        first + chrono::Duration::seconds(30),
+                    )
+                    .unwrap()
+                )
+            );
+        });
+    })
+    .unwrap();
 }
 
 #[gpui::test]
