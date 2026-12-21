@@ -455,6 +455,43 @@ impl Backend {
         }
     }
 
+    pub fn alarm_history(
+        &self,
+        filter: &AlarmFilter,
+        cursor: Option<&AlarmCursor>,
+        limit: usize,
+    ) -> VmsResult<AlarmPage> {
+        match self {
+            Self::Local(app) => app.alarm_history(filter, cursor, limit),
+            Self::Remote(app) => app.alarm_history(filter, cursor, limit),
+        }
+    }
+
+    pub fn acknowledge_alarm(&self, id: &AlarmId) -> VmsResult<StoredAlarm> {
+        match self {
+            Self::Local(app) => app.acknowledge_alarm(id),
+            Self::Remote(app) => app.acknowledge_alarm(id),
+        }
+    }
+
+    pub fn notification_rules(&self, target: &NotificationTarget) -> VmsResult<NotificationRules> {
+        match self {
+            Self::Local(app) => app.notification_rules(target),
+            Self::Remote(app) => app.notification_rules(target),
+        }
+    }
+
+    pub fn set_notification_rules(
+        &self,
+        target: &NotificationTarget,
+        rules: &NotificationRules,
+    ) -> VmsResult<()> {
+        match self {
+            Self::Local(app) => app.set_notification_rules(target, rules),
+            Self::Remote(app) => app.set_notification_rules(target, rules),
+        }
+    }
+
     local_only! {
         fn bootstrap_admin(user: &str, display: &str, pass: &str) -> User;
         fn set_remembered_login(user: &str, pass: &str, auto_login: bool) -> ();

@@ -1,22 +1,28 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, message, type Channel } from './api';
+import { api, message, type Channel, type Site } from './api';
+import { AlarmHistory } from './AlarmHistory';
+import { alarmPlayback, siteTime } from './alarmUtils';
 import { Icon } from './Chrome';
 import type { PlaybackRange } from './Parity';
 
-type Alarm = { channel_id?: string; device_id: string; device_name?: string; kind: string; received_at: string };
-type Row = Alarm & { last: string };
-type Status = { supported_devices: { id: string; name: string; connected: boolean }[]; watching: boolean; events: Alarm[]; push_available: boolean; health_available: boolean };
+type Alarm = { channel_id?: string; device_id: string; device_name?: string; kind: string; received_at: string; notify?: boolean };
+type Row = Alarm & { last: string; firstNotifiable?: Alarm };
+type Status = { supported_devices: { id: string; name: string; connected: boolean; state: 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'failed'; error: string | null }[]; watching: boolean; events: Alarm[]; push_available: boolean; health_available: boolean };
+const recorderState = { idle: 'Not watching', connecting: 'Connecting', connected: 'Connected', reconnecting: 'Reconnecting', failed: 'Watch failed' };
 type Toast = { row: Row; until: number };
 const key = (alarm: Alarm) => `${alarm.channel_id ?? alarm.device_id}:${alarm.kind}:${alarm.received_at}`;
 const sameKind = (a: Alarm, b: Alarm) => a.channel_id === b.channel_id && a.device_id === b.device_id && a.kind === b.kind;
-const time = (alarm: Alarm) => new Date(alarm.received_at).toLocaleTimeString();
 
 function rows(events: Alarm[]) {
   const result: Row[] = [];
   for (const event of [...events].reverse()) {
     const previous = event.channel_id && result.find(row => sameKind(row, event) && Date.parse(event.received_at) - Date.parse(row.last) <= 60_000);
-    if (previous) previous.last = event.received_at;
-    else result.unshift({ ...event, last: event.received_at });
+    if (previous) {
+      previous.last = event.received_at;
+      if (event.notify !== false) previous.firstNotifiable ??= event;
+    } else {
+      result.unshift({ ...event, last: event.received_at, firstNotifiable: event.notify === false ? undefined : event });
+    }
   }
   return result;
 }
@@ -33,8 +39,9 @@ function decodeKey(value: string) {
   return Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), char => char.charCodeAt(0));
 }
 
-export function Alarms({ visible, channels, open }: {
-  visible: boolean; channels: Channel[]; open: (id: string, preRoll?: PlaybackRange) => void;
+export function Alarms({ visible, sites, channels, canManageDevices, open }: {
+  visible: boolean; sites: Site[]; channels: Channel[]; canManageDevices: boolean;
+  open: (id: string, preRoll?: PlaybackRange) => void;
 }) {
   const [status, setStatus] = useState<Status>();
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -59,8 +66,9 @@ export function Alarms({ visible, channels, open }: {
         const data = await api<Status>('/alarms', { signal });
         if (!signal.aborted && epoch === mutation.current && epoch % 2 === 0) {
           const grouped = rows(data.events);
-          const arriving = grouped.filter(row => seen.current && !seen.current.has(key(row)) && (row.channel_id ? data.watching : data.health_available));
-          seen.current = new Set(grouped.map(key));
+          const notifiable = grouped.flatMap(row => row.firstNotifiable ? [{ ...row, ...row.firstNotifiable }] : []);
+          const arriving = notifiable.filter(row => seen.current && !seen.current.has(key(row)) && (row.channel_id ? data.watching : data.health_available));
+          seen.current = new Set(data.events.map(key));
           if (arriving.length) {
             const until = Date.now() + 12_000;
             setToasts(existing => [...arriving.map(row => ({ row, until })), ...existing.filter(({ row }) => !arriving.some(other => sameKind(row, other)))].slice(0, 3));
@@ -138,47 +146,54 @@ export function Alarms({ visible, channels, open }: {
     if (!row.channel_id) return;
     setToasts(items => items.filter(item => playback ? !sameKind(item.row, row) : item.row.channel_id !== row.channel_id));
     if (!playback) return open(row.channel_id);
-    const start = Date.parse(row.received_at) - 10_000;
-    const end = Math.max(Date.parse(row.last) + 20_000, start + 30_000);
-    open(row.channel_id, { start: new Date(start).toISOString(), end: new Date(end).toISOString() });
+    open(row.channel_id, alarmPlayback(row.received_at));
   }
 
   const channelFor = (alarm: Alarm) => channels.find(channel => channel.id === alarm.channel_id && channel.capabilities.live);
+  const time = (alarm: Alarm, channel?: Channel) => siteTime(alarm.received_at, sites.find(site => site.id === channel?.site_id)?.timezone);
   const events = rows(status?.events ?? []).filter(row => !row.channel_id || channelFor(row));
+  const recorders = status?.supported_devices ?? [];
+  const connected = recorders.filter(device => device.connected).length;
+  const failed = recorders.some(device => device.state === 'failed');
+  const headline = connected ? `Receiving alarms from ${connected} of ${recorders.length} recorders. New alarms pop up in this window.`
+    : status?.watching ? 'No recorder is connected. Alarms will resume when a recorder reconnects.'
+    : failed ? 'Alarm watching stopped. Check the recorder details below and retry watching.'
+    : 'Get told the moment a Hikvision or Dahua device on the local network reports motion or an alarm';
   return <>
     {visible && <section className="panel">
       <header className="section-head"><h2>Live alarms</h2>
         <button className={status?.watching ? '' : 'primary'} disabled={busy || pushBusy || !status || (!status.watching && !status.supported_devices.length)} onClick={() => void toggleWatch()}>
-          {status?.watching ? 'Stop watching' : 'Watch for alarms'}
+          {status?.watching ? 'Stop watching' : failed ? 'Retry watching' : 'Watch for alarms'}
         </button>
       </header>
-      <p className="muted">{status?.watching ? `Watching ${status.supported_devices.length} ${status.supported_devices.length === 1 ? 'device' : 'devices'}. A new alarm pops up in the corner of this window` :
-        'Get told the moment a Hikvision or Dahua device on the local network reports motion or an alarm'}</p>
-      {status?.watching && <ul className="items" aria-label="Recorder status">{status.supported_devices.map(device => <li key={device.id}>
-        <span>{device.name}</span><span className={device.connected ? 'alarm-status watching' : 'alarm-status'}>{device.connected ? 'Connected' : 'Not connected'}</span>
+      <p className="muted" role="status">{headline}</p>
+      {status?.watching && failed && <p className="muted">To retry failed recorders, stop watching and start again.</p>}
+      {(status?.watching || failed) && <ul className="items" aria-label="Recorder status">{recorders.map(device => <li key={device.id}>
+        <div>{device.name}{device.error && <small>{device.error}</small>}</div><span className={device.connected ? 'alarm-status watching' : 'alarm-status'}>{recorderState[device.state]}</span>
       </li>)}</ul>}
       {status?.health_available && <p className="muted">Device health monitoring is active. Offline and recovery alerts appear automatically.</p>}
       <div className="actions"><button role="switch" aria-checked={enabled} disabled={!supported || !status?.push_available || (!status.watching && !status.health_available) || busy || pushBusy} onClick={() => void togglePush()}>Push notifications</button></div>
       <p className="muted">{status?.push_available === false ? 'Web Push is unavailable on this gateway.' : supported ? status?.health_available ? 'Push notifications last until your session ends or you turn them off.' : 'Push notifications last until you stop watching or your session ends.' : 'Web Push requires a supported browser in a secure context.'}</p>
       {error && <p className="error" role="alert">{error}</p>}{pushError && <p className="error" role="alert">{pushError}</p>}
-      {status?.watching && !events.length && <p className="muted">No alarm since watching started</p>}
+      {connected > 0 && !events.length && <p className="muted">No alarm since watching started</p>}
       {events.length > 0 && <ul className="items alarm-rows">{events.map(row => {
         const channel = channelFor(row);
         if (!row.channel_id) return <li key={key(row)}><strong>{row.kind}</strong><time dateTime={row.received_at}>{time(row)}</time><span>{row.device_name}</span></li>;
         return <li key={key(row)}><button onClick={() => view(row)}><strong>{row.kind}</strong>
-          <time dateTime={row.received_at}>{time(row)}</time><span>{channel?.name}<small>{channel?.device_name}</small></span><span>View live</span>
-        </button></li>;
+          <time dateTime={row.received_at}>{time(row, channel)}</time><span>{channel?.name}<small>{channel?.device_name}</small></span><span>View live</span>
+        </button>{channel?.capabilities.recordings && <button onClick={() => view(row, true)}>Play ±30s</button>}</li>;
       })}</ul>}
     </section>}
+    {visible && <AlarmHistory sites={sites} channels={channels} canManageDevices={canManageDevices} open={open} />}
     <div className="alarm-toasts" aria-live="polite">{toasts.map(({ row }) => {
       const channel = channelFor(row);
       return (!row.channel_id || channel) && <section className="panel alarm-toast" key={key(row)}>
         <header className="section-head"><Icon name="bell" /><strong>{row.kind} · {channel?.name ?? row.device_name}</strong>
-          <time dateTime={row.received_at}>{time(row)}</time><button className="icon-button" aria-label="Dismiss alarm" onClick={() => setToasts(items => items.filter(item => !sameKind(item.row, row)))}><Icon name="x" /></button>
+          <time dateTime={row.received_at}>{time(row, channel)}</time><button className="icon-button" aria-label="Dismiss alarm" onClick={() => setToasts(items => items.filter(item => !sameKind(item.row, row)))}><Icon name="x" /></button>
         </header>
         {channel && <><p className="muted">{channel.device_name}</p>
         <div className="actions"><button className="primary" onClick={() => view(row)}>View live</button>
-          {channel.capabilities.recordings && <button onClick={() => view(row, true)}>Play 10s before</button>}</div></>}
+          {channel.capabilities.recordings && <button onClick={() => view(row, true)}>Play ±30s</button>}</div></>}
       </section>;
     })}</div>
   </>;

@@ -55,6 +55,7 @@ id_type!(
     UserId => "user",
     AuditId => "audit event",
     ExportId => "export",
+    AlarmId => "alarm event",
 );
 
 /// Lowercase hyphenated UUID, or `None` unless `s` is exactly 8-4-4-4-12 hex digits

@@ -10,6 +10,7 @@
 
 mod audit;
 mod catalog;
+mod events;
 mod exports;
 mod import;
 mod layouts;
@@ -43,6 +44,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0005_device_certificate_pins.sql"),
     include_str!("../migrations/0006_onvif_source_identity.sql"),
     include_str!("../migrations/0007_device_certificate_pin_lifecycle.sql"),
+    include_str!("../migrations/0008_alarm_events.sql"),
 ];
 
 /// Owns one SQLite connection. Wrap in a mutex to share across threads.
@@ -205,6 +207,7 @@ impl Database {
                 .execute_batch(
                     "DROP TRIGGER IF EXISTS audit_no_update;
                      DROP TRIGGER IF EXISTS audit_no_delete;
+                     DELETE FROM events;
                      DELETE FROM grants;
                      DELETE FROM layout_slots;
                      DELETE FROM layouts;

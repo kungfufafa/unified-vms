@@ -10,8 +10,9 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use vms_application::{AlarmWatch, alarms_supported};
-use vms_domain::{AlarmKind, ChannelId, DeviceId, TimeRange};
+use vms_domain::{AlarmKind, Channel, ChannelId, DeviceId, TimeRange};
 
+use crate::location_rules::{ActiveView, locate_member};
 use crate::root::{Page, Root};
 use crate::theme::*;
 
@@ -35,6 +36,7 @@ pub struct AlarmRow {
     pub first: DateTime<Utc>,
     /// When the device last repeated it.
     pub last: DateTime<Utc>,
+    pub notified: bool,
 }
 
 enum Msg {
@@ -107,9 +109,7 @@ impl Drop for LiveAlarms {
     }
 }
 
-/// Puts `new` into `rows`, newest first and at most `max`. An alarm of the same kind on
-/// the same camera that was last seen less than a minute before is the same alarm going
-/// on: its row is kept and `false` returned.
+/// Groups repeats less than a minute apart and returns whether to notify for the group.
 pub fn note_alarm(rows: &mut VecDeque<AlarmRow>, new: AlarmRow, max: usize) -> bool {
     if let Some(same) = rows.iter_mut().find(|r| {
         r.channel == new.channel
@@ -117,11 +117,14 @@ pub fn note_alarm(rows: &mut VecDeque<AlarmRow>, new: AlarmRow, max: usize) -> b
             && (new.first - r.last).num_seconds() < SAME_ALARM_S
     }) {
         same.last = same.last.max(new.first);
-        return false;
+        let notify = new.notified && !same.notified;
+        same.notified |= new.notified;
+        return notify;
     }
+    let notify = new.notified;
     rows.push_front(new);
     rows.truncate(max);
-    true
+    notify
 }
 
 /// Watches one recorder until `stop`: a watch that fails is tried again after [`RETRY`].
@@ -349,26 +352,20 @@ impl Root {
                     let Some(channel) = event.channel_id else {
                         continue;
                     };
-                    let Some(kind) = [
-                        AlarmKind::Motion,
-                        AlarmKind::LineCrossing,
-                        AlarmKind::Intrusion,
-                        AlarmKind::AlarmInput,
-                        AlarmKind::Tamper,
-                        AlarmKind::VideoLoss,
-                    ]
-                    .into_iter()
-                    .find(|kind| kind.label() == event.kind) else {
+                    let Some(kind) = AlarmKind::ALL
+                        .into_iter()
+                        .find(|kind| kind.label() == event.kind)
+                    else {
                         continue;
                     };
-                    self.push_alarm(channel, kind, event.received_at);
+                    self.push_alarm(channel, kind, event.received_at, event.notify);
                 }
                 Msg::Watch(device, AlarmWatch::Connected) => {
                     self.alarms.down.retain(|(id, ..)| *id != device);
                 }
                 Msg::Watch(_, AlarmWatch::Disconnected) => {}
-                Msg::Watch(_, AlarmWatch::Alarm(channel, kind)) => {
-                    self.push_alarm(channel, kind, Utc::now());
+                Msg::Watch(_, AlarmWatch::Alarm(channel, kind, at, notify)) => {
+                    self.push_alarm(channel, kind, at, notify);
                 }
                 Msg::Down(device, why) => {
                     let name = self
@@ -387,7 +384,7 @@ impl Root {
         }
     }
 
-    fn push_alarm(&mut self, channel: ChannelId, kind: AlarmKind, at: DateTime<Utc>) {
+    fn push_alarm(&mut self, channel: ChannelId, kind: AlarmKind, at: DateTime<Utc>, notify: bool) {
         let Some(ch) = self.find_channel(&channel) else {
             return;
         };
@@ -404,6 +401,7 @@ impl Root {
             kind,
             first: at,
             last: at,
+            notified: notify,
         };
         if note_alarm(&mut self.alarms.rows, row.clone(), MAX_ALARMS) {
             if self.page != Page::Events {
@@ -418,25 +416,65 @@ impl Root {
         }
     }
 
+    fn show_alarm_camera(
+        &mut self,
+        ch: &Channel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.switch_page(Page::Live, window, cx);
+        let find_tile = |root: &Self| {
+            root.tiles
+                .iter()
+                .position(|t| t.channel.as_ref().is_some_and(|(id, _)| *id == ch.id))
+        };
+        if let Some(index) = find_tile(self) {
+            return Some(index);
+        }
+        if let ActiveView::Group { id, page, .. } = &self.active_view
+            && let Some(group) = self.groups.iter().find(|g| &g.id == id)
+            && let Some((target_page, _)) = locate_member(&group.members, &ch.id, self.grid)
+        {
+            if target_page != *page {
+                self.set_group_page(target_page, window, cx);
+            }
+            return find_tile(self);
+        }
+        if self.active_view != ActiveView::Free {
+            self.open_free_view(window, cx);
+        }
+        if let Some(index) = find_tile(self) {
+            return Some(index);
+        }
+        self.assign_channel(ch, window, cx);
+        find_tile(self)
+    }
+
     /// Shows the camera of an alarm in the live view.
-    fn view_alarm(&mut self, channel: &ChannelId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn view_alarm(
+        &mut self,
+        channel: &ChannelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.alarms.toasts.retain(|(r, _)| &r.channel != channel);
         let Some(ch) = self.find_channel(channel) else {
             self.set_status("That camera isn't in the list any more", true);
             return cx.notify();
         };
-        self.switch_page(Page::Live, window, cx);
-        let shown = self
-            .tiles
-            .iter()
-            .any(|t| t.channel.as_ref().is_some_and(|(id, _)| *id == ch.id));
-        if !shown {
-            self.assign_channel(&ch, window, cx);
+        let previous_page = self.page;
+        let previous_view = self.active_view.clone();
+        let index = self.show_alarm_camera(&ch, window, cx);
+        if self.page != previous_page || self.active_view != previous_view {
+            self.tour = None;
+        }
+        if let Some(index) = index {
+            self.select_tile(index, window, cx);
         }
         cx.notify();
     }
 
-    /// Jumps directly into under-wall playback starting 10 seconds before the alarm fired.
+    /// Jumps directly into under-wall playback 30 seconds either side of the alarm.
     pub fn play_alarm_pre_roll(
         &mut self,
         row: &AlarmRow,
@@ -455,20 +493,11 @@ impl Root {
             self.set_status("That camera isn't in the list any more", true);
             return cx.notify();
         };
-        self.switch_page(Page::Live, window, cx);
-        let find_idx = |root: &Self| {
-            root.tiles
-                .iter()
-                .position(|t| t.channel.as_ref().is_some_and(|(id, _)| *id == ch.id))
-        };
-        if find_idx(self).is_none() {
-            self.assign_channel(&ch, window, cx);
-        }
-        let Some(idx) = find_idx(self) else {
+        let Some(idx) = self.show_alarm_camera(&ch, window, cx) else {
             return cx.notify();
         };
-        let start = row.first - ChronoDuration::seconds(10);
-        let end = (row.last + ChronoDuration::seconds(20)).max(start + ChronoDuration::seconds(30));
+        let start = row.first - ChronoDuration::seconds(30);
+        let end = row.first + ChronoDuration::seconds(30);
         let Ok(range) = TimeRange::new(start, end) else {
             return cx.notify();
         };
@@ -579,7 +608,7 @@ impl Root {
                                             icon_label_button(
                                                 ("alarm-preroll", i),
                                                 crate::assets::ICON_HISTORY,
-                                                "Play 10s before",
+                                                "Play ±30s",
                                             )
                                             .h(px(26.))
                                             .on_click(
@@ -726,6 +755,7 @@ mod tests {
             kind,
             first: at,
             last: at,
+            notified: true,
         }
     }
 
@@ -756,6 +786,27 @@ mod tests {
         }
         assert_eq!(rows.len(), 3);
         assert!(rows[0].first > rows[2].first);
+    }
+
+    #[test]
+    fn a_muted_group_notifies_on_its_first_allowed_occurrence() {
+        let channel = ChannelId::new();
+        let mut rows = VecDeque::new();
+        let mut muted = row(&channel, AlarmKind::Motion, 0);
+        muted.notified = false;
+        assert!(!note_alarm(&mut rows, muted, 10));
+        assert!(note_alarm(
+            &mut rows,
+            row(&channel, AlarmKind::Motion, 5),
+            10
+        ));
+        assert!(!note_alarm(
+            &mut rows,
+            row(&channel, AlarmKind::Motion, 10),
+            10
+        ));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].first, row(&channel, AlarmKind::Motion, 0).first);
     }
 
     #[test]

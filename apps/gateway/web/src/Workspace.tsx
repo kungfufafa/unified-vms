@@ -325,7 +325,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
           : <div className="wall-message"><h2>No cameras match this view</h2><p className="muted">Change the filters or add a device to start monitoring.</p><button onClick={() => { setSearch(''); setBrand('all'); setSite(''); }}>Clear filters</button></div>)}
         {view === 'audit' && canViewAudit && <AuditTrail />}
         {view === 'map' && (catalogLoading ? <p className="muted" role="status">Loading locations…</p> : !catalogError && <SiteMap sites={sites} channels={channels} open={openSite} />)}
-        <Alarms visible={view === 'alarms'} channels={channels} open={openCamera} />{view === 'exports' && <ExportsPanel />}
+        <Alarms visible={view === 'alarms'} sites={sites} channels={channels} canManageDevices={canManageDevices} open={openCamera} />{view === 'exports' && <ExportsPanel />}
         {view === 'manage' && <Management sites={sites} devices={devices} canManageDevices={canManageDevices}
           addSite={() => setModal({ kind: 'site' })} addDevice={() => addDevice()} findDevices={findDevices} importSetup={importSetup}
           editSite={site => setModal({ kind: 'site', site })} editDevice={device => setModal({ kind: 'device', device })}
