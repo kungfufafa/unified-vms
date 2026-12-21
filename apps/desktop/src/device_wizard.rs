@@ -99,19 +99,23 @@ impl Failure {
 }
 
 #[cfg(test)]
-#[test]
-fn edit_reports_a_changed_certificate_from_the_last_check() {
-    let device = Device::new(SiteId::new(), "Camera", Vendor::Onvif, "camera.example");
-    let mismatch = VmsError::CertificateMismatch {
-        expected: "0".repeat(64),
-        presented: "1".repeat(64),
-    };
-    let detail = mismatch.to_string();
-    let failure = Failure::from_check(&mismatch.device_problem(), &detail, &device);
-    assert_eq!(failure.title, "The device's HTTPS certificate changed");
-    assert_eq!(failure.detail.as_deref(), Some(detail.as_str()));
-    let generic = Failure::from_check(&DeviceProblem::Tls, "TLS handshake failed", &device);
-    assert_ne!(generic.title, failure.title);
+mod tests {
+    use super::{Device, DeviceProblem, Failure, SiteId, Vendor, VmsError};
+
+    #[test]
+    fn edit_reports_a_changed_certificate_from_the_last_check() {
+        let device = Device::new(SiteId::new(), "Camera", Vendor::Onvif, "camera.example");
+        let mismatch = VmsError::CertificateMismatch {
+            expected: "0".repeat(64),
+            presented: "1".repeat(64),
+        };
+        let detail = mismatch.to_string();
+        let failure = Failure::from_check(&mismatch.device_problem(), &detail, &device);
+        assert_eq!(failure.title, "The device's HTTPS certificate changed");
+        assert_eq!(failure.detail.as_deref(), Some(detail.as_str()));
+        let generic = Failure::from_check(&DeviceProblem::Tls, "TLS handshake failed", &device);
+        assert_ne!(generic.title, failure.title);
+    }
 }
 
 /// The fields of the form, for errors and edit events.
