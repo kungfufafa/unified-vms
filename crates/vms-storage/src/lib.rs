@@ -39,6 +39,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_layout_owner.sql"),
     include_str!("../migrations/0003_grid_16.sql"),
+    include_str!("../migrations/0004_device_certificate_pins.sql"),
 ];
 
 /// Owns one SQLite connection. Wrap in a mutex to share across threads.
@@ -106,6 +107,45 @@ impl Database {
             .map_err(db_err)
     }
 
+    pub fn device_certificate_pin(&self, host: &str, port: u16) -> VmsResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT sha256 FROM device_certificate_pins WHERE host = ?1 AND port = ?2",
+                params![host, port],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    pub fn trust_device_certificate(&self, host: &str, port: u16, sha256: &str) -> VmsResult<()> {
+        let n = self
+            .conn
+            .execute(
+                "INSERT INTO device_certificate_pins (host, port, sha256) VALUES (?1, ?2, ?3)
+             ON CONFLICT (host, port) DO UPDATE SET sha256 = excluded.sha256
+             WHERE device_certificate_pins.sha256 = excluded.sha256",
+                params![host, port, sha256],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err(VmsError::Validation(
+                "A different certificate is already trusted; reset the pin first".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn reset_device_certificate(&self, host: &str, port: u16) -> VmsResult<()> {
+        self.conn
+            .execute(
+                "DELETE FROM device_certificate_pins WHERE host = ?1 AND port = ?2",
+                params![host, port],
+            )
+            .map(|_| ())
+            .map_err(db_err)
+    }
+
     pub fn set_setting(&self, key: &str, value: &str) -> VmsResult<()> {
         self.conn
             .execute(
@@ -134,6 +174,7 @@ impl Database {
                      DELETE FROM capabilities;
                      DELETE FROM channels;
                      DELETE FROM devices;
+                     DELETE FROM device_certificate_pins;
                      DELETE FROM areas;
                      DELETE FROM sites;
                      DELETE FROM export_jobs;

@@ -45,7 +45,31 @@ pub use vms_security::{
 pub use vms_storage::{Counts, DeviceAddress, DroppedRefs, ImportStats, PasswordPlan, SkipReason};
 pub use vms_vendors::alarms::alarms_supported;
 pub use vms_vendors::talk::talk_supported;
-pub use vms_vendors::{ProbeResult, ProbedChannel, RtspStatus};
+pub use vms_vendors::{ProbeResult, ProbedChannel, PtzPreset, RtspStatus};
+
+pub fn media_source(d: StreamDescriptor) -> vms_media::MediaSource {
+    use vms_media::MediaSource;
+    if d.uri.starts_with("https://") {
+        return MediaSource::Uri(d.uri);
+    }
+    if d.onvif_replay
+        && let Some(range) = d.range
+    {
+        return MediaSource::OnvifReplay {
+            uri: d.uri,
+            username: d.username,
+            password: d.password,
+            prefer_tcp: d.prefer_tcp,
+            range,
+        };
+    }
+    MediaSource::Rtsp {
+        uri: d.uri,
+        username: d.username,
+        password: d.password,
+        prefer_tcp: d.prefer_tcp,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -93,10 +117,15 @@ const SESSION_REFRESH: Duration = if cfg!(test) {
 
 impl AppService {
     pub fn new(db: Database, secrets: Arc<dyn SecretStore>) -> Self {
+        let db = Arc::new(Mutex::new(db));
+        let pins = Arc::clone(&db);
+        let http = HttpClient::new(vms_vendors::DEFAULT_HTTP_TIMEOUT).with_certificate_pins(
+            move |host, port| pins.lock().device_certificate_pin(host, port),
+        );
         Self {
-            db: Arc::new(Mutex::new(db)),
+            db,
             secrets,
-            http: Arc::new(HttpClient::new(vms_vendors::DEFAULT_HTTP_TIMEOUT)),
+            http: Arc::new(http),
             session: RwLock::new(None),
             session_checked: Mutex::new(None),
             device_passwords: Arc::new(Mutex::new(())),
@@ -854,6 +883,11 @@ impl AppService {
     ) -> VmsResult<StreamDescriptor> {
         let (_, channel, device) = self.channel_access(id, Action::ViewLive)?;
         let adapter = adapter_for(device.vendor);
+        if device.vendor == Vendor::Onvif {
+            return self.with_unrefused_context(&device, |ctx| {
+                adapter.live_stream(ctx, &channel, quality)
+            });
+        }
         self.with_context(&device, |ctx| adapter.live_stream(ctx, &channel, quality))
     }
 
@@ -990,6 +1024,26 @@ impl AppService {
                 mv.label(),
             );
         }
+        Ok(())
+    }
+
+    pub fn ptz_presets(&self, id: &ChannelId) -> VmsResult<Vec<PtzPreset>> {
+        let (_, channel, device) = self.channel_access(id, Action::Ptz)?;
+        let adapter = adapter_for(device.vendor);
+        self.with_unrefused_context(&device, |ctx| adapter.ptz_presets(ctx, &channel))
+    }
+
+    pub fn goto_ptz_preset(&self, id: &ChannelId, token: &str) -> VmsResult<()> {
+        let (user, channel, device) = self.channel_access(id, Action::Ptz)?;
+        let adapter = adapter_for(device.vendor);
+        self.with_unrefused_context(&device, |ctx| adapter.goto_ptz_preset(ctx, &channel, token))?;
+        self.audit(
+            Some(&user),
+            "live.ptz.preset",
+            id.as_str(),
+            AuditOutcome::Success,
+            "go to saved preset",
+        );
         Ok(())
     }
 
@@ -1132,12 +1186,7 @@ impl AppService {
         let result = self
             .with_context(&device, |ctx| adapter.playback_stream(ctx, &channel, range))
             .and_then(|d| {
-                let src = vms_media::MediaSource::Rtsp {
-                    uri: d.uri,
-                    username: d.username,
-                    password: d.password,
-                    prefer_tcp: d.prefer_tcp,
-                };
+                let src = media_source(d);
                 let name: String = channel
                     .name
                     .chars()

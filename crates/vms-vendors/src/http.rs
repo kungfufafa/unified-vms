@@ -33,8 +33,11 @@ pub struct HttpResponse {
 
 /// Blocking client for device web APIs; see the module documentation for how sign-in and
 /// failures are handled.
+#[derive(Clone)]
 pub struct HttpClient {
     pub(crate) agent: ureq::Agent,
+    pinned_agent: Option<ureq::Agent>,
+    pins: Option<crate::pins::PinLookup>,
     timeout: Duration,
 }
 
@@ -54,12 +57,58 @@ impl HttpClient {
             .max_redirects(0)
             .build()
             .into();
-        Self { agent, timeout }
+        Self {
+            agent,
+            pinned_agent: None,
+            pins: None,
+            timeout,
+        }
+    }
+
+    pub fn with_certificate_pins(
+        mut self,
+        lookup: impl Fn(&str, u16) -> VmsResult<Option<String>> + Send + Sync + 'static,
+    ) -> Self {
+        let lookup: crate::pins::PinLookup = std::sync::Arc::new(lookup);
+        let config = device_config(self.timeout, None, true);
+        self.pinned_agent = Some(crate::pins::agent(config, lookup.clone()));
+        self.pins = Some(lookup);
+        self
+    }
+
+    fn device_agent(&self, target: &Target) -> &ureq::Agent {
+        if target.https
+            && let Some(agent) = &self.pinned_agent
+        {
+            return agent;
+        }
+        &self.agent
     }
 
     /// Time limit of one request; probes use it for their live video check too.
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    pub(crate) fn soap(&self, url: &str, action: &str, body: &str) -> VmsResult<HttpResponse> {
+        let target = Target::parse(url);
+        let mut response = self
+            .device_agent(&target)
+            .post(url)
+            .header(
+                "Content-Type",
+                format!("application/soap+xml; charset=utf-8; action=\"{action}\""),
+            )
+            .send(body)
+            .map_err(|e| transport_error(e, &target))?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_BODY_BYTES)
+            .read_to_string()
+            .map_err(|e| body_error(e, &target))?;
+        Ok(HttpResponse { status, body })
     }
 
     /// `GET url`, answering a sign-in challenge with `cred` at most once.
@@ -145,14 +194,16 @@ impl HttpClient {
             ));
         }
         let authorization = sign_in(&first, "GET", url, cred, expect, &target)?;
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(self.timeout))
-            .timeout_recv_response(Some(self.timeout))
-            .timeout_recv_body(Some(read_for))
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .build()
-            .into();
+        let config = device_config(
+            self.timeout,
+            Some(read_for),
+            target.https && self.pins.is_some(),
+        );
+        let agent = if let Some(pins) = self.pins.as_ref().filter(|_| target.https) {
+            crate::pins::agent(config, pins.clone())
+        } else {
+            config.into()
+        };
         let mut resp = agent
             .get(url)
             .header("Authorization", &authorization)
@@ -326,12 +377,13 @@ impl HttpClient {
         authorization: Option<&str>,
         target: &Target,
     ) -> VmsResult<RawResponse> {
+        let agent = self.device_agent(target);
         let result = match body {
             Some(b) => {
                 let req = if method == "PUT" {
-                    self.agent.put(url)
+                    agent.put(url)
                 } else {
-                    self.agent.post(url)
+                    agent.post(url)
                 };
                 let mut req = req.header("Content-Type", "application/xml");
                 if let Some(a) = authorization {
@@ -340,7 +392,7 @@ impl HttpClient {
                 req.send(b)
             }
             None => {
-                let mut req = self.agent.get(url);
+                let mut req = agent.get(url);
                 if let Some(a) = authorization {
                     req = req.header("Authorization", a);
                 }
@@ -379,6 +431,27 @@ impl HttpClient {
             www_authenticate,
         })
     }
+}
+
+fn device_config(
+    timeout: Duration,
+    stream_for: Option<Duration>,
+    pinned: bool,
+) -> ureq::config::Config {
+    let mut builder = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0);
+    if pinned {
+        builder = builder.proxy(None).max_idle_connections(0);
+    }
+    match stream_for {
+        Some(read_for) => builder
+            .timeout_connect(Some(timeout))
+            .timeout_recv_response(Some(timeout))
+            .timeout_recv_body(Some(read_for)),
+        None => builder.timeout_global(Some(timeout)),
+    }
+    .build()
 }
 
 struct RawResponse {
@@ -569,6 +642,10 @@ fn check(r: RawResponse, target: &Target) -> VmsResult<HttpResponse> {
 fn transport_error(e: ureq::Error, target: &Target) -> VmsError {
     let port = target.port;
     match e {
+        ureq::Error::Other(ref error) if error.is::<VmsError>() => error
+            .downcast_ref::<VmsError>()
+            .cloned()
+            .unwrap_or_else(|| tls_error("device pin lookup failed", port)),
         ureq::Error::Timeout(ureq::Timeout::Resolve) => {
             name_not_found("looking up the device name timed out")
         }

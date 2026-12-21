@@ -55,6 +55,17 @@ pub fn error_text(
     rtsp_port: u16,
     edit: bool,
 ) -> (String, String) {
+    match error {
+        VmsError::CertificateUntrusted { .. } => return (
+            "Review this device's HTTPS certificate".into(),
+            "Compare this SHA-256 fingerprint with the one on the device before trusting it.".into(),
+        ),
+        VmsError::CertificateMismatch { .. } => return (
+            "The device's HTTPS certificate changed".into(),
+            "The connection was blocked. Verify the change on the device before resetting the saved pin.".into(),
+        ),
+        _ => {}
+    }
     let problem = error.device_problem();
     let (title, help) = if edit {
         edit_problem_text(&problem, vendor, host, http_port, rtsp_port)
@@ -246,9 +257,7 @@ fn text_for(
         ),
         P::Tls => (
             "Couldn't set up HTTPS with the device".into(),
-            "Most devices use a certificate this computer can't verify. Turn off HTTPS under \
-             Advanced."
-                .into(),
+            "Check the HTTPS port and certificate on the device.".into(),
         ),
         P::CredentialsRejected { .. } if ezviz => (
             "The verification code was rejected".into(),
@@ -316,6 +325,10 @@ fn text_for(
                 "The camera didn't answer as expected".into(),
                 "Check the address and the video port.".into(),
             ),
+            Vendor::Onvif => (
+                "The ONVIF service didn't answer as expected".into(),
+                "Check the web port and enable ONVIF in the device settings.".into(),
+            ),
         },
         P::WrongBrand {
             detected: Some(brand),
@@ -349,8 +362,7 @@ fn text_for(
         ),
         P::HttpsRequired => (
             "The device only accepts HTTPS".into(),
-            "Turn off forced HTTPS on the device, or turn on HTTPS under Advanced if the \
-             device has a certificate from a public certificate authority."
+            "Turn on HTTPS under Advanced and verify the device's certificate fingerprint."
                 .into(),
         ),
         P::UnsupportedAuth => (
@@ -879,8 +891,6 @@ mod tests {
 
     #[test]
     fn https_help_names_the_certificates_the_app_accepts() {
-        // Device certificates are checked against the public authorities built into the app,
-        // never the operating system's store: a company certificate doesn't pass.
         for p in samples() {
             for v in Vendor::ALL {
                 for (linux, edit) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -893,8 +903,7 @@ mod tests {
         let (_, help) = text(&DeviceProblem::HttpsRequired, Vendor::Hikvision);
         assert_eq!(
             help,
-            "Turn off forced HTTPS on the device, or turn on HTTPS under Advanced if the device \
-             has a certificate from a public certificate authority."
+            "Turn on HTTPS under Advanced and verify the device's certificate fingerprint."
         );
     }
 

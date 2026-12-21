@@ -1,0 +1,839 @@
+//! ONVIF Media 1 (Profile S), PTZ 2, PullPoint, and Profile G services.
+
+use crate::*;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use roxmltree::{Document, Node};
+use sha1::{Digest, Sha1};
+use url::Url;
+
+const DEVICE: &str = "http://www.onvif.org/ver10/device/wsdl";
+const MEDIA: &str = "http://www.onvif.org/ver10/media/wsdl";
+const PTZ: &str = "http://www.onvif.org/ver20/ptz/wsdl";
+const EVENTS: &str = "http://www.onvif.org/ver10/events/wsdl";
+const SEARCH: &str = "http://www.onvif.org/ver10/search/wsdl";
+const REPLAY: &str = "http://www.onvif.org/ver10/replay/wsdl";
+const WSSE: &str =
+    "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd";
+const WSU: &str =
+    "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd";
+
+pub struct OnvifAdapter;
+
+#[derive(Clone)]
+struct Camera {
+    source: String,
+    profiles: Vec<Profile>,
+}
+
+#[derive(Clone)]
+struct Profile {
+    token: String,
+    name: String,
+    pixels: u64,
+    ptz: bool,
+}
+
+struct Services {
+    media: String,
+    ptz: Option<String>,
+    events: Option<String>,
+    search: Option<String>,
+    replay: Option<String>,
+}
+
+fn children<'a, 'i>(node: Node<'a, 'i>, local: &'a str) -> impl Iterator<Item = Node<'a, 'i>> {
+    node.children().filter(move |n| n.has_tag_name(local))
+}
+
+fn value<'a>(node: Node<'a, '_>, local: &str) -> Option<&'a str> {
+    node.children()
+        .find(|n| n.has_tag_name(local))
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+}
+
+fn descendant<'a, 'i>(node: Node<'a, 'i>, local: &str) -> Option<Node<'a, 'i>> {
+    node.descendants().find(|n| n.has_tag_name(local))
+}
+
+fn protocol(message: &'static str) -> VmsError {
+    VmsError::Protocol(format!("ONVIF: {message}"))
+}
+
+fn parse(body: &str) -> VmsResult<Document<'_>> {
+    Document::parse(body).map_err(|_| protocol("invalid SOAP XML"))
+}
+
+fn digest(nonce: &[u8], created: &str, password: &str) -> String {
+    let mut sha = Sha1::new();
+    sha.update(nonce);
+    sha.update(created.as_bytes());
+    sha.update(password.as_bytes());
+    STANDARD.encode(sha.finalize())
+}
+
+fn username_token(credential: &DeviceCredential, now: DateTime<Utc>) -> String {
+    let nonce: [u8; 20] = rand::random();
+    let created = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let password = digest(&nonce, &created, credential.password.expose());
+    let nonce = STANDARD.encode(nonce);
+    let user = xml::escape(&credential.username);
+    format!(
+        r#"<wsse:Security s:mustUnderstand="1" xmlns:wsse="{WSSE}" xmlns:wsu="{WSU}">
+<wsse:UsernameToken><wsse:Username>{user}</wsse:Username>
+<wsse:Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">{password}</wsse:Password>
+<wsse:Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">{nonce}</wsse:Nonce>
+<wsu:Created>{created}</wsu:Created></wsse:UsernameToken></wsse:Security>"#
+    )
+}
+
+struct Soap<'a> {
+    http: &'a HttpClient,
+    credential: Option<&'a DeviceCredential>,
+    offset: i64,
+}
+
+impl<'a> Soap<'a> {
+    fn new(ctx: &DeviceContext<'a>) -> Self {
+        Self {
+            http: ctx.http,
+            credential: ctx.credential,
+            offset: ctx.device.clock_offset_ms.unwrap_or_default(),
+        }
+    }
+
+    fn call(
+        &self,
+        endpoint: &str,
+        namespace: &str,
+        action: &str,
+        operation: &str,
+        args: &str,
+    ) -> VmsResult<String> {
+        let security = self.credential.map_or_else(String::new, |cred| {
+            username_token(
+                cred,
+                Utc::now() + chrono::Duration::milliseconds(self.offset),
+            )
+        });
+        let id = uuid::Uuid::new_v4();
+        let to = xml::escape(endpoint);
+        let envelope = format!(
+            r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
+xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:m="{namespace}"
+xmlns:tt="http://www.onvif.org/ver10/schema">
+<s:Header><a:Action>{action}</a:Action><a:To>{to}</a:To><a:MessageID>urn:uuid:{id}</a:MessageID>{security}</s:Header>
+<s:Body><m:{operation}>{args}</m:{operation}></s:Body></s:Envelope>"#
+        );
+        let response = self.http.soap(endpoint, action, &envelope)?;
+        match response.status {
+            401 => {
+                return Err(VmsError::device(
+                    DeviceProblem::CredentialsRejected { tries_left: None },
+                    "ONVIF rejected the credentials",
+                ));
+            }
+            403 => {
+                return Err(VmsError::device(
+                    DeviceProblem::AccessDenied,
+                    "ONVIF operation denied",
+                ));
+            }
+            404 | 405 => {
+                return Err(VmsError::device(
+                    DeviceProblem::ApiUnavailable,
+                    "ONVIF service not found; check the web port and enable ONVIF on the device",
+                ));
+            }
+            _ => {}
+        }
+        let doc = parse(&response.body)?;
+        let body = descendant(doc.root(), "Body").ok_or_else(|| protocol("missing SOAP Body"))?;
+        if let Some(fault) = descendant(body, "Fault") {
+            if fault.descendants().filter_map(|n| n.text()).any(|t| {
+                matches!(
+                    t.trim().rsplit(':').next(),
+                    Some("NotAuthorized" | "FailedAuthentication")
+                )
+            }) {
+                return Err(VmsError::device(
+                    DeviceProblem::CredentialsRejected { tries_left: None },
+                    "ONVIF rejected the credentials",
+                ));
+            }
+            return Err(protocol("device returned a SOAP fault"));
+        }
+        if !(200..300).contains(&response.status) {
+            return Err(protocol("unexpected HTTP status"));
+        }
+        Ok(response.body)
+    }
+
+    fn request(&self, endpoint: &str, ns: &str, op: &str, args: &str) -> VmsResult<String> {
+        self.call(endpoint, ns, &format!("{ns}/{op}"), op, args)
+    }
+}
+
+fn device_service(ctx: &DeviceContext) -> String {
+    format!("{}/onvif/device_service", ctx.base_url())
+}
+
+// Service addresses are supplied by the device, but credentials stay on the configured
+// origin, including for a pull-point with a unique path or query.
+fn service_url(base: &str, advertised: &str) -> VmsResult<String> {
+    let base = Url::parse(base).map_err(|_| protocol("invalid device address"))?;
+    let url = base
+        .join(advertised)
+        .map_err(|_| protocol("invalid service address"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(protocol("invalid service address"));
+    }
+    let origin = &base[..url::Position::BeforePath];
+    let path = &url[url::Position::BeforePath..];
+    Ok(format!("{origin}{path}"))
+}
+
+fn services(ctx: &DeviceContext) -> VmsResult<Services> {
+    let endpoint = device_service(ctx);
+    let soap = Soap::new(ctx);
+    let body = soap.request(
+        &endpoint,
+        DEVICE,
+        "GetCapabilities",
+        "<m:Category>All</m:Category>",
+    )?;
+    let doc = parse(&body)?;
+    let caps =
+        descendant(doc.root(), "Capabilities").ok_or_else(|| protocol("no device capabilities"))?;
+    let find = |name| {
+        descendant(caps, name)
+            .and_then(|n| value(n, "XAddr").or_else(|| n.attribute("XAddr")))
+            .map(|addr| service_url(&endpoint, addr))
+            .transpose()
+    };
+    let mut found = Services {
+        media: find("Media")?.ok_or_else(|| protocol("no ONVIF Media service"))?,
+        ptz: find("PTZ")?,
+        events: find("Events")?,
+        search: find("Search")?,
+        replay: find("Replay")?,
+    };
+    if found.search.is_none() || found.replay.is_none() {
+        // Some Profile G devices only advertise their extensions via GetServices.
+        if let Ok(body) = soap.request(
+            &endpoint,
+            DEVICE,
+            "GetServices",
+            "<m:IncludeCapability>false</m:IncludeCapability>",
+        ) && let Ok(doc) = parse(&body)
+        {
+            for svc in doc.descendants().filter(|n| n.has_tag_name("Service")) {
+                let slot = match value(svc, "Namespace") {
+                    Some(SEARCH) => &mut found.search,
+                    Some(REPLAY) => &mut found.replay,
+                    _ => continue,
+                };
+                if slot.is_none()
+                    && let Some(addr) = value(svc, "XAddr")
+                {
+                    *slot = Some(service_url(&endpoint, addr)?);
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn cameras(body: &str) -> VmsResult<Vec<Camera>> {
+    let doc = parse(body)?;
+    let mut sources = std::collections::BTreeMap::<String, Vec<Profile>>::new();
+    for p in doc.descendants().filter(|n| n.has_tag_name("Profiles")) {
+        let Some(token) = p.attribute("token").filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        let Some(source) = children(p, "VideoSourceConfiguration")
+            .next()
+            .and_then(|n| value(n, "SourceToken"))
+        else {
+            continue;
+        };
+        let size = children(p, "VideoEncoderConfiguration")
+            .next()
+            .and_then(|n| descendant(n, "Resolution"));
+        let dim = |key| {
+            size.and_then(|s| value(s, key))
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or_default()
+        };
+        sources
+            .entry(source.to_string())
+            .or_default()
+            .push(Profile {
+                token: token.to_string(),
+                name: value(p, "Name").unwrap_or(token).to_string(),
+                pixels: u64::from(dim("Width")) * u64::from(dim("Height")),
+                ptz: children(p, "PTZConfiguration").next().is_some(),
+            });
+    }
+    if sources.is_empty() {
+        return Err(protocol("no video profiles"));
+    }
+    Ok(sources
+        .into_iter()
+        .map(|(source, mut profiles)| {
+            profiles.sort_by(|a, b| b.pixels.cmp(&a.pixels).then_with(|| a.token.cmp(&b.token)));
+            Camera { source, profiles }
+        })
+        .collect())
+}
+
+fn get_cameras(ctx: &DeviceContext, svc: &Services) -> VmsResult<Vec<Camera>> {
+    cameras(&Soap::new(ctx).request(&svc.media, MEDIA, "GetProfiles", "")?)
+}
+
+fn camera(cameras: &[Camera], index: u32) -> VmsResult<&Camera> {
+    cameras
+        .get(index.wrapping_sub(1) as usize)
+        .ok_or_else(|| protocol("video source not found"))
+}
+
+fn stream_uri(ctx: &DeviceContext, body: &str) -> VmsResult<String> {
+    let doc = parse(body)?;
+    let uri = descendant(doc.root(), "Uri")
+        .and_then(|n| n.text())
+        .ok_or_else(|| protocol("missing stream URI"))?;
+    let url = Url::parse(uri.trim()).map_err(|_| protocol("invalid stream URI"))?;
+    if url.scheme() != "rtsp" || url.host().is_none() || url.fragment().is_some() {
+        return Err(protocol("invalid RTSP stream URI"));
+    }
+    // Strip userinfo and don't forward the device's saved credentials to an advertised host.
+    let host = host_for_url(&ctx.device.host);
+    let port = if ctx.device.rtsp_port == 554 {
+        url.port().unwrap_or(554)
+    } else {
+        ctx.device.rtsp_port
+    };
+    let path = &url[url::Position::BeforePath..];
+    Ok(format!("rtsp://{host}:{port}{path}"))
+}
+
+fn get_stream(ctx: &DeviceContext, svc: &Services, profile: &Profile) -> VmsResult<String> {
+    let token = xml::escape(&profile.token);
+    let body = Soap::new(ctx).request(&svc.media, MEDIA, "GetStreamUri",
+        &format!("<m:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></m:StreamSetup><m:ProfileToken>{token}</m:ProfileToken>"))?;
+    stream_uri(ctx, &body)
+}
+
+fn ptz_request(ctx: &DeviceContext, channel: &Channel, op: &str, tail: &str) -> VmsResult<String> {
+    let svc = services(ctx)?;
+    let endpoint = svc
+        .ptz
+        .as_deref()
+        .ok_or_else(|| VmsError::unsupported(CapabilityKind::Ptz, "no ONVIF PTZ service"))?;
+    let cams = get_cameras(ctx, &svc)?;
+    let profile = camera(&cams, channel.index)?
+        .profiles
+        .iter()
+        .find(|p| p.ptz)
+        .ok_or_else(|| {
+            VmsError::unsupported(CapabilityKind::Ptz, "this camera has no PTZ profile")
+        })?;
+    let token = xml::escape(&profile.token);
+    Soap::new(ctx).request(
+        endpoint,
+        PTZ,
+        op,
+        &format!("<m:ProfileToken>{token}</m:ProfileToken>{tail}"),
+    )
+}
+
+impl VendorAdapter for OnvifAdapter {
+    fn vendor(&self) -> Vendor {
+        Vendor::Onvif
+    }
+
+    fn sign_in(&self, ctx: &DeviceContext) -> VmsResult<()> {
+        Soap::new(ctx).request(&device_service(ctx), DEVICE, "GetDeviceInformation", "")?;
+        Ok(())
+    }
+
+    fn probe(&self, ctx: &DeviceContext) -> VmsResult<ProbeResult> {
+        let now = Utc::now();
+        let mut result = ProbeResult::new(DeviceKind::IpCamera, now);
+        let body =
+            Soap::new(ctx).request(&device_service(ctx), DEVICE, "GetDeviceInformation", "")?;
+        let doc = parse(&body)?;
+        if let Some(info) = descendant(doc.root(), "GetDeviceInformationResponse") {
+            result.model = value(info, "Model").map(str::to_owned);
+            result.firmware = value(info, "FirmwareVersion").map(str::to_owned);
+            result.serial = value(info, "SerialNumber").map(str::to_owned);
+        }
+        let svc = services(ctx)?;
+        let cams = get_cameras(ctx, &svc)?;
+        get_stream(ctx, &svc, &cams[0].profiles[0])?;
+        result.channels = cams
+            .iter()
+            .zip(1..)
+            .map(|(c, i)| ProbedChannel::new(i, &c.profiles[0].name))
+            .collect();
+        result.capabilities = CapabilitySet::new(
+            CapabilityKind::ALL
+                .into_iter()
+                .map(|kind| {
+                    let offered = match kind {
+                        CapabilityKind::LiveView => true,
+                        CapabilityKind::SubStream => cams.iter().any(|c| c.profiles.len() > 1),
+                        CapabilityKind::Ptz => {
+                            svc.ptz.is_some()
+                                && cams.iter().any(|c| c.profiles.iter().any(|p| p.ptz))
+                        }
+                        CapabilityKind::Events => svc.events.is_some(),
+                        CapabilityKind::RecordingSearch => svc.search.is_some(),
+                        CapabilityKind::Replay | CapabilityKind::Export => {
+                            svc.search.is_some() && svc.replay.is_some()
+                        }
+                        CapabilityKind::Audio => false,
+                    };
+                    let status = if offered {
+                        CapabilityStatus::Partial
+                    } else {
+                        CapabilityStatus::Unsupported
+                    };
+                    CapabilityRecord::new(
+                        kind,
+                        status,
+                        if offered {
+                            "ONVIF service reported by device"
+                        } else {
+                            "ONVIF capability not reported"
+                        },
+                        now,
+                    )
+                })
+                .collect(),
+        );
+        Ok(result)
+    }
+
+    fn live_stream(
+        &self,
+        ctx: &DeviceContext,
+        channel: &Channel,
+        quality: StreamQuality,
+    ) -> VmsResult<StreamDescriptor> {
+        let svc = services(ctx)?;
+        let cams = get_cameras(ctx, &svc)?;
+        let profiles = &camera(&cams, channel.index)?.profiles;
+        let (profile, quality) = match (quality, profiles.len()) {
+            (StreamQuality::Sub, n) if n > 1 => (&profiles[n - 1], StreamQuality::Sub),
+            _ => (&profiles[0], StreamQuality::Main),
+        };
+        Ok(StreamDescriptor::new(
+            get_stream(ctx, &svc, profile)?,
+            ctx.credential,
+            quality,
+        ))
+    }
+
+    fn ptz(
+        &self,
+        ctx: &DeviceContext,
+        channel: &Channel,
+        mv: PtzMove,
+        start: bool,
+    ) -> VmsResult<()> {
+        if start && !mv.is_still() {
+            let mut velocity = String::new();
+            if mv.pan != 0 || mv.tilt != 0 {
+                velocity.push_str(&format!(r#"<tt:PanTilt x="{}" y="{}"/>"#, mv.pan, mv.tilt));
+            }
+            if mv.zoom != 0 {
+                velocity.push_str(&format!(r#"<tt:Zoom x="{}"/>"#, mv.zoom));
+            }
+            ptz_request(
+                ctx,
+                channel,
+                "ContinuousMove",
+                &format!("<m:Velocity>{velocity}</m:Velocity><m:Timeout>PT2S</m:Timeout>"),
+            )?;
+        } else {
+            ptz_request(
+                ctx,
+                channel,
+                "Stop",
+                "<m:PanTilt>true</m:PanTilt><m:Zoom>true</m:Zoom>",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn ptz_presets(&self, ctx: &DeviceContext, channel: &Channel) -> VmsResult<Vec<PtzPreset>> {
+        let body = ptz_request(ctx, channel, "GetPresets", "")?;
+        let doc = parse(&body)?;
+        Ok(doc
+            .descendants()
+            .filter(|n| n.has_tag_name("Preset"))
+            .filter_map(|p| {
+                let token = p.attribute("token")?;
+                Some(PtzPreset {
+                    token: token.to_owned(),
+                    name: value(p, "Name").unwrap_or(token).to_owned(),
+                })
+            })
+            .collect())
+    }
+
+    fn goto_ptz_preset(
+        &self,
+        ctx: &DeviceContext,
+        channel: &Channel,
+        token: &str,
+    ) -> VmsResult<()> {
+        ptz_request(
+            ctx,
+            channel,
+            "GotoPreset",
+            &format!("<m:PresetToken>{}</m:PresetToken>", xml::escape(token)),
+        )?;
+        Ok(())
+    }
+
+    fn alarms(&self, ctx: &DeviceContext) -> VmsResult<alarms::AlarmStream> {
+        let svc = services(ctx)?;
+        let endpoint = svc.events.as_deref().ok_or_else(|| {
+            VmsError::unsupported(CapabilityKind::Events, "no ONVIF events service")
+        })?;
+        let sources = get_cameras(ctx, &svc)?
+            .into_iter()
+            .map(|c| c.source)
+            .collect::<Vec<_>>();
+        let soap = Soap::new(ctx);
+        let body = soap.call(
+            endpoint,
+            EVENTS,
+            &format!("{EVENTS}/EventPortType/CreatePullPointSubscriptionRequest"),
+            "CreatePullPointSubscription",
+            "<m:InitialTerminationTime>PT60S</m:InitialTerminationTime>",
+        )?;
+        let doc = parse(&body)?;
+        let addr = descendant(doc.root(), "SubscriptionReference")
+            .and_then(|n| value(n, "Address"))
+            .ok_or_else(|| protocol("missing PullPoint address"))?;
+        let pull = service_url(endpoint, addr)?;
+        let http = ctx.http.clone();
+        let credential = ctx.credential.cloned();
+        let offset = soap.offset;
+        let deadline = std::time::Instant::now() + Duration::from_secs(55);
+        Ok(alarms::AlarmStream::pull(move || {
+            if std::time::Instant::now() >= deadline {
+                return Err(protocol("PullPoint expired"));
+            }
+            let body = Soap {
+                http: &http,
+                credential: credential.as_ref(),
+                offset,
+            }
+            .call(
+                &pull,
+                EVENTS,
+                &format!("{EVENTS}/PullPointSubscription/PullMessagesRequest"),
+                "PullMessages",
+                "<m:Timeout>PT3S</m:Timeout><m:MessageLimit>32</m:MessageLimit>",
+            )?;
+            alarms_from(&body, &sources)
+        }))
+    }
+
+    fn search_recordings(
+        &self,
+        ctx: &DeviceContext,
+        channel: &Channel,
+        range: TimeRange,
+    ) -> VmsResult<Vec<RecordingSpan>> {
+        let svc = services(ctx)?;
+        Ok(normalize_spans(
+            recordings(ctx, &svc, channel)?
+                .into_iter()
+                .filter_map(|r| {
+                    Some(RecordingSpan {
+                        range: r.range?,
+                        kind: RecordingKind::Other,
+                    })
+                })
+                .collect(),
+            range,
+        ))
+    }
+
+    fn playback_stream(
+        &self,
+        ctx: &DeviceContext,
+        channel: &Channel,
+        range: TimeRange,
+    ) -> VmsResult<StreamDescriptor> {
+        let svc = services(ctx)?;
+        let endpoint = svc.replay.as_deref().ok_or_else(|| {
+            VmsError::unsupported(CapabilityKind::Replay, "no ONVIF Replay service")
+        })?;
+        let found = recordings(ctx, &svc, channel)?
+            .into_iter()
+            .find(|r| {
+                r.range
+                    .is_some_and(|r| r.start <= range.start && r.end > range.start)
+            })
+            .ok_or(VmsError::RecordingGap {
+                requested: range.start,
+                nearest: None,
+            })?;
+        let token = xml::escape(&found.token);
+        let body = Soap::new(ctx).request(endpoint, REPLAY, "GetReplayUri",
+            &format!("<m:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></m:StreamSetup><m:RecordingToken>{token}</m:RecordingToken>"))?;
+        let mut stream =
+            StreamDescriptor::new(stream_uri(ctx, &body)?, ctx.credential, StreamQuality::Main);
+        stream.range = Some(range);
+        stream.onvif_replay = true;
+        Ok(stream)
+    }
+}
+
+fn alarms_from(body: &str, sources: &[String]) -> VmsResult<Vec<AlarmEvent>> {
+    let doc = parse(body)?;
+    Ok(doc
+        .descendants()
+        .filter(|n| n.has_tag_name("NotificationMessage"))
+        .filter_map(|n| {
+            let topic = value(n, "Topic")?;
+            let leaf = topic
+                .rsplit('/')
+                .next()?
+                .rsplit(':')
+                .next()?
+                .to_ascii_lowercase();
+            let kind = match leaf.as_str() {
+                "motion" | "motionalarm" => AlarmKind::Motion,
+                "crossed" | "linecrossing" => AlarmKind::LineCrossing,
+                "fielddetector" | "intrusion" => AlarmKind::Intrusion,
+                "tamper" | "tamperdetector" => AlarmKind::Tamper,
+                "input" | "digitalinput" => AlarmKind::AlarmInput,
+                "videoloss" => AlarmKind::VideoLoss,
+                _ => return None,
+            };
+            let msg = n.descendants().find(|n| {
+                n.has_tag_name("Message") && n.attribute("PropertyOperation").is_some()
+            })?;
+            if msg.attribute("PropertyOperation") != Some("Changed") {
+                return None;
+            }
+            let data = children(msg, "Data").next()?;
+            if !children(data, "SimpleItem")
+                .any(|i| matches!(i.attribute("Value"), Some("true" | "1")))
+            {
+                return None;
+            }
+            let index = children(msg, "Source")
+                .next()
+                .and_then(|s| {
+                    children(s, "SimpleItem")
+                        .filter_map(|i| i.attribute("Value"))
+                        .find_map(|token| sources.iter().position(|s| s == token))
+                })
+                .or_else(|| (sources.len() == 1).then_some(0))?;
+            Some(AlarmEvent {
+                channel: u32::try_from(index + 1).ok()?,
+                kind,
+            })
+        })
+        .collect())
+}
+
+struct Recording {
+    token: String,
+    range: Option<TimeRange>,
+}
+
+fn recordings(ctx: &DeviceContext, svc: &Services, channel: &Channel) -> VmsResult<Vec<Recording>> {
+    let endpoint = svc.search.as_deref().ok_or_else(|| {
+        VmsError::unsupported(CapabilityKind::RecordingSearch, "no ONVIF Search service")
+    })?;
+    let cams = get_cameras(ctx, svc)?;
+    let source = &camera(&cams, channel.index)?.source;
+    let soap = Soap::new(ctx);
+    let body = soap.request(
+        endpoint,
+        SEARCH,
+        "FindRecordings",
+        "<m:Scope/><m:KeepAliveTime>PT30S</m:KeepAliveTime>",
+    )?;
+    let doc = parse(&body)?;
+    let token = descendant(doc.root(), "SearchToken")
+        .and_then(|n| n.text())
+        .ok_or_else(|| protocol("missing recording search token"))?;
+    let arg = format!("<m:SearchToken>{}</m:SearchToken>", xml::escape(token));
+    let collected = (|| {
+        let mut matches = Vec::new();
+        let mut unmatched = Vec::new();
+        for _ in 0..12 {
+            let body = soap.request(endpoint, SEARCH, "GetRecordingSearchResults",
+                &format!("{arg}<m:MinResults>1</m:MinResults><m:MaxResults>64</m:MaxResults><m:WaitTime>PT1S</m:WaitTime>"))?;
+            let doc = parse(&body)?;
+            let list = descendant(doc.root(), "ResultList")
+                .ok_or_else(|| protocol("missing recording results"))?;
+            for n in children(list, "RecordingInformation") {
+                let Some(token) = value(n, "RecordingToken") else {
+                    continue;
+                };
+                let time = |key| {
+                    value(n, key)
+                        .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
+                        .map(|t| t.with_timezone(&Utc))
+                };
+                let range = time("EarliestRecording")
+                    .zip(time("LatestRecording"))
+                    .and_then(|(start, end)| TimeRange::new(start, end).ok());
+                let rec = Recording {
+                    token: token.to_owned(),
+                    range,
+                };
+                if descendant(n, "Source").and_then(|s| value(s, "SourceId")) == Some(source) {
+                    matches.push(rec);
+                } else {
+                    unmatched.push(rec);
+                }
+            }
+            if value(list, "SearchState") == Some("Completed") {
+                if matches.is_empty() && cams.len() == 1 && unmatched.len() == 1 {
+                    return Ok(unmatched);
+                }
+                return Ok(matches);
+            }
+        }
+        Err(protocol("recording search did not complete"))
+    })();
+    let _ = soap.request(endpoint, SEARCH, "EndSearch", &arg);
+    collected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn username_token_digest_uses_raw_nonce() {
+        assert_eq!(
+            digest(b"nonce", "2025-01-02T03:04:05Z", "password"),
+            "h9sNiHvNsD+z+8lLTk1I5/0/DTA="
+        );
+    }
+
+    #[test]
+    fn media_profiles_group_by_source_and_rank_by_resolution() {
+        let body = r#"<r xmlns:m="media" xmlns:t="schema"><m:Profiles token="sub">
+<t:VideoSourceConfiguration><t:SourceToken>A</t:SourceToken></t:VideoSourceConfiguration>
+<t:VideoEncoderConfiguration><t:Resolution><t:Width>320</t:Width><t:Height>240</t:Height></t:Resolution></t:VideoEncoderConfiguration>
+</m:Profiles><m:Profiles token="main"><t:Name>Front &amp; Yard</t:Name>
+<t:VideoSourceConfiguration><t:SourceToken>A</t:SourceToken></t:VideoSourceConfiguration>
+<t:VideoEncoderConfiguration><t:Resolution><t:Width>1920</t:Width><t:Height>1080</t:Height></t:Resolution></t:VideoEncoderConfiguration>
+<t:PTZConfiguration/></m:Profiles></r>"#;
+        let cams = cameras(body).unwrap();
+        assert_eq!(cams.len(), 1);
+        assert_eq!(cams[0].profiles[0].name, "Front & Yard");
+        assert!(cams[0].profiles[0].ptz);
+        assert_eq!(cams[0].profiles[1].token, "sub");
+    }
+
+    #[test]
+    fn advertised_services_cannot_change_origin() {
+        let url = service_url(
+            "https://camera:8443/onvif/device_service",
+            "http://192.168.1.2/onvif/pull?session=3",
+        )
+        .unwrap();
+        assert_eq!(url, "https://camera:8443/onvif/pull?session=3");
+        assert!(service_url("https://camera/onvif/device_service", "file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn uses_discovered_onvif_media_ptz_events_and_recording_endpoints() {
+        use crate::test_support::{FakeDevice, Reply};
+
+        let mock = FakeDevice::http(|req| {
+            assert_eq!(req.method, "POST");
+            let action = req.header("content-type").unwrap();
+            let (path, response) = [
+                ("GetDeviceInformation", "/onvif/device_service", "<GetDeviceInformationResponse><Model>Test camera</Model></GetDeviceInformationResponse>"),
+                ("GetCapabilities", "/onvif/device_service", "<Capabilities><Media><XAddr>/media</XAddr></Media><PTZ><XAddr>/ptz</XAddr></PTZ><Events><XAddr>/events</XAddr></Events></Capabilities>"),
+                ("GetServices", "/onvif/device_service", "<GetServicesResponse><Service><Namespace>http://www.onvif.org/ver10/search/wsdl</Namespace><XAddr>/search</XAddr></Service><Service><Namespace>http://www.onvif.org/ver10/replay/wsdl</Namespace><XAddr>/replay</XAddr></Service></GetServicesResponse>"),
+                ("GetProfiles", "/media", "<Profiles token='profile'><Name>Entrance</Name><VideoSourceConfiguration><SourceToken>video</SourceToken></VideoSourceConfiguration><PTZConfiguration/></Profiles>"),
+                ("GetStreamUri", "/media", "<MediaUri><Uri>rtsp://untrusted.example:8554/camera?stream=1</Uri></MediaUri>"),
+                ("ContinuousMove", "/ptz", "<ContinuousMoveResponse/>"),
+                ("Stop", "/ptz", "<StopResponse/>"),
+                ("GetPresets", "/ptz", "<GetPresetsResponse><Preset token='home'><Name>Home</Name></Preset></GetPresetsResponse>"),
+                ("GotoPreset", "/ptz", "<GotoPresetResponse/>"),
+                ("CreatePullPointSubscriptionRequest", "/events", "<SubscriptionReference><Address>/pull?subscription=1</Address></SubscriptionReference>"),
+                ("PullMessagesRequest", "/pull?subscription=1", "<NotificationMessage><Topic>v:RuleEngine/CellMotionDetector/Motion</Topic><Message PropertyOperation='Changed'><Source><SimpleItem Name='VideoSourceToken' Value='video'/></Source><Data><SimpleItem Name='IsMotion' Value='true'/></Data></Message></NotificationMessage>"),
+                ("FindRecordings", "/search", "<FindRecordingsResponse><SearchToken>search</SearchToken></FindRecordingsResponse>"),
+                ("GetRecordingSearchResults", "/search", "<ResultList><SearchState>Completed</SearchState><RecordingInformation><RecordingToken>recording</RecordingToken><Source><SourceId>video</SourceId></Source><EarliestRecording>2025-01-02T03:00:00Z</EarliestRecording><LatestRecording>2025-01-02T04:00:00Z</LatestRecording></RecordingInformation></ResultList>"),
+                ("EndSearch", "/search", "<EndSearchResponse/>"),
+                ("GetReplayUri", "/replay", "<GetReplayUriResponse><Uri>rtsp://127.0.0.1:8554/replay</Uri></GetReplayUriResponse>"),
+            ]
+            .into_iter()
+            .find_map(|(op, path, response)| action.ends_with(&format!("/{op}\"")).then_some((path, response)))
+            .expect("known ONVIF operation");
+            assert_eq!(req.target, path);
+            Reply::ok(&format!("<Envelope><Body>{response}</Body></Envelope>"))
+        });
+        let mut device = Device::new(SiteId::new(), "Camera", Vendor::Onvif, "127.0.0.1");
+        device.http_port = mock.port;
+        let http = HttpClient::default();
+        let credential = DeviceCredential::new("operator", "test-password");
+        let ctx = DeviceContext::new(&device, Some(&credential), &http);
+        let probe = OnvifAdapter.probe(&ctx).unwrap();
+        assert_eq!(probe.model.as_deref(), Some("Test camera"));
+        let channel = Channel::new(device.id.clone(), 1, &probe.channels[0].name).unwrap();
+        let stream = OnvifAdapter
+            .live_stream(&ctx, &channel, StreamQuality::Main)
+            .unwrap();
+        assert_eq!(stream.uri, "rtsp://127.0.0.1:8554/camera?stream=1");
+        OnvifAdapter
+            .ptz(&ctx, &channel, PtzMove::LEFT, true)
+            .unwrap();
+        OnvifAdapter
+            .ptz(&ctx, &channel, PtzMove::LEFT, false)
+            .unwrap();
+        assert_eq!(
+            OnvifAdapter.ptz_presets(&ctx, &channel).unwrap()[0].name,
+            "Home"
+        );
+        OnvifAdapter
+            .goto_ptz_preset(&ctx, &channel, "home")
+            .unwrap();
+        let mut alarms = OnvifAdapter.alarms(&ctx).unwrap();
+        assert_eq!(
+            alarms.next_tick(),
+            alarms::AlarmTick::Alarm(AlarmEvent {
+                channel: 1,
+                kind: AlarmKind::Motion
+            })
+        );
+        let range = TimeRange::new(
+            "2025-01-02T03:10:00Z".parse().unwrap(),
+            "2025-01-02T03:15:00Z".parse().unwrap(),
+        )
+        .unwrap();
+        let spans = OnvifAdapter
+            .search_recordings(&ctx, &channel, range)
+            .unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].range, range);
+        let replay = OnvifAdapter.playback_stream(&ctx, &channel, range).unwrap();
+        assert_eq!(replay.uri, "rtsp://127.0.0.1:8554/replay");
+        assert_eq!(replay.range, Some(range));
+        assert!(replay.onvif_replay);
+    }
+}

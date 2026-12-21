@@ -15,7 +15,9 @@ use vms_domain::*;
 use vms_security::{DeviceCredential, redact_text};
 use vms_storage::{AuditOutcome, Database};
 use vms_vendors::alarms::alarms_supported;
-use vms_vendors::{DeviceContext, ProbeResult, ProbedChannel, RtspStatus, adapter_for};
+use vms_vendors::{
+    DeviceContext, GenericRtspAdapter, ProbeResult, ProbedChannel, RtspStatus, adapter_for,
+};
 
 use crate::{AppService, note_accepted, note_refused, refused_sign_in, store_error};
 
@@ -51,6 +53,105 @@ impl CredentialChange {
 }
 
 impl AppService {
+    fn certificate_target(
+        &self,
+        draft: &Device,
+        existing: Option<&DeviceId>,
+    ) -> VmsResult<(User, String, u16)> {
+        let user = match existing {
+            Some(id) => {
+                let saved = self.db.lock().device(id);
+                let (user, device) = self.managed(saved, |d| d.site_id.clone())?;
+                if same_host(draft, &device) && draft.http_port == device.http_port {
+                    user
+                } else {
+                    self.authorize(Action::ManageDevice, &AccessTarget::global())?
+                }
+            }
+            None => self.authorize(Action::ManageDevice, &AccessTarget::global())?,
+        };
+        if !draft.https
+            || draft.vendor.uses_serial()
+            || matches!(draft.vendor, Vendor::GenericRtsp | Vendor::Ezviz)
+        {
+            return Err(VmsError::Validation(
+                "This endpoint does not use a device HTTPS certificate".into(),
+            ));
+        }
+        draft.validate()?;
+        let (host, port) = vms_vendors::pin_endpoint(&draft.host, draft.http_port);
+        Ok((user, host, port))
+    }
+
+    pub fn device_certificate(
+        &self,
+        draft: &Device,
+        existing: Option<&DeviceId>,
+    ) -> VmsResult<Option<String>> {
+        let (_, host, port) = self.certificate_target(draft, existing)?;
+        self.db.lock().device_certificate_pin(&host, port)
+    }
+
+    pub fn inspect_device_certificate(
+        &self,
+        draft: &Device,
+        existing: Option<&DeviceId>,
+    ) -> VmsResult<String> {
+        if let Some(pin) = self.device_certificate(draft, existing)? {
+            return Ok(pin);
+        }
+        let ctx = DeviceContext::new(draft, None, &self.http);
+        self.http.get(&ctx.base_url(), None)?;
+        self.device_certificate(draft, existing)?
+            .ok_or_else(|| VmsError::Protocol("No HTTPS certificate was observed".into()))
+    }
+
+    pub fn trust_device_certificate(
+        &self,
+        draft: &Device,
+        existing: Option<&DeviceId>,
+        fingerprint: &str,
+    ) -> VmsResult<()> {
+        let (user, host, port) = self.certificate_target(draft, existing)?;
+        if fingerprint.len() != 64
+            || !fingerprint
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(VmsError::Validation(
+                "Invalid SHA-256 certificate fingerprint".into(),
+            ));
+        }
+        let result = self
+            .db
+            .lock()
+            .trust_device_certificate(&host, port, fingerprint);
+        self.audit(
+            Some(&user),
+            "device.certificate.trust",
+            &format!("{host}:{port}"),
+            outcome(&result),
+            fingerprint,
+        );
+        result
+    }
+
+    pub fn reset_device_certificate(
+        &self,
+        draft: &Device,
+        existing: Option<&DeviceId>,
+    ) -> VmsResult<()> {
+        let (user, host, port) = self.certificate_target(draft, existing)?;
+        let result = self.db.lock().reset_device_certificate(&host, port);
+        self.audit(
+            Some(&user),
+            "device.certificate.reset",
+            &format!("{host}:{port}"),
+            outcome(&result),
+            "reset HTTPS certificate pin",
+        );
+        result
+    }
     /// Tests a connection to a device without saving it: probes `draft` the way adding it
     /// would and returns what was found, or the error whose [`VmsError::device_problem`]
     /// says what stopped it.
@@ -117,6 +218,45 @@ impl AppService {
             target.as_str(),
             outcome(&result),
             &detail,
+        );
+        result
+    }
+
+    pub fn test_rtsp_device(
+        &self,
+        draft: &Device,
+        path: &str,
+        credential: Option<&DeviceCredential>,
+    ) -> VmsResult<ProbeResult> {
+        let user = self.authorize(Action::ManageDevice, &AccessTarget::global())?;
+        if draft.vendor != Vendor::GenericRtsp {
+            return Err(VmsError::Validation(
+                "Expected a generic RTSP device".into(),
+            ));
+        }
+        draft.validate()?;
+        let ctx = DeviceContext::new(draft, credential, &self.http);
+        let result = GenericRtspAdapter.probe_path(&ctx, path);
+        if let Some(credential) = credential {
+            match &result {
+                Ok(probe) => note_passed(draft, credential, probe),
+                Err(e) if refused_sign_in(e) => note_refused(draft, credential),
+                _ => {}
+            }
+        }
+        if result.is_ok() {
+            lift_rejections(draft);
+        }
+        self.audit(
+            Some(&user),
+            "device.test",
+            draft.id.as_str(),
+            outcome(&result),
+            &format!(
+                "vendor=generic_rtsp host={} result={}",
+                draft.host,
+                result_code(&result)
+            ),
         );
         result
     }

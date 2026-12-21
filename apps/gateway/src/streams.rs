@@ -335,16 +335,7 @@ impl Pool {
         } else {
             session.app.playback_stream(&id, range)?
         };
-        let source = if d.uri.starts_with("https://") {
-            MediaSource::Uri(d.uri)
-        } else {
-            MediaSource::Rtsp {
-                uri: d.uri,
-                username: d.username,
-                password: d.password,
-                prefer_tcp: d.prefer_tcp,
-            }
-        };
+        let source = vms_application::media_source(d);
         let stream = Stream {
             live: Some(LiveSession::start(
                 source,

@@ -37,9 +37,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             _ => return Err(format!("unknown argument: {}", arg.to_string_lossy()).into()),
         }
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+    let filter = ["ureq=info", "ureq_proto=off"]
+        .into_iter()
+        .filter_map(|directive| directive.parse().ok())
+        .fold(
+            tracing_subscriber::EnvFilter::from_default_env(),
+            tracing_subscriber::EnvFilter::add_directive,
+        );
+    tracing_subscriber::fmt().with_env_filter(filter).init();
     vms_media::init()?;
     let db = Database::open(data_dir.join("vms.sqlite3"))?;
     let secrets: Arc<dyn vms_security::SecretStore> = if ephemeral {

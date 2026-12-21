@@ -6,7 +6,7 @@ use crate::root::{Page, Root, SECRETS_TITLE, secrets_help};
 use crate::theme::*;
 use crate::update_ui::UpdateStatus;
 
-const VENDOR_INTEGRATIONS: [(&str, bool); 8] = [
+const VENDOR_INTEGRATIONS: [(&str, bool); 9] = [
     ("Hikvision Local", true),
     ("Hik-Connect Cloud", true),
     ("Dahua Local", true),
@@ -14,7 +14,8 @@ const VENDOR_INTEGRATIONS: [(&str, bool); 8] = [
     ("EZVIZ Local", true),
     ("EZVIZ Cloud", true),
     ("Imou P2P", true),
-    ("Generic RTSP (legacy)", false),
+    ("Generic RTSP", true),
+    ("ONVIF Profile S / G", true),
 ];
 
 impl Root {
@@ -345,7 +346,7 @@ impl Root {
         let integrations_card = scard(
             crate::assets::ICON_DEVICE,
             "Supported connection modes",
-            "7 active vendor adapters + read-only legacy RTSP catalog",
+            "Local, cloud, ONVIF and RTSP connections",
             div()
                 .flex()
                 .flex_wrap()

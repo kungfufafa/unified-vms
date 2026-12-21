@@ -131,7 +131,7 @@ pub fn vendor_logo(vendor: vms_domain::Vendor, light: bool) -> Option<&'static s
         } else {
             BRAND_IMOU_DARK
         }),
-        Vendor::GenericRtsp => None,
+        Vendor::GenericRtsp | Vendor::Onvif => None,
     }
 }
 
@@ -199,7 +199,7 @@ mod tests {
             for light in [true, false] {
                 match vendor_logo(vendor, light) {
                     Some(path) => assert!(Assets.load(path).unwrap().is_some()),
-                    None => assert_eq!(vendor, Vendor::GenericRtsp),
+                    None => assert!(matches!(vendor, Vendor::GenericRtsp | Vendor::Onvif)),
                 }
             }
         }

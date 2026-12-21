@@ -139,6 +139,8 @@ pub struct DeviceWizard {
     errors: HashMap<Field, SharedString>,
     /// A failed save: title and help.
     error: Option<(SharedString, SharedString)>,
+    certificate: Option<Certificate>,
+    certificate_check: Option<u64>,
     /// A result arrived for values that are no longer in the form.
     stale: bool,
     /// The device refused this username and password: Connect waits until one changes.
@@ -161,6 +163,7 @@ pub struct DeviceWizard {
 /// The form's values, read without changing anything.
 struct FormValues {
     draft: Device,
+    rtsp_path: Option<String>,
     /// The username as sent: trimmed, or "admin" for EZVIZ.
     user: String,
     /// The password as typed, or the verification code without spaces.
@@ -169,11 +172,25 @@ struct FormValues {
 
 impl FormValues {
     fn snapshot(self) -> Snapshot {
-        let FormValues { draft, user, pass } = self;
+        let FormValues {
+            draft,
+            user,
+            pass,
+            rtsp_path,
+        } = self;
         let credential =
             (!pass.is_empty()).then(|| vms_application::DeviceCredential::new(user, pass));
-        Snapshot { draft, credential }
+        Snapshot {
+            draft,
+            credential,
+            rtsp_path,
+        }
     }
+}
+
+enum Certificate {
+    Offered(String),
+    Pinned(String),
 }
 
 /// "Remove {name}?".
@@ -232,6 +249,7 @@ struct Import {
 
 fn default_account(vendor: Vendor) -> &'static str {
     match vendor {
+        Vendor::GenericRtsp => "",
         Vendor::HikConnect => "isgp-team.hikcentralconnect.com",
         Vendor::DahuaEasy4ip | Vendor::Imou => "admin",
         Vendor::EzvizCloud => "isgpopen.ezvizlife.com",
@@ -307,6 +325,7 @@ impl DeviceWizard {
             step,
             site_choice: edit.then(|| SiteChoice::Existing(base.site_id.clone())),
             https: base.https,
+            advanced_open: vendor == Vendor::Onvif || base.https,
             base,
             host,
             http_port,
@@ -316,7 +335,6 @@ impl DeviceWizard {
             name,
             site_name,
             site_tz,
-            advanced_open: false,
             test: TestState::Idle,
             saving: None,
             photo_scan: None,
@@ -326,6 +344,8 @@ impl DeviceWizard {
             show_on_grid: true,
             errors: HashMap::new(),
             error: None,
+            certificate: None,
+            certificate_check: None,
             stale: false,
             blocked: false,
             warnings: Vec::new(),
@@ -368,7 +388,10 @@ impl DeviceWizard {
                 order.push(self.user.focus_handle(cx));
             }
             order.push(self.pass.focus_handle(cx));
-            if self.advanced_open && !self.base.vendor.uses_serial() {
+            if self.advanced_open
+                && !self.base.vendor.uses_serial()
+                && self.base.vendor != Vendor::GenericRtsp
+            {
                 if !self.ezviz() {
                     order.push(self.http_port.focus_handle(cx));
                 }
@@ -409,7 +432,7 @@ impl DeviceWizard {
     /// Cleans the address field as typed (scheme, credentials, path) and moves a port typed
     /// with it into its port field, opening Advanced to show it.
     fn normalize(&mut self, cx: &mut Context<Root>) {
-        if self.base.vendor.uses_serial() {
+        if self.base.vendor.uses_serial() || self.base.vendor == Vendor::GenericRtsp {
             return;
         }
         let typed = self.host.read(cx).text();
@@ -434,6 +457,23 @@ impl DeviceWizard {
     /// The form's connection values (and in Edit its name and site), or what is wrong with
     /// them.
     fn values(&self, cx: &App) -> Result<FormValues, Vec<(Field, SharedString)>> {
+        if self.base.vendor == Vendor::GenericRtsp {
+            let (host, port, path) = parse_rtsp_url(&self.host.read(cx).text())
+                .map_err(|e| vec![(Field::Host, message(&e).into())])?;
+            let mut draft = self.base.clone();
+            draft.host = host;
+            draft.http_port = port;
+            draft.rtsp_port = port;
+            draft.https = false;
+            let user = self.user.read(cx).text().trim().to_owned();
+            let pass = self.pass.read(cx).text();
+            return Ok(FormValues {
+                draft,
+                user,
+                pass,
+                rtsp_path: Some(path),
+            });
+        }
         let ezviz = self.ezviz();
         let mut errors: Vec<(Field, SharedString)> = Vec::new();
         let host = if self.base.vendor.uses_serial() {
@@ -499,7 +539,12 @@ impl DeviceWizard {
                 draft.site_id = site.clone();
             }
         }
-        Ok(FormValues { draft, user, pass })
+        Ok(FormValues {
+            draft,
+            user,
+            pass,
+            rtsp_path: None,
+        })
     }
 
     /// The form's values as a test snapshot, `None` when they don't parse.
@@ -517,7 +562,12 @@ impl DeviceWizard {
         let mut errors: Vec<(Field, SharedString)> = Vec::new();
         match self.mode {
             WizardMode::Add => {
-                if !ezviz && self.user.read(cx).text().trim().is_empty() {
+                let user = self.user.read(cx).text();
+                let typed = self.pass.read(cx).text();
+                let optional = self.base.vendor == Vendor::GenericRtsp
+                    && user.trim().is_empty()
+                    && typed.is_empty();
+                if !optional && !ezviz && user.trim().is_empty() {
                     errors.push((
                         Field::User,
                         if self.base.vendor.uses_serial() && !self.base.vendor.uses_p2p() {
@@ -528,8 +578,7 @@ impl DeviceWizard {
                         .into(),
                     ));
                 }
-                let typed = self.pass.read(cx).text();
-                if (if ezviz { ezviz_code(&typed) } else { typed }).is_empty() {
+                if !optional && (if ezviz { ezviz_code(&typed) } else { typed }).is_empty() {
                     let text = if self.base.vendor.uses_serial() && !self.base.vendor.uses_p2p() {
                         "Enter the cloud access token"
                     } else if ezviz {
@@ -1025,6 +1074,10 @@ impl Root {
         w.errors.remove(&field);
         w.error = None;
         w.stale = false;
+        if matches!(field, Field::Host | Field::WebPort) {
+            w.certificate = None;
+            w.certificate_check = None;
+        }
         match field {
             Field::Host => w.photo_scan = None,
             Field::User => {
@@ -1134,7 +1187,11 @@ impl Root {
         let w = w.as_mut();
         w.photo_scan = None;
         if w.base.vendor != vendor {
-            if vendor.uses_serial() || w.base.vendor.uses_serial() {
+            if vendor.uses_serial()
+                || w.base.vendor.uses_serial()
+                || vendor == Vendor::GenericRtsp
+                || w.base.vendor == Vendor::GenericRtsp
+            {
                 w.advanced_open = false;
                 w.host.update(cx, |t, cx| t.set_text(String::new(), cx));
                 w.pass.update(cx, |t, cx| t.set_text(String::new(), cx));
@@ -1143,6 +1200,7 @@ impl Root {
                     .update(cx, |t, cx| t.set_text(account.to_owned(), cx));
             }
             w.base.vendor = vendor;
+            w.advanced_open = vendor == Vendor::Onvif;
             w.base.name = vendor.label().to_string();
             w.host.update(cx, |t, cx| {
                 t.set_placeholder(connect_copy(vendor).placeholder, cx)
@@ -1152,6 +1210,8 @@ impl Root {
             w.rtsp_port
                 .update(cx, |t, cx| t.set_text(VIDEO_PORT.to_string(), cx));
             w.https = false;
+            w.certificate = None;
+            w.certificate_check = None;
             w.errors.clear();
             w.test = TestState::Idle;
             w.blocked = false;
@@ -1205,6 +1265,8 @@ impl Root {
             return;
         };
         w.https = !w.https;
+        w.certificate = None;
+        w.certificate_check = None;
         if let Some(port) = https_port_swap(&w.http_port.read(cx).text(), w.https) {
             w.http_port
                 .update(cx, |t, cx| t.set_text(port.to_string(), cx));
@@ -1243,9 +1305,6 @@ impl Root {
 
     /// Connect (Add): checks the fields, then tests the connection in the background.
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.secrets_ok {
-            return;
-        }
         let Some(Dialog::Device(w)) = &mut self.dialog else {
             return;
         };
@@ -1255,6 +1314,8 @@ impl Root {
             || w.blocked
             || w.running()
             || w.saving.is_some()
+            || (!self.secrets_ok
+                && (w.base.vendor != Vendor::GenericRtsp || !w.pass.read(cx).text().is_empty()))
         {
             return;
         }
@@ -1285,6 +1346,7 @@ impl Root {
             .as_ref()
             .map_or_else(String::new, |c| c.username.clone());
         let (draft, credential) = (tried.draft.clone(), tried.credential.clone());
+        let rtsp_path = tried.rtsp_path.clone();
         let at = (draft.host.clone(), draft.rtsp_port, user, draft.vendor);
         w.test = TestState::Running {
             generation,
@@ -1296,9 +1358,13 @@ impl Root {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(
-                    async move { app.test_device(&draft, credential.as_ref(), existing.as_ref()) },
-                )
+                .spawn(async move {
+                    if let Some(path) = rtsp_path {
+                        app.test_rtsp_device(&draft, &path, credential.as_ref())
+                    } else {
+                        app.test_device(&draft, credential.as_ref(), existing.as_ref())
+                    }
+                })
                 .await;
             let _ = this.update_in(cx, |root, window, cx| {
                 root.finish_test(session, generation, at, result, window, cx)
@@ -1376,6 +1442,15 @@ impl Root {
         };
         let w = w.as_mut();
         let d = &tried.draft;
+        match e {
+            VmsError::CertificateUntrusted { fingerprint } => {
+                w.certificate = Some(Certificate::Offered(fingerprint.clone()))
+            }
+            VmsError::CertificateMismatch { expected, .. } => {
+                w.certificate = Some(Certificate::Pinned(expected.clone()))
+            }
+            _ => {}
+        }
         let problem = e.device_problem();
         let edit = w.mode == WizardMode::Edit;
         let (title, help) = error_text(e, d.vendor, &d.host, d.http_port, d.rtsp_port, edit);
@@ -1455,9 +1530,6 @@ impl Root {
     /// "Add device" (Review): saves the tested values with the name and site in the
     /// background.
     fn save_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.secrets_ok {
-            return;
-        }
         let generation = self.next_gen();
         let session = self.session_gen;
         let app = self.app.clone();
@@ -1471,6 +1543,9 @@ impl Root {
         let TestState::Passed(tested) = &w.test else {
             return;
         };
+        if !self.secrets_ok && tested.credential.is_some() {
+            return;
+        }
         w.errors.clear();
         w.error = None;
         let mut errors: Vec<(Field, SharedString)> = Vec::new();
@@ -1720,6 +1795,7 @@ impl Root {
                 let tried = Snapshot {
                     draft: values.draft,
                     credential: Some(credential),
+                    rtsp_path: None,
                 };
                 self.start_test(tried, window, cx);
             }
@@ -2190,7 +2266,10 @@ impl Root {
         let copy = connect_copy(vendor);
         let primary_button = if w.running() {
             primary_busy("wizard-primary", "Connecting…")
-        } else if w.blocked || !self.secrets_ok {
+        } else if w.blocked
+            || (!self.secrets_ok
+                && (vendor != Vendor::GenericRtsp || !w.pass.read(cx).text().is_empty()))
+        {
             primary_disabled("wizard-primary", "Connect")
         } else {
             primary("wizard-primary", "Connect")
@@ -2257,6 +2336,9 @@ impl Root {
             })
             .when(vendor == Vendor::Ezviz, |f| f.child(ezviz_steps()))
             .child(self.connection_fields(w, cx))
+            .when_some(self.certificate_controls(w, cx), |f, controls| {
+                f.child(controls)
+            })
             .when_some(self.wizard_status(w, cx), |f, s| f.child(s))
             .when_some(footnote(vendor), |f, n| f.child(n))
             .footer_left(
@@ -2422,7 +2504,7 @@ impl Root {
             .footer_right(cancel_button(busy, cx))
             .footer_right(if busy {
                 primary_busy("wizard-primary", "Adding…")
-            } else if !self.secrets_ok {
+            } else if !self.secrets_ok && tested.credential.is_some() {
                 primary_disabled("wizard-primary", "Add device")
             } else {
                 primary("wizard-primary", "Add device")
@@ -2458,6 +2540,9 @@ impl Root {
             .when_some(self.secrets_notice(), |f, n| f.child(n))
             .child(vendor_identity_bar(vendor, kind_tag))
             .child(self.connection_fields(w, cx))
+            .when_some(self.certificate_controls(w, cx), |f, controls| {
+                f.child(controls)
+            })
             .child(form_field(
                 "Device name",
                 &w.name,
@@ -2484,6 +2569,18 @@ impl Root {
         let ezviz = vendor == Vendor::Ezviz;
         let copy = connect_copy(vendor);
         let err = |field: Field| w.errors.get(&field);
+        if vendor == Vendor::GenericRtsp {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(form_field("RTSP stream URL", &w.host, err(Field::Host)))
+                .child(form_field("Username (optional)", &w.user, err(Field::User)))
+                .child(
+                    form_field(copy.password_label, &w.pass, err(Field::Pass))
+                        .child(hint(copy.password_hint)),
+                );
+        }
         if vendor.uses_serial() {
             return div()
                 .flex()
@@ -2531,12 +2628,20 @@ impl Root {
             .gap(px(12.))
             .when(!ezviz, |d| {
                 d.child(
-                    form_field("Web port (HTTP)", &w.http_port, err(Field::WebPort))
-                        .flex_1()
-                        .min_w_0()
-                        .when_some(sdk_port_warning(vendor, &web_text), |d, warning| {
-                            d.child(field_warning(warning))
-                        }),
+                    form_field(
+                        if vendor == Vendor::Onvif {
+                            "ONVIF web port"
+                        } else {
+                            "Web port (HTTP)"
+                        },
+                        &w.http_port,
+                        err(Field::WebPort),
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .when_some(sdk_port_warning(vendor, &web_text), |d, warning| {
+                        d.child(field_warning(warning))
+                    }),
                 )
             })
             .child(
@@ -2572,8 +2677,16 @@ impl Root {
             .flex_col()
             .gap(px(16.))
             .child(
-                form_field("IP address", &w.host, err(Field::Host))
-                    .when_some(copy.address_hint, |d, h| d.child(hint(h))),
+                form_field(
+                    if vendor == Vendor::Onvif {
+                        "Hostname or IP address"
+                    } else {
+                        "IP address"
+                    },
+                    &w.host,
+                    err(Field::Host),
+                )
+                .when_some(copy.address_hint, |d, h| d.child(hint(h))),
             )
             .when(!ezviz, |d| {
                 d.child(form_field("Username", &w.user, err(Field::User)))
@@ -2588,6 +2701,127 @@ impl Root {
                 )),
             )
             .child(advanced)
+    }
+
+    fn certificate_controls(&self, w: &DeviceWizard, cx: &mut Context<Self>) -> Option<Div> {
+        if !w.https || w.ezviz() || w.base.vendor.uses_serial() {
+            return None;
+        }
+        let panel = div().flex().flex_col().gap(px(8.));
+        if w.certificate_check.is_some() {
+            return Some(panel.child(hint("Checking HTTPS certificate…")));
+        }
+        let busy = w.running() || w.saving.is_some();
+        Some(match &w.certificate {
+            Some(Certificate::Offered(pin)) => panel
+                .child(notice(NoticeKind::Warn, "Untrusted HTTPS certificate", format!("SHA-256: {pin}")))
+                .child(hint("Compare this fingerprint against the device using a trusted source before accepting."))
+                .child(button("certificate-trust", "Trust this certificate").when(!busy, |b| {
+                    b.on_click(cx.listener(|root, _, _, cx| root.change_certificate_pin(false, cx)))
+                })),
+            Some(Certificate::Pinned(pin)) => panel
+                .child(notice(NoticeKind::Info, "Pinned HTTPS certificate", format!("SHA-256: {pin}")))
+                .child(button("certificate-reset", "Reset certificate pin").when(!busy, |b| {
+                    b.on_click(cx.listener(|root, _, _, cx| root.change_certificate_pin(true, cx)))
+                })),
+            None => panel.child(button("certificate-inspect", "Inspect HTTPS certificate").when(!busy, |b| {
+                b.on_click(cx.listener(|root, _, window, cx| root.inspect_certificate(window, cx)))
+            })),
+        })
+    }
+
+    fn inspect_certificate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.next_gen();
+        let session = self.session_gen;
+        let app = self.app.clone();
+        let Some(Dialog::Device(w)) = &mut self.dialog else {
+            return;
+        };
+        if w.running() || w.saving.is_some() || w.certificate_check.is_some() {
+            return;
+        }
+        w.normalize(cx);
+        let draft = match w.values(cx) {
+            Ok(values) => values.draft,
+            Err(errors) => {
+                window.focus(&w.show_errors(errors, cx));
+                cx.notify();
+                return;
+            }
+        };
+        let existing = (w.mode == WizardMode::Edit).then(|| w.base.id.clone());
+        w.certificate_check = Some(generation);
+        w.error = None;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { app.inspect_device_certificate(&draft, existing.as_ref()) })
+                .await;
+            let _ = this.update_in(cx, |root, _, cx| {
+                if root.session_gen != session {
+                    return;
+                }
+                let Some(Dialog::Device(w)) = &mut root.dialog else {
+                    return;
+                };
+                if w.certificate_check != Some(generation) {
+                    return;
+                }
+                w.certificate_check = None;
+                match result {
+                    Ok(pin) => w.certificate = Some(Certificate::Pinned(pin)),
+                    Err(VmsError::CertificateUntrusted { fingerprint }) => {
+                        w.certificate = Some(Certificate::Offered(fingerprint))
+                    }
+                    Err(e) => {
+                        w.error = Some((
+                            "Couldn't inspect HTTPS certificate".into(),
+                            message(&e).into(),
+                        ))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn change_certificate_pin(&mut self, reset: bool, cx: &mut Context<Self>) {
+        let Some(Dialog::Device(w)) = &mut self.dialog else {
+            return;
+        };
+        if w.running() || w.saving.is_some() || w.certificate_check.is_some() {
+            return;
+        }
+        let Ok(values) = w.values(cx) else { return };
+        let existing = (w.mode == WizardMode::Edit).then_some(&w.base.id);
+        let (result, certificate) = match (&w.certificate, reset) {
+            (Some(Certificate::Pinned(_)), true) => (
+                self.app.reset_device_certificate(&values.draft, existing),
+                None,
+            ),
+            (Some(Certificate::Offered(pin)), false) => (
+                self.app
+                    .trust_device_certificate(&values.draft, existing, pin),
+                Some(Certificate::Pinned(pin.clone())),
+            ),
+            _ => return,
+        };
+        match result {
+            Ok(()) => {
+                w.certificate = certificate;
+                w.test = TestState::Idle;
+                w.error = None;
+            }
+            Err(e) => {
+                w.error = Some((
+                    "Couldn't update HTTPS certificate pin".into(),
+                    message(&e).into(),
+                ))
+            }
+        }
+        cx.notify();
     }
 
     /// The site chips: existing sites, and "New site" when adding.
