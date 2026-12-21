@@ -420,6 +420,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<usize> {
         self.switch_page(Page::Live, window, cx);
+        self.tour = None;
         let find_tile = |root: &Self| {
             root.tiles
                 .iter()

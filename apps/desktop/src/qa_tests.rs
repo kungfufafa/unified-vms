@@ -661,8 +661,11 @@ async fn qa_live_simulator_streaming_maximize_tour_inspector_and_playback(cx: &m
                 locked: true,
             };
             root.switch_page(Page::Events, window, cx);
+            root.toggle_tour(cx);
+            assert!(root.tour.is_some());
             root.view_alarm(&row.channel, window, cx);
             assert_eq!(root.active_view, target_view);
+            assert!(root.tour.is_none());
             assert_eq!(root.tile_slots()[root.selected], Some(row.channel.clone()));
             assert!(!root.show_recordings);
             root.set_group_page(1, window, cx);
