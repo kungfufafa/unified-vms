@@ -107,25 +107,28 @@ export function FocusVideo({ channel, quality }: { channel: Channel; quality: Qu
     let poll: number | undefined;
     const open = () => {
       retry = undefined;
-      setLabel('Connecting');
       element.src = '/api' + cameraPath(channel.id, 'stream.mjpeg', quality) + `&retry=${Date.now()}`;
     };
-    function reconnect() {
+    async function reconnect() {
       if (retry === undefined && !controller.signal.aborted) {
-        setLabel('Reconnecting');
         retry = window.setTimeout(open, 2000);
+        await updateStatus();
       }
     }
-    async function status() {
+    async function updateStatus() {
       try {
         const data = await api<{ label: string }>(cameraPath(channel.id, 'status', quality), { signal: controller.signal });
-        if (!controller.signal.aborted) setLabel(retry === undefined ? data.label : 'Reconnecting');
+        if (!controller.signal.aborted) setLabel(data.label === 'Playing' && retry !== undefined ? 'Reconnecting' : data.label);
       } catch {
         if (!controller.signal.aborted) setLabel('Unavailable');
       }
+    }
+    async function status() {
+      await updateStatus();
       if (!controller.signal.aborted) poll = window.setTimeout(status, 2500);
     }
     element.addEventListener('error', reconnect);
+    setLabel('Connecting');
     open();
     poll = window.setTimeout(status, 1000);
     return () => {
