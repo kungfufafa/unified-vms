@@ -368,6 +368,7 @@ impl Gateway {
         struct Certificate {
             fingerprint: Option<String>,
             trusted: bool,
+            reason: Option<String>,
         }
         let response: Certificate = self.parity(
             &Method::POST,
@@ -378,10 +379,15 @@ impl Gateway {
         if response.trusted {
             Ok(response.fingerprint)
         } else {
-            Err(VmsError::CertificateUntrusted {
-                fingerprint: response.fingerprint.ok_or_else(|| {
-                    VmsError::Protocol("Gateway did not return the HTTPS fingerprint".into())
-                })?,
+            let fingerprint = response.fingerprint.ok_or_else(|| {
+                VmsError::Protocol("Gateway did not return the HTTPS fingerprint".into())
+            })?;
+            Err(match response.reason {
+                Some(reason) => VmsError::CertificateTrustRequired {
+                    fingerprint,
+                    reason,
+                },
+                None => VmsError::CertificateUntrusted { fingerprint },
             })
         }
     }

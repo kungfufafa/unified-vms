@@ -90,7 +90,7 @@ impl HttpClient {
         self.timeout
     }
 
-    pub fn inspect_certificate(&self, url: &str) -> VmsResult<(String, bool)> {
+    pub fn inspect_certificate(&self, url: &str) -> VmsResult<(String, Option<String>)> {
         let target = Target::parse(url);
         let observation = crate::pins::CertificateObservation::default();
         let agent = crate::pins::agent(

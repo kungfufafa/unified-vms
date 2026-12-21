@@ -355,6 +355,13 @@ impl Gateway {
                             json!({ "fingerprint": fingerprint, "trusted": true }),
                         )),
                         Ok(None) => Ok(json_response(200, json!({ "trusted": true }))),
+                        Err(VmsError::CertificateTrustRequired {
+                            fingerprint,
+                            reason,
+                        }) => Ok(json_response(
+                            200,
+                            json!({ "fingerprint": fingerprint, "trusted": false, "reason": reason }),
+                        )),
                         Err(VmsError::CertificateUntrusted { fingerprint }) => Ok(json_response(
                             200,
                             json!({ "fingerprint": fingerprint, "trusted": false }),

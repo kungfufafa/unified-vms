@@ -15,7 +15,7 @@ use ureq::unversioned::transport::{
 use vms_domain::{VmsError, VmsResult};
 
 pub(crate) type PinLookup = Arc<dyn Fn(&str, u16) -> VmsResult<Option<String>> + Send + Sync>;
-pub(crate) type CertificateObservation = Arc<Mutex<Option<(String, bool)>>>;
+pub(crate) type CertificateObservation = Arc<Mutex<Option<(String, Option<String>)>>>;
 
 pub fn pin_endpoint(host: &str, port: u16) -> (String, u16) {
     (host.trim_matches(['[', ']']).to_ascii_lowercase(), port)
@@ -146,20 +146,21 @@ impl ServerCertVerifier for PinVerifier {
             .platform
             .as_ref()
             .filter(|_| self.expected.is_none())
-            .and_then(|platform| {
-                platform
-                    .verify_server_cert(leaf, intermediates, name, ocsp, now)
-                    .ok()
-            });
+            .map(|platform| platform.verify_server_cert(leaf, intermediates, name, ocsp, now));
         if let Some(observation) = &self.observation {
             if let Ok(mut observation) = observation.lock() {
-                *observation = Some((hex::encode(Sha256::digest(leaf)), verified.is_some()));
+                let reason = match &verified {
+                    Some(Ok(_)) => None,
+                    Some(Err(error)) => Some(error.to_string()),
+                    None => Some("System certificate verifier unavailable".into()),
+                };
+                *observation = Some((hex::encode(Sha256::digest(leaf)), reason));
             }
             return Err(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::ApplicationVerificationFailure,
             ));
         }
-        if let Some(verified) = verified {
+        if let Some(Ok(verified)) = verified {
             return Ok(verified);
         }
         match verify_leaf(self.expected.as_deref(), leaf.as_ref()) {
@@ -287,7 +288,7 @@ mod tests {
         );
         assert_eq!(
             *observation.lock().unwrap(),
-            Some((hex::encode(Sha256::digest(leaf)), true))
+            Some((hex::encode(Sha256::digest(leaf)), None))
         );
         verifier.observation = None;
         verifier.expected = Some("0".repeat(64));
@@ -377,10 +378,9 @@ mod tests {
             http.get(&url, None),
             Err(VmsError::CertificateMismatch { .. })
         ));
-        assert_eq!(
-            http.inspect_certificate(&url).unwrap(),
-            (fingerprint, false)
-        );
+        let (presented, reason) = http.inspect_certificate(&url).unwrap();
+        assert_eq!(presented, fingerprint);
+        assert!(reason.is_some_and(|reason| !reason.is_empty()));
         assert_eq!(server.join().unwrap(), 1);
     }
 }

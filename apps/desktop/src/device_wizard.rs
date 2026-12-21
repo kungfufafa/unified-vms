@@ -2916,6 +2916,16 @@ impl Root {
                 match result {
                     Ok(Some(pin)) => w.certificate = Some(Certificate::Pinned(pin)),
                     Ok(None) => w.certificate = Some(Certificate::SystemTrusted),
+                    Err(VmsError::CertificateTrustRequired {
+                        fingerprint,
+                        reason,
+                    }) => {
+                        w.certificate = Some(Certificate::Offered(fingerprint));
+                        w.error = Some((
+                            "System certificate verification failed".into(),
+                            reason.into(),
+                        ));
+                    }
                     Err(VmsError::CertificateUntrusted { fingerprint }) => {
                         w.certificate = Some(Certificate::Offered(fingerprint))
                     }

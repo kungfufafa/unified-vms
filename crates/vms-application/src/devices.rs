@@ -104,18 +104,20 @@ impl AppService {
             |host, port| {
                 let pin = self.db.lock().device_certificate_pin(host, port)?;
                 let ctx = DeviceContext::new(draft, None, &self.http);
-                let (presented, platform_trusted) =
-                    self.http.inspect_certificate(&ctx.base_url())?;
+                let (presented, reason) = self.http.inspect_certificate(&ctx.base_url())?;
                 match pin {
                     Some(expected) if expected != presented => Err(VmsError::CertificateMismatch {
                         expected,
                         presented,
                     }),
                     Some(_) => Ok(Some(presented)),
-                    None if platform_trusted => Ok(None),
-                    None => Err(VmsError::CertificateUntrusted {
-                        fingerprint: presented,
-                    }),
+                    None => match reason {
+                        None => Ok(None),
+                        Some(reason) => Err(VmsError::CertificateTrustRequired {
+                            fingerprint: presented,
+                            reason,
+                        }),
+                    },
                 }
             },
         )
@@ -138,14 +140,14 @@ impl AppService {
                 ));
             }
             let ctx = DeviceContext::new(draft, None, &self.http);
-            let (presented, platform_trusted) = self.http.inspect_certificate(&ctx.base_url())?;
+            let (presented, reason) = self.http.inspect_certificate(&ctx.base_url())?;
             if presented != fingerprint {
                 return Err(VmsError::CertificateMismatch {
                     expected: fingerprint.to_owned(),
                     presented,
                 });
             }
-            if platform_trusted {
+            if reason.is_none() {
                 return Err(VmsError::Validation(
                     "This HTTPS certificate is already trusted by the system".into(),
                 ));
@@ -175,7 +177,7 @@ impl AppService {
             ),
         };
         let status = match &result {
-            Err(VmsError::CertificateUntrusted { .. })
+            Err(VmsError::CertificateTrustRequired { .. })
                 if action == "device.certificate.inspect" =>
             {
                 AuditOutcome::Success
