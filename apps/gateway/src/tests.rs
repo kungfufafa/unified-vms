@@ -169,16 +169,20 @@ impl Fixture {
     }
 
     fn with_push_secrets(secrets: &dyn vms_security::SecretStore) -> Self {
+        Self::with_telemetry(secrets, None)
+    }
+
+    fn with_telemetry(
+        secrets: &dyn vms_security::SecretStore,
+        browser_telemetry: Option<telemetry::BrowserConfig>,
+    ) -> Self {
         let data_dir = std::env::temp_dir().join(format!("uvms-gateway-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&data_dir).unwrap();
         let db = Database::open(data_dir.join("vms.sqlite3")).unwrap();
         let app = AppService::new(db, Arc::new(MemorySecretStore::default()));
-        let gateway = Arc::new(Gateway::new(
-            app.isolated_session(),
-            false,
-            &data_dir,
-            secrets,
-        ));
+        let mut gateway = Gateway::new(app.isolated_session(), false, &data_dir, secrets);
+        gateway.browser_telemetry = browser_telemetry;
+        let gateway = Arc::new(gateway);
         let server = Server::http("127.0.0.1:0").unwrap();
         let address = format!("http://{}", server.server_addr());
         let stop = Arc::new(AtomicBool::new(false));
@@ -1571,6 +1575,51 @@ fn full_pool_evicts_the_least_recently_used_idle_slot_first() {
     assert!(
         next.upgrade().is_some(),
         "recently used slot must not be evicted"
+    );
+}
+
+#[test]
+fn public_telemetry_config_only_exposes_a_valid_browser_dsn() {
+    let secrets = MemorySecretStore::default();
+    for rejected in [
+        "",
+        "https://public:server-secret@sentry.example/42",
+        "https://public@sentry.example/42?token=private",
+    ] {
+        let config = telemetry::BrowserConfig::parse(rejected);
+        assert!(config.is_none());
+        let f = Fixture::with_telemetry(&secrets, config);
+        assert_eq!(body(f.get("/api/config/telemetry", ""), 200), Value::Null);
+        assert!(
+            !f.get("/", "").headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .contains("connect-src")
+        );
+    }
+    let f = Fixture::with_telemetry(
+        &secrets,
+        telemetry::BrowserConfig::parse("https://public@sentry.example/prefix/42"),
+    );
+    let config = f.get("/api/config/telemetry", "nvms_session=private");
+    assert_eq!(config.headers()["cache-control"], "no-store");
+    let config = body(config, 200);
+    assert_eq!(config["dsn"], "https://public@sentry.example/prefix/42");
+    assert_eq!(config.as_object().unwrap().len(), 4);
+    assert!(
+        config["release"]
+            .as_str()
+            .unwrap()
+            .starts_with("unified-vms-gateway@")
+    );
+    assert!(config["environment"].is_string());
+    assert!(config["tracesSampleRate"].is_number());
+    let html = f.get("/", "");
+    assert!(
+        html.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .ends_with("connect-src 'self' https://sentry.example/prefix/api/42/envelope/")
     );
 }
 

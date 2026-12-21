@@ -16,6 +16,7 @@ use zeroize::{Zeroize, Zeroizing};
 type StartupError = Box<dyn std::error::Error + Send + Sync>;
 
 fn main() -> Result<(), StartupError> {
+    let _telemetry = unified_vms_gateway::init_telemetry();
     let mut listen = env::var("VMS_GATEWAY_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let mut data_dir = vms_security::default_data_dir();
     let mut ephemeral = false;

@@ -8,9 +8,12 @@ mod parity;
 mod push;
 mod streams;
 mod talk;
+mod telemetry;
 #[cfg(test)]
 mod tests;
 mod web;
+
+pub use telemetry::init as init_telemetry;
 
 use std::io;
 use std::path::Path;
@@ -33,6 +36,7 @@ pub struct Gateway {
     push: Option<push::Push>,
     talk: talk::Manager,
     secure_cookies: bool,
+    browser_telemetry: Option<telemetry::BrowserConfig>,
 }
 
 impl Gateway {
@@ -59,6 +63,7 @@ impl Gateway {
             push,
             talk: talk::Manager::default(),
             secure_cookies,
+            browser_telemetry: telemetry::BrowserConfig::from_env(),
         }
     }
 
@@ -73,6 +78,7 @@ impl Gateway {
             gateway.maintain();
             if workers.fetch_add(1, Ordering::Relaxed) >= 64 {
                 workers.fetch_sub(1, Ordering::Relaxed);
+                telemetry::capture_http_error("gateway capacity", 503);
                 let _ = request.respond(tiny_http::Response::empty(503));
                 continue;
             }
@@ -92,9 +98,9 @@ impl Gateway {
     }
 
     pub fn handle(&self, mut request: Request) {
-        let response = self
-            .route(&mut request)
-            .unwrap_or_else(api::ApiError::response);
+        let response = telemetry::trace_request(&mut request, |request| {
+            self.route(request).unwrap_or_else(api::ApiError::response)
+        });
         let _ = request.respond(response);
     }
 }
