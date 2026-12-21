@@ -58,6 +58,12 @@ pub struct Alarm {
     pub channel_id: Option<ChannelId>,
     pub kind: String,
     pub received_at: DateTime<Utc>,
+    #[serde(default = "default_alarm_notify")]
+    pub notify: bool,
+}
+
+fn default_alarm_notify() -> bool {
+    true
 }
 
 pub struct Gateway {
@@ -730,6 +736,38 @@ impl Gateway {
         ))
     }
 
+    pub fn alarm_history(
+        &self,
+        filter: &AlarmFilter,
+        cursor: Option<&AlarmCursor>,
+        limit: usize,
+    ) -> VmsResult<AlarmPage> {
+        decode(self.request(
+            "/api/alarms/history",
+            Some(&self.cookie()?),
+            Some(json!({ "filter": filter, "cursor": cursor, "limit": limit })),
+            Some(Action::ViewLive),
+        ))
+    }
+
+    pub fn acknowledge_alarm(&self, id: &AlarmId) -> VmsResult<StoredAlarm> {
+        decode(self.request(
+            "/api/alarms/acknowledge",
+            Some(&self.cookie()?),
+            Some(json!({ "id": id })),
+            Some(Action::ViewLive),
+        ))
+    }
+
+    pub fn notification_rules(&self, target: &NotificationTarget) -> VmsResult<NotificationRules> {
+        decode(self.request(
+            "/api/alarms/notification-rules",
+            Some(&self.cookie()?),
+            Some(json!({ "target": target })),
+            Some(Action::ManageDevice),
+        ))
+    }
+
     pub fn device_health_settings(&self) -> VmsResult<DeviceHealthSettings> {
         decode(self.request(
             "/api/alarms/device-health",
@@ -737,6 +775,21 @@ impl Gateway {
             None,
             Some(Action::ManageDevice),
         ))
+    }
+
+    pub fn set_notification_rules(
+        &self,
+        target: &NotificationTarget,
+        rules: &NotificationRules,
+    ) -> VmsResult<()> {
+        self.request_method(
+            &Method::PUT,
+            "/api/alarms/notification-rules",
+            Some(&self.cookie()?),
+            Some(json!({ "target": target, "rules": rules })),
+            Some(Action::ManageDevice),
+        )
+        .map(drop)
     }
 
     pub fn save_device_health_settings(&self, settings: DeviceHealthSettings) -> VmsResult<()> {

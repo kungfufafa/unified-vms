@@ -699,10 +699,25 @@ impl AppService {
                 }
                 match tick {
                     AlarmTick::Alarm(event) => {
-                        if let Some(channel) = channels.iter().find(|c| c.index == event.channel)
+                        if let Some(channel) =
+                            current_channels.iter().find(|c| c.index == event.channel)
                             && self.can_on_channel(&channel.id, Action::ViewLive)
                         {
-                            on(AlarmWatch::Alarm(channel.id.clone(), event.kind));
+                            let at = chrono::Utc::now();
+                            self.db
+                                .lock()
+                                .record_alarm(&current, channel, event.kind, at)?;
+                            let notify = self.alarm_notifications_allowed(&current, &channel.id, at)
+                                .unwrap_or_else(|error| {
+                                    tracing::warn!(%error, "could not evaluate alarm notifications");
+                                    false
+                                });
+                            on(AlarmWatch::Alarm(
+                                channel.id.clone(),
+                                event.kind,
+                                at,
+                                notify,
+                            ));
                         }
                     }
                     AlarmTick::Idle => {}
@@ -1417,7 +1432,12 @@ pub enum AlarmWatch {
     /// The device's alarm stream ended and will be reopened.
     Disconnected,
     /// An alarm started on this camera.
-    Alarm(ChannelId, vms_domain::AlarmKind),
+    Alarm(
+        ChannelId,
+        vms_domain::AlarmKind,
+        chrono::DateTime<chrono::Utc>,
+        bool,
+    ),
 }
 
 #[cfg(test)]

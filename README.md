@@ -62,6 +62,19 @@ signing in again, start watching and re-enable Push notifications. The normal se
 keeps the gateway's VAPID key across restarts; `--ephemeral-secrets` generates a fresh key for
 each process. On iOS, add the web app to the Home Screen before enabling notifications.
 
+Alarm watching also saves recorder alarms in SQLite. In desktop **Events & Live Alarms**,
+use **Alarm history** to filter the saved alarms, acknowledge one, or play the camera's
+recording from 30 seconds before to 30 seconds after it. History stays available after
+watching stops. Administrators can select a site or camera and open **Notification rules**:
+weekly windows use the site's time zone, and a mute on either scope suppresses notifications
+without removing events from history. Web Push still requires each user's active subscription.
+
+Gateway clients can query `POST /api/alarms/history` with `filter`, `limit` and the returned
+`next` value as `cursor`; acknowledge with `POST /api/alarms/acknowledge` and `{"id": "..."}`.
+`POST /api/alarms/notification-rules` reads a target's rules; `PUT` replaces them. Its
+`target` is `{"kind":"site","id":"..."}` or `{"kind":"channel","id":"..."}`, and the new
+`rules` contains `schedule` windows and `mutes` intervals.
+
 To use the desktop app as a gateway client, set `UVMS_GATEWAY_URL` to the gateway's HTTPS address
 (`http://127.0.0.1:8080` also works on the same computer), then launch the app and sign in with a
 gateway account. The browser and connected desktop use the same catalog and permissions. Use the

@@ -272,6 +272,44 @@ impl Gateway {
                 app.save_device_health_settings(settings)?;
                 Ok(json_response(200, settings))
             }
+            (Method::Post, "/api/alarms/history") => {
+                let input: AlarmHistoryInput = json_body(request)?;
+                Ok(json_response(
+                    200,
+                    app.alarm_history(
+                        &input.filter,
+                        input.cursor.as_ref(),
+                        input.limit.unwrap_or(50),
+                    )?,
+                ))
+            }
+            (Method::Post, "/api/alarms/acknowledge") => {
+                let input: AlarmAckInput = json_body(request)?;
+                Ok(json_response(
+                    200,
+                    app.acknowledge_alarm(&AlarmId::parse(input.id.as_str())?)?,
+                ))
+            }
+            (Method::Post | Method::Put, "/api/alarms/notification-rules") => {
+                let input: AlarmRulesInput = json_body(request)?;
+                let target = match input.target {
+                    NotificationTarget::Site(id) => {
+                        NotificationTarget::Site(SiteId::parse(id.as_str())?)
+                    }
+                    NotificationTarget::Channel(id) => {
+                        NotificationTarget::Channel(ChannelId::parse(id.as_str())?)
+                    }
+                };
+                if method == Method::Put {
+                    let rules = input
+                        .rules
+                        .ok_or_else(|| ApiError::invalid("Notification rules are required."))?;
+                    app.set_notification_rules(&target, &rules)?;
+                    Ok(Response::empty(204).boxed())
+                } else {
+                    Ok(json_response(200, app.notification_rules(&target)?))
+                }
+            }
             (Method::Get, "/api/push/vapid-public-key") => {
                 let push = self.push.as_ref().ok_or_else(|| {
                     ApiError::new(503, "Web Push is unavailable on this gateway.")
@@ -828,6 +866,25 @@ struct Login {
 struct ExportInput {
     start: DateTime<Utc>,
     end: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+struct AlarmHistoryInput {
+    #[serde(default)]
+    filter: AlarmFilter,
+    cursor: Option<AlarmCursor>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct AlarmAckInput {
+    id: AlarmId,
+}
+
+#[derive(Deserialize)]
+struct AlarmRulesInput {
+    target: NotificationTarget,
+    rules: Option<NotificationRules>,
 }
 
 #[derive(Deserialize)]

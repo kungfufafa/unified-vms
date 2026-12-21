@@ -507,7 +507,7 @@ fn migration_v3_preserves_layouts_and_supports_16_cells() {
     }
 
     let mut db = Database::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 7);
+    assert_eq!(db.schema_version().unwrap(), 8);
     let kept = db.layout(&old_layout.id).unwrap();
     assert_eq!(kept.grid, GridSize::Four);
     assert_eq!(kept.slots()[0], Some(ch.id.clone()));
@@ -561,6 +561,40 @@ fn migration_v4_backfills_no_coordinates_and_stores_pins() {
     site.set_coordinates(None, None).unwrap();
     db.upsert_site(&site).unwrap();
     assert_eq!(db.site(&site.id).unwrap(), site);
+}
+
+#[test]
+fn migration_v8_adds_alarms_without_changing_v7_site_coordinates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v7.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for migration in [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_layout_owner.sql"),
+            include_str!("../migrations/0003_grid_16.sql"),
+            include_str!("../migrations/0004_site_coordinates.sql"),
+            include_str!("../migrations/0005_device_certificate_pins.sql"),
+            include_str!("../migrations/0006_onvif_source_identity.sql"),
+            include_str!("../migrations/0007_device_certificate_pin_lifecycle.sql"),
+        ] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO sites (id, name, timezone, latitude, longitude)
+             VALUES ('hq', 'HQ', 'UTC', -6.2, 106.84)",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 7).unwrap();
+    }
+    let db = Database::open(&path).unwrap();
+    assert_eq!(db.schema_version().unwrap(), 8);
+    let site = db.site(&SiteId::from_raw("hq")).unwrap();
+    assert_eq!((site.latitude, site.longitude), (Some(-6.2), Some(106.84)));
+    let (_, dev, channels) = seed(&db);
+    db.record_alarm(&dev, &channels[0], AlarmKind::Motion, Utc::now())
+        .unwrap();
 }
 
 #[test]

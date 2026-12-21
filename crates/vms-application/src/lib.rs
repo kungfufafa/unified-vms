@@ -12,6 +12,7 @@
 
 mod device_health;
 mod devices;
+mod events;
 mod setup;
 #[cfg(test)]
 mod test_support;

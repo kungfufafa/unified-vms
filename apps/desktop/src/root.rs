@@ -448,7 +448,7 @@ impl Root {
             talk: None,
             sync_playback: false,
             found: crate::device_tools::FoundDevices::default(),
-            events: crate::events::EventsState::new(),
+            events: crate::events::EventsState::new(cx),
             alarms: crate::alarms::LiveAlarms::new(),
             palette: crate::palette::PaletteState::new(cx),
             fleet_ui: crate::fleet::FleetState::new(cx),
@@ -743,6 +743,7 @@ impl Root {
             Page::Events => {
                 self.alarms.unseen = 0;
                 self.page = Page::Events;
+                self.load_alarm_history(false, cx);
             }
             Page::Settings => {
                 if self.page != Page::Settings {
