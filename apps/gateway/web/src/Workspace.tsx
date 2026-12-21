@@ -57,6 +57,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
   const refreshLayouts = useCallback(async (signal?: AbortSignal) => {
     const result = await api<SavedLayout[]>('/layouts', { signal });
     if (!signal?.aborted) setLayouts(result);
+    return result;
   }, []);
   const refresh = useCallback(async (signal?: AbortSignal) => {
     const [sites, devices, channels] = await Promise.all([api<Site[]>('/sites', { signal }), api<Device[]>('/devices', { signal }), api<Channel[]>('/channels', { signal })]);
@@ -115,13 +116,16 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
   };
   const layoutPath = (id: string) => '/layouts/' + encodeURIComponent(id);
   const canEditLayout = (saved: SavedLayout) => saved.owner === user.id || (!saved.owner && canManageShared);
+  function showLayout(saved: SavedLayout) {
+    const size = ([1, 2, 3, 4] as const).find(value => grids[value] === saved.grid) ?? 2;
+    setActive(saved); setLayout(size); setQuality(size === 1 ? 'main' : 'sub'); setSelectedTile(0);
+    setEditing(false); setFocus(null);
+  }
   async function openLayout(id: string) {
     setLayoutBusy(true); setError('');
     try {
       const saved = await api<SavedLayout>(layoutPath(id));
-      const size = ([1, 2, 3, 4] as const).find(value => grids[value] === saved.grid) ?? 2;
-      setActive(saved); setLayout(size); setQuality(size === 1 ? 'main' : 'sub'); setSelectedTile(0);
-      setEditing(false); setFocus(null); setView('live');
+      showLayout(saved); setView('live');
     } catch (err) { setError(message(err)); }
     finally { setLayoutBusy(false); }
   }
@@ -162,6 +166,17 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
     } else openCamera(channel.id);
   }
   const importSetup = permissions?.import_setup ? () => setModal({ kind: 'import' }) : undefined;
+  async function refreshAfterImport() {
+    const id = active?.id;
+    setLayoutBusy(true);
+    setActive(undefined); setEditing(false);
+    try {
+      const [savedLayouts] = await Promise.all([refreshLayouts(), refresh()]);
+      const saved = savedLayouts.find(item => item.id === id);
+      if (saved) showLayout(saved);
+    } catch (err) { setError(message(err)); }
+    finally { setLayoutBusy(false); }
+  }
   const findDevices = permissions?.discover_devices ? () => setModal({ kind: 'find' }) : undefined;
   return <div className="workspace">
     <nav className="rail" aria-label="Workspace">
@@ -244,7 +259,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
     {canManageDevices && modal?.kind === 'site' && <SiteForm site={modal.site} close={() => setModal(null)} saved={() => void saved().catch(err => setError(message(err)))} needsSite={!!modal.needsSite} />}
     {canManageDevices && modal?.kind === 'device' && <DeviceForm device={modal.device} initialBrand={modal.initialBrand} initialAddress={modal.initialAddress} sites={sites} close={() => setModal(null)} saved={() => void saved().catch(err => setError(message(err)))} />}
     {findDevices && modal?.kind === 'find' && <FindDevices close={() => setModal(null)} known={devices.map(device => device.host)} choose={device => { if (device.vendor) addDevice(device.vendor, device.address); }} />}
-    {importSetup && modal?.kind === 'import' && <SetupImport close={() => setModal(null)} canImportUsers={canManageUsers} imported={() => { void Promise.all([refresh(), refreshLayouts()]).catch(err => setError(message(err))); }} />}
+    {importSetup && modal?.kind === 'import' && <SetupImport close={() => setModal(null)} canImportUsers={canManageUsers} imported={() => void refreshAfterImport()} />}
     {shortcuts && <Modal title="Keyboard shortcuts" onClose={() => setShortcuts(false)}><dl className="shortcut-list"><dt>Quick jump</dt><dd>Ctrl / ⌘ + K</dd><dt>Keyboard shortcuts</dt><dd>?</dd><dt>Close overlay</dt><dd>Escape</dd></dl><button onClick={() => setShortcuts(false)}>Close</button></Modal>}
     {jump && <Modal title="Quick jump" onClose={() => { setJump(false); setJumpSearch(''); }}><input autoFocus aria-label="Search pages and cameras" placeholder="Jump to a camera or page…" value={jumpSearch} onChange={event => setJumpSearch(event.target.value)} /><div className="jump-results">{(Object.entries(views) as [View, [string, string, string]][]).filter(([value, [label]]) => (value !== 'users' || canManageUsers) && (value !== 'audit' || canViewAudit) && label.toLowerCase().includes(jumpSearch.toLowerCase())).map(([value, [label, icon]]) => <button key={value} onClick={() => selectView(value)}><Icon name={icon} />{label}</button>)}{channels.filter(channel => channel.name.toLowerCase().includes(jumpSearch.toLowerCase())).map(channel => <button key={channel.id} onClick={() => drawerCamera(channel)}><Icon name="camera" />{channel.name}</button>)}</div></Modal>}
   </div>;
