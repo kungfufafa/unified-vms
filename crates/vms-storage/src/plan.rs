@@ -347,17 +347,25 @@ fn skip<Id, U>(reason: SkipReason) -> Decision<Id, U> {
     Decision::Skip { reason }
 }
 
-fn site_update(here: &Site, file: &Site, name: &str) -> Decision<SiteId, SiteChange> {
+fn site_update(here: &Site, updated: &Site) -> Decision<SiteId, SiteChange> {
     Decision::Update {
         local_id: here.id.clone(),
         change: SiteChange {
             name: Change {
                 old: here.name.clone(),
-                new: name.to_string(),
+                new: updated.name.clone(),
             },
             timezone: Change {
                 old: here.timezone.clone(),
-                new: file.timezone.clone(),
+                new: updated.timezone.clone(),
+            },
+            latitude: Change {
+                old: here.latitude,
+                new: updated.latitude,
+            },
+            longitude: Change {
+                old: here.longitude,
+                new: updated.longitude,
             },
         },
     }
@@ -495,18 +503,21 @@ impl Planner<'_, '_> {
             };
             let name = free_name(&file.name, &taken);
             taken.insert(fold(&name));
-            updates.push(Site {
+            let updated = Site {
                 name: name.clone(),
                 timezone: file.timezone.clone(),
+                latitude: file.latitude.or(here.latitude),
+                longitude: file.longitude.or(here.longitude),
                 ..here.clone()
-            });
+            };
             *row = Some(SitePlan {
                 file_id: file.id.clone(),
                 file_name: file.name.clone(),
-                decision: site_update(here, file, &name),
+                decision: site_update(here, &updated),
                 name,
                 same_name: None,
             });
+            updates.push(updated);
         }
         // Local sites a file site already claimed by name.
         let mut claimed: HashSet<&SiteId> = HashSet::new();
@@ -538,11 +549,15 @@ impl Planner<'_, '_> {
                 // The site keeps its name here, which differs at most in letter case:
                 // taking the file's spelling could clash with another site here.
                 Some(here) if input.merge_sites_by_name => {
-                    updates.push(Site {
+                    let updated = Site {
                         timezone: file.timezone.clone(),
+                        latitude: file.latitude.or(here.latitude),
+                        longitude: file.longitude.or(here.longitude),
                         ..here.clone()
-                    });
-                    (here.name.clone(), site_update(here, file, &here.name))
+                    };
+                    let decision = site_update(here, &updated);
+                    updates.push(updated);
+                    (here.name.clone(), decision)
                 }
                 _ => {
                     let name = free_name(&file.name, &taken);
