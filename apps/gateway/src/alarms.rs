@@ -63,7 +63,7 @@ impl Event {
     }
 }
 
-pub(crate) fn record(events: &Mutex<VecDeque<Event>>, event: &Event) {
+fn record(events: &Mutex<VecDeque<Event>>, event: &Event) {
     let mut events = events.lock();
     if events.len() == MAX_EVENTS {
         events.pop_back();

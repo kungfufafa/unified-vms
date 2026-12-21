@@ -6,11 +6,12 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use parking_lot::Mutex;
-use vms_domain::{Device, DeviceHealthSettings, DeviceId};
+use vms_domain::{Device, DeviceHealthSettings, DeviceId, SiteId};
 
 use crate::{Gateway, alarms};
 
 const PARALLEL_PROBES: usize = 8;
+const MAX_EVENTS_PER_SITE: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Transition {
@@ -55,7 +56,7 @@ impl State {
 
 #[derive(Default)]
 pub(crate) struct Health {
-    events: Mutex<VecDeque<alarms::Event>>,
+    events: Mutex<HashMap<SiteId, VecDeque<alarms::Event>>>,
 }
 
 type Endpoint = (vms_domain::Vendor, String, u16, u16);
@@ -93,7 +94,16 @@ impl TrackedDevice {
 
 impl Health {
     pub(crate) fn events(&self) -> Vec<alarms::Event> {
-        self.events.lock().iter().cloned().collect()
+        self.events.lock().values().flatten().cloned().collect()
+    }
+
+    fn record(&self, site_id: &SiteId, event: &alarms::Event) {
+        let mut sites = self.events.lock();
+        let events = sites.entry(site_id.clone()).or_default();
+        if events.len() == MAX_EVENTS_PER_SITE {
+            events.pop_back();
+        }
+        events.push_front(event.clone());
     }
 
     pub(crate) fn start(gateway: &Arc<Gateway>) -> io::Result<mpsc::Sender<()>> {
@@ -191,7 +201,7 @@ impl Health {
                         Transition::Recovered => "Device recovered",
                     };
                     let event = alarms::Event::device_health(device, kind, Utc::now());
-                    alarms::record(&self.events, &event);
+                    self.record(&device.site_id, &event);
                     if let Some(push) = &gateway.push {
                         gateway.sessions.publish_health(push, &event);
                     }
@@ -205,6 +215,50 @@ impl Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_site_cannot_evict_another_sites_health_alert() {
+        let health = Health::default();
+        let camera = |name| {
+            Device::new(
+                SiteId::new(),
+                name,
+                vms_domain::Vendor::GenericRtsp,
+                "127.0.0.1",
+            )
+        };
+        let quiet = camera("Quiet site camera");
+        let busy = camera("Busy site camera");
+        let now = Utc::now();
+        health.record(
+            &quiet.site_id,
+            &alarms::Event::device_health(&quiet, "Device offline", now),
+        );
+        for second in 1..=101 {
+            let at = now + chrono::TimeDelta::seconds(second);
+            health.record(
+                &busy.site_id,
+                &alarms::Event::device_health(&busy, "Device offline", at),
+            );
+        }
+
+        let events = serde_json::to_value(health.events()).unwrap();
+        let events = events.as_array().unwrap();
+        let busy_events: Vec<_> = events
+            .iter()
+            .filter(|event| event["device_id"] == busy.id.as_str())
+            .collect();
+        assert_eq!(busy_events.len(), 100);
+        assert_eq!(
+            busy_events.last().unwrap()["received_at"],
+            serde_json::to_value(now + chrono::TimeDelta::seconds(2)).unwrap()
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event["device_id"] == quiet.id.as_str())
+        );
+    }
 
     #[test]
     fn sustained_outage_is_paired_with_recovery_and_flaps_cool_down() {
