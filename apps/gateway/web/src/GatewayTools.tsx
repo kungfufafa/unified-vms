@@ -179,8 +179,8 @@ export function SetupImport({ close, canImportUsers, imported }: { close: () => 
     for (const id of targets) {
       if (controller.signal.aborted) return;
       try {
-        await api('/devices/' + encodeURIComponent(id) + '/probe', { method: 'POST', signal: controller.signal });
-        connected++;
+        const { rtsp } = await api<{ rtsp: string }>('/devices/' + encodeURIComponent(id) + '/probe', { method: 'POST', signal: controller.signal });
+        if (rtsp === 'Verified' || rtsp === 'NotChecked') connected++;
       } catch { if (controller.signal.aborted) return; }
       setChecks({ total: targets.length, done: ++done, connected });
     }
