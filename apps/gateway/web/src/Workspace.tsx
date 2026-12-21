@@ -61,29 +61,45 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
   const [modal, setModal] = useState<CatalogModal | null>(null);
   const [retry, setRetry] = useState(0);
   const [error, setError] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [catalogRequest, setCatalogRequest] = useState(0);
+  const [catalogLoading, setCatalogLoading] = useState(true);
+  const [catalogError, setCatalogError] = useState('');
+  const [devicesLoading, setDevicesLoading] = useState(true);
   const refreshLayouts = useCallback(async (signal?: AbortSignal) => {
     const result = await api<SavedLayout[]>('/layouts', { signal });
     if (!signal?.aborted) setLayouts(result);
     return result;
   }, []);
-  const refresh = useCallback(async (signal?: AbortSignal) => {
-    const [sites, devices, channels] = await Promise.all([api<Site[]>('/sites', { signal }), api<Device[]>('/devices', { signal }), api<Channel[]>('/channels', { signal })]);
-    if (!signal?.aborted) setCatalog({ sites, devices, channels });
+  const fetchLocations = useCallback(async (signal?: AbortSignal) => {
+    const [sites, channels] = await Promise.all([api<Site[]>('/sites', { signal }), api<Channel[]>('/channels', { signal })]);
+    return { sites, channels };
   }, []);
+  const refresh = useCallback(async () => {
+    const [locations, devices] = await Promise.all([fetchLocations(), api<Device[]>('/devices')]);
+    setCatalog({ ...locations, devices });
+  }, [fetchLocations]);
   useEffect(() => {
     const controller = new AbortController();
-    Promise.all([refresh(controller.signal), refreshLayouts(controller.signal)]).catch(err => {
-      if (!controller.signal.aborted) setError(message(err));
-    }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    const { signal } = controller;
+    const failed = (err: unknown) => { if (!signal.aborted) setError(message(err)); };
+    void api<Device[]>('/devices', { signal }).then(devices => {
+      if (!signal.aborted) setCatalog(catalog => ({ ...catalog, devices }));
+    }).catch(failed).finally(() => { if (!signal.aborted) setDevicesLoading(false); });
+    void refreshLayouts(signal).catch(failed);
     return () => controller.abort();
-  }, [refresh, refreshLayouts]);
+  }, [refreshLayouts]);
   useEffect(() => {
-    if (view !== 'map' || loading) return;
     const controller = new AbortController();
-    refresh(controller.signal).catch(err => { if (!controller.signal.aborted) setError(message(err)); });
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
+    setCatalogLoading(true);
+    setCatalogError('');
+    void fetchLocations(signal).then(locations => {
+      if (!signal.aborted) setCatalog(catalog => ({ ...catalog, ...locations }));
+    }).catch(err => {
+      if (!controller.signal.aborted) setCatalogError(message(err));
+    }).finally(() => { if (!controller.signal.aborted) setCatalogLoading(false); });
     return () => controller.abort();
-  }, [view, loading, refresh]);
+  }, [catalogRequest, fetchLocations]);
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); setJump(value => !value); }
@@ -108,7 +124,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
     if (window.innerWidth < 768) setDrawer(false);
   };
   useEffect(() => {
-    if (loading) return;
+    if (catalogLoading || catalogError) return;
     const url = new URL(window.location.href);
     const id = url.searchParams.get('alarm');
     if (!id) return;
@@ -118,8 +134,12 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
     }
     url.searchParams.delete('alarm');
     window.history.replaceState(null, '', url);
-  }, [channels, loading]);
-  const selectView = (next: View) => { setView(next); setAccount(false); setJump(false); if (window.innerWidth < 768) setDrawer(false); };
+  }, [channels, catalogLoading, catalogError]);
+  const retryLocations = () => setCatalogRequest(request => request + 1);
+  const selectView = (next: View) => {
+    if (next === 'map') retryLocations();
+    setView(next); setAccount(false); setJump(false); if (window.innerWidth < 768) setDrawer(false);
+  };
   const resetWall = useCallback(() => { savedActive.current = undefined; setActive(undefined); setEditing(false); setSelectedTile(0); setPage(0); setFocus(null); setView('live'); }, []);
   const openSite = useCallback((site: Site) => {
     resetWall();
@@ -275,7 +295,8 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
       </aside></>}
       <main className={view === 'live' ? 'content live-content' : 'content page-content'}>
         {error && <div className="error banner" role="alert">{error}<button onClick={() => { setError(''); void refreshAfterImport(); }}>Retry</button></div>}
-        {view === 'live' && (loading ? <div className="wall-message muted">Loading cameras…</div> : focus ? <div className="focus" key={focus.id}>
+        {catalogError && <div className="error banner" role="alert">Could not load sites and cameras: {catalogError}<button onClick={retryLocations}>Retry locations</button></div>}
+        {view === 'live' && (catalogLoading || devicesLoading ? <div className="wall-message muted">Loading cameras…</div> : focus ? <div className="focus" key={focus.id}>
           <div className="focus-stage"><FocusVideo key={`${quality}:${retry}`} channel={focus} quality={quality} /><div className="video-toolbar"><button onClick={() => { setFocus(null); setPreRoll(undefined); }}><Icon name="arrow-left" />Back to wall</button><div className="segmented" aria-label="Video quality">{(['sub', 'main'] as const).map(value => <button key={value} aria-pressed={quality === value} onClick={() => setQuality(value)}>{value === 'sub' ? 'Sub' : 'Main'}</button>)}</div><button onClick={() => setRetry(value => value + 1)}><Icon name="refresh-cw" />Retry video</button></div></div><CameraTools channel={focus} quality={quality} preRoll={preRoll?.channelId === focus.id ? preRoll : undefined} />
         </div> : !active && !siteId && !devices.length && canManageDevices ? <div className="onboarding-stage"><section className="onboarding"><header><h2>Connect your first recorder or camera</h2><p className="muted">Choose a brand below to connect your device.</p></header><div className="brand-grid">{nativeBrands.map(value => <BrandCard key={value} brand={value} onClick={() => addDevice(value)} />)}</div><div className="actions"><button className="primary" onClick={() => addDevice()}><Icon name="plus" />Add device</button><button onClick={() => addDevice('generic_rtsp')}><Icon name="video" />RTSP camera</button>{findDevices && <button onClick={findDevices}>Scan local network</button>}{importSetup && <button onClick={importSetup}>Import .uvms</button>}</div></section></div>
           : active || visible.length ? <>{active && <div className="layout-toolbar actions">
@@ -288,7 +309,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
             selected={selectedTile} onSelect={editing && !layoutBusy ? setSelectedTile : undefined} />{!active && pageCount > 1 && <div className="wall-pagination pagination"><button className="icon-button" aria-label="Previous page" disabled={current === 0} onClick={() => setPage(current - 1)}><Icon name="chevron-left" /></button><span>{current + 1} / {pageCount}</span><button className="icon-button" aria-label="Next page" disabled={current + 1 >= pageCount} onClick={() => setPage(current + 1)}><Icon name="chevron-right" /></button></div>}</>
           : <div className="wall-message"><h2>No cameras match this view</h2><p className="muted">Change the filters or add a device to start monitoring.</p><button onClick={() => { setSearch(''); setBrand('all'); setSite(''); }}>Clear filters</button></div>)}
         {view === 'audit' && canViewAudit && <AuditTrail />}
-        {view === 'map' && (loading ? <p className="muted">Loading locations…</p> : <SiteMap sites={sites} channels={channels} open={openSite} />)}
+        {view === 'map' && (catalogLoading ? <p className="muted" role="status">Loading locations…</p> : !catalogError && <SiteMap sites={sites} channels={channels} open={openSite} />)}
         <Alarms visible={view === 'alarms'} channels={channels} open={openCamera} />{view === 'exports' && <ExportsPanel />}
         {view === 'manage' && <Management sites={sites} devices={devices} canManageDevices={canManageDevices}
           addSite={() => setModal({ kind: 'site' })} addDevice={() => addDevice()} findDevices={findDevices} importSetup={importSetup}
