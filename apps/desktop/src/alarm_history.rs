@@ -688,7 +688,7 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{MUTE_FORMAT, minute, mute_time, site_time};
 
     #[test]
     fn history_uses_site_time_with_zone_and_offset() {
