@@ -670,9 +670,11 @@ async fn qa_live_simulator_streaming_maximize_tour_inspector_and_playback(cx: &m
             assert!(!root.show_recordings);
             root.set_group_page(1, window, cx);
             root.switch_page(Page::Events, window, cx);
+            root.toggle_tour(cx);
             root.play_alarm_pre_roll(&row, window, cx);
             assert_eq!(root.page, Page::Live);
             assert_eq!(root.active_view, target_view);
+            assert!(root.tour.is_some());
             assert!(root.show_recordings);
             assert_eq!(root.rec.channel.as_ref(), Some(&row.channel));
             assert_eq!(
@@ -685,6 +687,9 @@ async fn qa_live_simulator_streaming_maximize_tour_inspector_and_playback(cx: &m
                     .unwrap()
                 )
             );
+            let tour = root.tour;
+            root.play_alarm_pre_roll(&row, window, cx);
+            assert_eq!(root.tour, tour);
             root.open_free_view(window, cx);
             assert_eq!(root.tile_slots(), free);
         });

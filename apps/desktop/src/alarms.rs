@@ -420,7 +420,6 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<usize> {
         self.switch_page(Page::Live, window, cx);
-        self.tour = None;
         let find_tile = |root: &Self| {
             root.tiles
                 .iter()
@@ -460,7 +459,13 @@ impl Root {
             self.set_status("That camera isn't in the list any more", true);
             return cx.notify();
         };
-        if let Some(index) = self.show_alarm_camera(&ch, window, cx) {
+        let previous_page = self.page;
+        let previous_view = self.active_view.clone();
+        let index = self.show_alarm_camera(&ch, window, cx);
+        if self.page != previous_page || self.active_view != previous_view {
+            self.tour = None;
+        }
+        if let Some(index) = index {
             self.select_tile(index, window, cx);
         }
         cx.notify();
