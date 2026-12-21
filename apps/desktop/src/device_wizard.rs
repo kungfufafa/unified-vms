@@ -2895,6 +2895,9 @@ impl Root {
     }
 
     fn change_certificate_pin(&mut self, reset: bool, cx: &mut Context<Self>) {
+        let generation = self.next_gen();
+        let session = self.session_gen;
+        let app = self.app.clone();
         let Some(Dialog::Device(w)) = &mut self.dialog else {
             return;
         };
@@ -2902,32 +2905,56 @@ impl Root {
             return;
         }
         let Ok(values) = w.values(cx) else { return };
-        let existing = (w.mode == WizardMode::Edit).then_some(&w.base.id);
-        let (result, certificate) = match (&w.certificate, reset) {
-            (Some(Certificate::Pinned(_) | Certificate::Changed { .. }), true) => (
-                self.app.reset_device_certificate(&values.draft, existing),
-                None,
-            ),
-            (Some(Certificate::Offered(pin)), false) => (
-                self.app
-                    .trust_device_certificate(&values.draft, existing, pin),
-                Some(Certificate::Pinned(pin.clone())),
-            ),
+        let existing = (w.mode == WizardMode::Edit).then(|| w.base.id.clone());
+        let pin = match (&w.certificate, reset) {
+            (Some(Certificate::Pinned(_) | Certificate::Changed { .. }), true) => None,
+            (Some(Certificate::Offered(pin)), false) => Some(pin.clone()),
             _ => return,
         };
-        match result {
-            Ok(()) => {
-                w.certificate = certificate;
-                w.test = TestState::Idle;
-                w.error = None;
-            }
-            Err(e) => {
-                w.error = Some((
-                    "Couldn't update HTTPS certificate pin".into(),
-                    message(&e).into(),
-                ))
-            }
-        }
+        let draft = values.draft;
+        w.certificate_check = Some(generation);
+        w.error = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match pin {
+                        Some(pin) => app
+                            .trust_device_certificate(&draft, existing.as_ref(), &pin)
+                            .map(|()| Some(Certificate::Pinned(pin))),
+                        None => app
+                            .reset_device_certificate(&draft, existing.as_ref())
+                            .map(|()| None),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                if root.session_gen != session {
+                    return;
+                }
+                let Some(Dialog::Device(w)) = &mut root.dialog else {
+                    return;
+                };
+                if w.certificate_check != Some(generation) {
+                    return;
+                }
+                w.certificate_check = None;
+                match result {
+                    Ok(certificate) => {
+                        w.certificate = certificate;
+                        w.test = TestState::Idle;
+                    }
+                    Err(e) => {
+                        w.error = Some((
+                            "Couldn't update HTTPS certificate pin".into(),
+                            message(&e).into(),
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
