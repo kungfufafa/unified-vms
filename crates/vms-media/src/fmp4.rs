@@ -1029,7 +1029,71 @@ fn extract_avc_codec(moov: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
+
+    /// A session with no pipeline: the test drives `Shared` as the media worker would.
+    fn bare_session(end_on_eos: bool) -> Fmp4Session {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(SessionState::Idle),
+            stats: Mutex::new(Fmp4Stats::default()),
+            buffer: Mutex::new(BufferState {
+                generation: 0,
+                init: None,
+                fragments: VecDeque::new(),
+                next_seq: 0,
+                ended: false,
+            }),
+            ready: Condvar::new(),
+            stop: AtomicBool::new(false),
+            end_on_eos,
+        });
+        Fmp4Session {
+            shared,
+            thread: None,
+        }
+    }
+
+    /// Reads fragments in order until the session ends or none arrives in time; returns each
+    /// fragment's one-byte payload.
+    fn read_to_end(session: &Fmp4Session, generation: u64) -> Vec<u8> {
+        let mut payloads = Vec::new();
+        let mut last_seq = 0;
+        while let FragmentWait::Fragment(fragment) =
+            session.next_fragment(generation, last_seq, Duration::from_secs(5), || true)
+        {
+            last_seq = fragment.seq;
+            payloads.push(fragment.bytes[0]);
+        }
+        payloads
+    }
+
+    #[test]
+    fn late_playback_reader_receives_every_fragment_in_order() {
+        let session = bare_session(true);
+        let shared = Arc::clone(&session.shared);
+        let generation = shared.begin_generation();
+        let (pushed, pushes) = mpsc::channel();
+        let producer = thread::spawn(move || {
+            for payload in 1..=20u8 {
+                shared.push_fragment(generation, vec![payload]);
+                pushed.send(payload).unwrap();
+            }
+            shared.mark_ended();
+        });
+
+        // The reader arrives only once the producer has pushed all it can without one.
+        let mut pushed_before_reader = 0;
+        while pushes.recv_timeout(Duration::from_millis(300)).is_ok() {
+            pushed_before_reader += 1;
+        }
+        let payloads = read_to_end(&session, generation);
+
+        assert_eq!(payloads, (1..=20).collect::<Vec<u8>>());
+        assert_eq!(pushed_before_reader, MAX_BUFFERED_FRAGMENTS);
+        producer.join().unwrap();
+    }
 
     fn mk_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let len = (8 + payload.len()) as u32;
