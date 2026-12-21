@@ -54,18 +54,17 @@ function ShareButton({ url, name }: { url: string; name: string }) {
       if (err instanceof DOMException && err.name === 'NotAllowedError') setFile(clip);
     }
   };
+  const shareLink = () => navigator.share({ title: name, text: LINK_NOTE, url: new URL(safe, window.location.origin).toString() }).catch(() => undefined);
   const share = async () => {
     if (file) return shareFile(file);
-    if (!canShareFiles) {
-      await navigator.share({ title: name, text: LINK_NOTE, url: new URL(safe, window.location.origin).toString() }).catch(() => undefined);
-      return;
-    }
+    if (!canShareFiles) return shareLink();
     setBusy(true);
     try {
       const response = await fetch(safe, { credentials: 'same-origin' });
       if (!response.ok) throw new Error(`Download failed (${response.status}).`);
       const clip = new File([await response.blob()], name, { type: 'video/mp4' });
       if (navigator.canShare({ files: [clip] })) await shareFile(clip);
+      else await shareLink();
     } catch {
       // The share sheet was dismissed or the download failed; Download MP4 still works.
     } finally {
