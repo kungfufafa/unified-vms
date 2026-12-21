@@ -6,8 +6,8 @@
 //! shared session per `(ChannelId, StreamQuality)`.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,8 @@ use vms_domain::{FailureKind, ReconnectPolicy, SessionState};
 use crate::{Denied, MediaSource, Refused, RtspAttempt, classify_error, configure_rtsp_playback};
 
 const MAX_BUFFERED_FRAGMENTS: usize = 16;
+// An abandoned HTTP response must not hold the RTSP pipeline open indefinitely.
+const PLAYBACK_IDLE: Duration = Duration::from_secs(60);
 const DEFAULT_AVC_CODEC: &str = "avc1.42e01e";
 
 #[derive(Clone)]
@@ -30,8 +32,9 @@ pub struct Fmp4Config {
     pub connect_timeout: Duration,
     pub stall_timeout: Duration,
     pub policy: ReconnectPolicy,
-    /// Finite sources (recording playback) end on EOS instead of reconnecting.
-    pub end_on_eos: bool,
+    /// A private recording ends at this much video or EOS, whichever comes first.
+    /// Live viewers share a session with no duration limit.
+    pub playback_duration: Option<Duration>,
 }
 
 impl Default for Fmp4Config {
@@ -42,7 +45,7 @@ impl Default for Fmp4Config {
             connect_timeout: Duration::from_secs(10),
             stall_timeout: Duration::from_secs(6),
             policy: ReconnectPolicy::default(),
-            end_on_eos: false,
+            playback_duration: None,
         }
     }
 }
@@ -100,11 +103,11 @@ struct Shared {
     buffer: Mutex<BufferState>,
     ready: Condvar,
     stop: AtomicBool,
-    end_on_eos: bool,
+    playback: bool,
 }
 
 impl Shared {
-    fn new(end_on_eos: bool) -> Self {
+    fn new(playback: bool) -> Self {
         Self {
             state: Mutex::new(SessionState::Idle),
             stats: Mutex::new(Fmp4Stats::default()),
@@ -118,7 +121,7 @@ impl Shared {
             }),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
-            end_on_eos,
+            playback,
         }
     }
 
@@ -168,7 +171,7 @@ impl Shared {
     /// Whether the playback reader has let the queue fill, so the producer waits on the reader
     /// rather than on the camera.
     fn held_by_reader(&self) -> bool {
-        self.end_on_eos && self.buffer.lock().fragments.len() >= MAX_BUFFERED_FRAGMENTS
+        self.playback && self.buffer.lock().fragments.len() >= MAX_BUFFERED_FRAGMENTS
     }
 
     fn push_init(&self, generation: u64, bytes: Vec<u8>, codec: String) {
@@ -191,13 +194,9 @@ impl Shared {
 
     fn push_fragment(&self, generation: u64, bytes: Vec<u8>) {
         let received_at = Instant::now();
-        let mut stats = self.stats.lock();
-        stats.fragments += 1;
-        stats.bytes += bytes.len() as u64;
-        drop(stats);
-
+        let byte_count = bytes.len() as u64;
         let mut buf = self.buffer.lock();
-        if self.end_on_eos {
+        if self.playback {
             // The playback reader must get every fragment: wait for it to make room instead of
             // evicting. Once the pipeline shuts down or the session stops nothing more joins the
             // queue, so a fragment dropped then never leaves a gap.
@@ -206,6 +205,13 @@ impl Shared {
                 && !self.stopped()
                 && buf.fragments.len() >= MAX_BUFFERED_FRAGMENTS
             {
+                if received_at.elapsed() >= PLAYBACK_IDLE {
+                    tracing::warn!(
+                        "stopping fMP4 playback after the reader stopped consuming video"
+                    );
+                    self.stop.store(true, Ordering::Release);
+                    break;
+                }
                 self.ready.wait_for(&mut buf, Duration::from_millis(100));
             }
             if buf.closed || self.stopped() {
@@ -227,6 +233,10 @@ impl Shared {
             received_at,
         });
         drop(buf);
+        let mut stats = self.stats.lock();
+        stats.fragments += 1;
+        stats.bytes += byte_count;
+        drop(stats);
         self.ready.notify_all();
     }
 }
@@ -239,7 +249,7 @@ pub struct Fmp4Session {
 
 impl Fmp4Session {
     pub fn start(source: MediaSource, cfg: Fmp4Config) -> Self {
-        let shared = Arc::new(Shared::new(cfg.end_on_eos));
+        let shared = Arc::new(Shared::new(cfg.playback_duration.is_some()));
         let worker = Arc::clone(&shared);
         let thread = thread::Builder::new()
             .name("vms-fmp4".into())
@@ -293,8 +303,8 @@ impl Fmp4Session {
     }
 
     /// Waits for the next fragment after `after_seq` in `generation`.
-    /// For live sessions (`end_on_eos == false`), `after_seq == 0` starts at the latest
-    /// buffered fragment so viewers join at the live edge; for playback (`end_on_eos == true`),
+    /// For live sessions, `after_seq == 0` starts at the latest
+    /// buffered fragment so viewers join at the live edge. For playback,
     /// `after_seq == 0` starts from the oldest buffered fragment so nothing is skipped. Playback
     /// has a single reader, so asking for the fragment after `after_seq` frees the room of those
     /// up to it for the producer.
@@ -307,7 +317,7 @@ impl Fmp4Session {
     ) -> FragmentWait {
         let deadline = Instant::now() + timeout;
         let mut buf = self.shared.buffer.lock();
-        if self.shared.end_on_eos && buf.generation == generation {
+        if self.shared.playback && buf.generation == generation {
             let queued = buf.fragments.len();
             buf.fragments.retain(|fragment| fragment.seq > after_seq);
             if buf.fragments.len() < queued {
@@ -318,7 +328,7 @@ impl Fmp4Session {
             if buf.generation != generation {
                 return FragmentWait::Reset;
             }
-            let candidate = if after_seq == 0 && !self.shared.end_on_eos {
+            let candidate = if after_seq == 0 && !self.shared.playback {
                 buf.fragments.back().cloned()
             } else {
                 buf.fragments
@@ -415,7 +425,7 @@ fn run(shared: Arc<Shared>, source: MediaSource, cfg: Fmp4Config) {
                 detail,
                 had_data,
             } => {
-                if cfg.end_on_eos && kind == FailureKind::EndOfStream && had_data {
+                if shared.playback && kind == FailureKind::EndOfStream && had_data {
                     shared.set_state(SessionState::Ended);
                     shared.mark_ended();
                     return;
@@ -478,6 +488,59 @@ fn refused_outcome(refused: Refused, had_data: bool) -> Outcome {
         detail: refused.detail().into(),
         had_data,
     }
+}
+
+struct PlaybackClock {
+    first: Option<Duration>,
+    position: Duration,
+    advanced_at: Instant,
+}
+
+impl PlaybackClock {
+    fn new(now: Instant) -> Self {
+        Self {
+            first: None,
+            position: Duration::ZERO,
+            advanced_at: now,
+        }
+    }
+
+    fn elapsed(&mut self, timestamp: Option<Duration>, now: Instant) -> Duration {
+        if let Some(ts) = timestamp {
+            let first = *self.first.get_or_insert_with(|| {
+                self.advanced_at = now;
+                ts
+            });
+            let position = ts.saturating_sub(first);
+            if position > self.position {
+                self.position = position;
+                self.advanced_at = now;
+            }
+        }
+        // Fall back to wall time only while the recorder's timestamps are missing or frozen.
+        self.position + now.saturating_duration_since(self.advanced_at)
+    }
+}
+
+/// Cut on the encoded video clock before muxing. A blocked HTTP writer changes delivery
+/// time, and a recorder can keep sending past the requested range. EOS flushes the final
+/// partial fragment through the same queue as the rest of the recording.
+fn limit_playback(pad: &gst::Pad, duration: Duration) {
+    let clock = Mutex::new(PlaybackClock::new(Instant::now()));
+    let end = Once::new();
+    pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        let timestamp = info
+            .buffer()
+            .and_then(|b| b.dts_or_pts())
+            .map(|ts| Duration::from_nanos(ts.nseconds()));
+        if clock.lock().elapsed(timestamp, Instant::now()) < duration {
+            return gst::PadProbeReturn::Ok;
+        }
+        end.call_once(|| {
+            pad.push_event(gst::event::Eos::new());
+        });
+        gst::PadProbeReturn::Drop
+    });
 }
 
 fn run_once(shared: &Arc<Shared>, source: &MediaSource, cfg: &Fmp4Config) -> Outcome {
@@ -547,6 +610,7 @@ fn run_once(shared: &Arc<Shared>, source: &MediaSource, cfg: &Fmp4Config) -> Out
     let mux_w = mux.downgrade();
     let linked_cb = Arc::clone(&linked);
     let unsupported_cb = Arc::clone(&unsupported_codec);
+    let playback_duration = cfg.playback_duration;
 
     src.connect_pad_added(move |_, pad| {
         if linked_cb.load(Ordering::Acquire) {
@@ -585,6 +649,9 @@ fn run_once(shared: &Arc<Shared>, source: &MediaSource, cfg: &Fmp4Config) -> Out
         };
         if parse_src.link(&mux_pad).is_err() {
             return;
+        }
+        if let Some(duration) = playback_duration {
+            limit_playback(&parse_src, duration);
         }
         let _ = depay.sync_state_with_parent();
         let _ = parse.sync_state_with_parent();
@@ -1100,9 +1167,9 @@ mod tests {
     use super::*;
 
     /// A session with no pipeline: the test drives `Shared` as the media worker would.
-    fn bare_session(end_on_eos: bool) -> Fmp4Session {
+    fn bare_session(playback: bool) -> Fmp4Session {
         Fmp4Session {
-            shared: Arc::new(Shared::new(end_on_eos)),
+            shared: Arc::new(Shared::new(playback)),
             thread: None,
         }
     }
@@ -1293,6 +1360,27 @@ mod tests {
         assert!(finished.recv_timeout(Duration::from_secs(2)).is_ok());
         session.shared.mark_ended();
         assert!(read_to_end(&session, next).is_empty());
+    }
+
+    #[test]
+    fn playback_clock_follows_video_even_when_delivery_takes_longer_than_the_clip() {
+        let start = Instant::now();
+        let seconds = Duration::from_secs;
+        let mut clock = PlaybackClock::new(start - seconds(2));
+        assert_eq!(clock.elapsed(Some(seconds(42)), start), Duration::ZERO);
+        // Reading is still progressing, even though ten seconds of video took two minutes.
+        for second in 1..=10 {
+            assert_eq!(
+                clock.elapsed(Some(seconds(42 + second)), start + seconds(12 * second)),
+                seconds(second)
+            );
+        }
+        // A recorder with a frozen or absent clock cannot keep the replay alive forever.
+        assert_eq!(
+            clock.elapsed(Some(seconds(52)), start + seconds(122)),
+            seconds(12)
+        );
+        assert_eq!(clock.elapsed(None, start + seconds(123)), seconds(13));
     }
 
     fn mk_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {

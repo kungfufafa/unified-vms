@@ -508,11 +508,15 @@ impl Pool {
         if source.rtsp().is_none() {
             return Err(unsupported_fmp4());
         }
+        let duration = range
+            .duration()
+            .to_std()
+            .map_err(|_| ApiError::invalid("Invalid playback range."))?;
         let stream = Fmp4Stream {
             session: Some(Fmp4Session::start(
                 source,
                 Fmp4Config {
-                    end_on_eos: true,
+                    playback_duration: Some(duration),
                     ..Fmp4Config::default()
                 },
             )),
@@ -530,9 +534,6 @@ impl Pool {
             None if stream.codec_unsupported() => return Err(unsupported_fmp4()),
             None => return Err(no_frame()),
         };
-        let duration = (range.end - range.start)
-            .to_std()
-            .map_err(|_| ApiError::invalid("Invalid playback range."))?;
         let codec = init.codec.clone();
         let generation = init.generation;
         let reader = Fmp4PlaybackReader {
@@ -541,7 +542,6 @@ impl Pool {
             id,
             generation,
             last_seq: 0,
-            end: Instant::now() + duration.min(Duration::from_secs(3600)),
             chunk: Cursor::new(init.bytes),
             _viewer: viewer,
         };
@@ -893,7 +893,6 @@ struct Fmp4PlaybackReader {
     id: ChannelId,
     generation: u64,
     last_seq: u64,
-    end: Instant,
     chunk: Cursor<Arc<[u8]>>,
     _viewer: Viewer,
 }
@@ -917,15 +916,12 @@ impl Read for Fmp4PlaybackReader {
             if !authorized() {
                 return Ok(0);
             }
-            let waiting = || Instant::now() < self.end && authorized();
-            match fmp4.next_fragment(self.generation, self.last_seq, FRAME_WAIT, waiting) {
-                // A fragment that arrived before `end` is part of the clip even when a slow
-                // reader only gets to it later.
-                FragmentWait::Fragment(fragment) if fragment.received_at < self.end => {
+            match fmp4.next_fragment(self.generation, self.last_seq, FRAME_WAIT, authorized) {
+                FragmentWait::Fragment(fragment) => {
                     self.last_seq = fragment.seq;
                     self.chunk = Cursor::new(fragment.bytes);
                 }
-                _ => return Ok(0),
+                FragmentWait::Reset | FragmentWait::Eos | FragmentWait::Timeout => return Ok(0),
             }
         }
         self.chunk.read(buf)
