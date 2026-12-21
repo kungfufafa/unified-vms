@@ -335,10 +335,79 @@ impl Gateway {
         let probe: Probe = self.parity(
             &Method::POST,
             "/api/devices/test",
-            Some(device_input(device, credential, None)),
+            Some(device_input(device, credential, None, None)),
             Action::ManageDevice,
         )?;
         Ok(probe.into())
+    }
+
+    pub fn test_rtsp_device(
+        &self,
+        device: &Device,
+        path: &str,
+        credential: Option<&DeviceCredential>,
+    ) -> VmsResult<ProbeResult> {
+        let probe: Probe = self.parity(
+            &Method::POST,
+            "/api/devices/test",
+            Some(device_input(device, credential, None, Some(path))),
+            Action::ManageDevice,
+        )?;
+        let mut probe = ProbeResult::from(probe);
+        probe.channels =
+            vec![vms_vendors::ProbedChannel::new(1, &device.name).with_live_path(path)];
+        Ok(probe)
+    }
+
+    pub fn inspect_device_certificate(
+        &self,
+        draft: &Device,
+        existing: Option<&DeviceId>,
+    ) -> VmsResult<Option<String>> {
+        #[derive(Deserialize)]
+        struct Certificate {
+            fingerprint: Option<String>,
+            trusted: bool,
+            reason: Option<String>,
+        }
+        let response: Certificate = self.parity(
+            &Method::POST,
+            "/api/devices/certificate",
+            Some(json!({ "operation": "inspect", "device": draft, "existing": existing })),
+            Action::ManageDevice,
+        )?;
+        if response.trusted {
+            Ok(response.fingerprint)
+        } else {
+            let fingerprint = response.fingerprint.ok_or_else(|| {
+                VmsError::Protocol("Gateway did not return the HTTPS fingerprint".into())
+            })?;
+            Err(match response.reason {
+                Some(reason) => VmsError::CertificateTrustRequired {
+                    fingerprint,
+                    reason,
+                },
+                None => VmsError::CertificateUntrusted { fingerprint },
+            })
+        }
+    }
+
+    pub fn change_device_certificate(
+        &self,
+        draft: &Device,
+        existing: Option<&DeviceId>,
+        fingerprint: Option<&str>,
+    ) -> VmsResult<()> {
+        let _: Value = self.parity(
+            &Method::POST,
+            "/api/devices/certificate",
+            Some(
+                json!({ "operation": if fingerprint.is_some() { "trust" } else { "reset" },
+                "device": draft, "existing": existing, "fingerprint": fingerprint }),
+            ),
+            Action::ManageDevice,
+        )?;
+        Ok(())
     }
 
     pub fn add_device(
@@ -346,6 +415,7 @@ impl Gateway {
         site: Option<&Site>,
         device: &mut Device,
         credential: Option<&DeviceCredential>,
+        probe: &ProbeResult,
     ) -> VmsResult<Vec<Channel>> {
         #[derive(Deserialize)]
         struct Added {
@@ -355,7 +425,15 @@ impl Gateway {
         let result: Added = self.parity(
             &Method::POST,
             "/api/devices",
-            Some(device_input(device, credential, site)),
+            Some(device_input(
+                device,
+                credential,
+                site,
+                probe
+                    .channels
+                    .first()
+                    .and_then(|ch| ch.live_path.as_deref()),
+            )),
             Action::ManageDevice,
         )?;
         *device = result.record;
@@ -533,12 +611,34 @@ impl Gateway {
         #[derive(Deserialize)]
         struct ErrorBody {
             error: String,
+            certificate: Option<CertificateError>,
         }
-        let detail = serde_json::from_reader::<_, ErrorBody>(
+        #[derive(Deserialize)]
+        struct CertificateError {
+            expected: Option<String>,
+            presented: String,
+        }
+        let body = serde_json::from_reader::<_, ErrorBody>(
             response.body_mut().with_config().limit(4096).reader(),
-        )
-        .map(|body| vms_security::redact_text(&body.error))
-        .unwrap_or_else(|_| format!("Gateway returned HTTP {status}."));
+        );
+        let detail = match body {
+            Ok(ErrorBody {
+                certificate: Some(pin),
+                ..
+            }) => {
+                return Err(match pin.expected {
+                    Some(expected) => VmsError::CertificateMismatch {
+                        expected,
+                        presented: pin.presented,
+                    },
+                    None => VmsError::CertificateUntrusted {
+                        fingerprint: pin.presented,
+                    },
+                });
+            }
+            Ok(body) => vms_security::redact_text(&body.error),
+            Err(_) => format!("Gateway returned HTTP {status}."),
+        };
         Err(VmsError::Network(detail))
     }
 
@@ -647,12 +747,15 @@ fn device_input(
     device: &Device,
     credential: Option<&DeviceCredential>,
     site: Option<&Site>,
+    live_path: Option<&str>,
 ) -> Value {
     json!({
         "site_id": device.site_id, "new_site": site, "name": device.name,
         "brand": device.vendor, "mode": if device.vendor.uses_serial() { "serial" } else { "local" },
         "host": device.host, "http_port": device.http_port, "rtsp_port": device.rtsp_port, "https": device.https,
         "username": credential.map(|c| c.username.as_str()), "password": credential.map(|c| c.password.expose()),
+        "live_path": live_path,
+        "verify_rtsp": device.vendor == Vendor::GenericRtsp && live_path.is_some(),
     })
 }
 

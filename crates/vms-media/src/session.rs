@@ -399,7 +399,9 @@ fn play(
     let started = Instant::now();
     let mut last_frame: Option<Instant> = None;
     let frame_interval = match source {
-        MediaSource::Rtsp { .. } => cfg.max_fps.map(|fps| Duration::from_secs(1) / fps.max(1)),
+        MediaSource::Rtsp { .. } | MediaSource::OnvifReplay { .. } => {
+            cfg.max_fps.map(|fps| Duration::from_secs(1) / fps.max(1))
+        }
         _ => None,
     };
     let mut next_due = started;
@@ -605,7 +607,9 @@ fn build_pipeline(
     // RTSP decoders can omit buffer durations; on older GStreamer videorate aborts on them.
     if matches!(
         source,
-        MediaSource::GatewayMjpeg { .. } | MediaSource::Rtsp { .. }
+        MediaSource::GatewayMjpeg { .. }
+            | MediaSource::Rtsp { .. }
+            | MediaSource::OnvifReplay { .. }
     ) {
         convert.link(&scale).map_err(|e| e.to_string())?;
     } else {
@@ -647,32 +651,30 @@ fn build_pipeline(
                 }
             });
         }
-        MediaSource::Rtsp { uri, .. } | MediaSource::Uri(uri) => {
+        MediaSource::Rtsp { uri, .. }
+        | MediaSource::OnvifReplay { uri, .. }
+        | MediaSource::Uri(uri) => {
             let decode = make("uridecodebin")?;
             decode.set_property("uri", uri);
-            if let MediaSource::Rtsp {
-                username,
-                password,
-                prefer_tcp,
-                ..
-            } = source
-            {
-                let (user, pass, tcp, latency, guard) = (
-                    username.clone(),
-                    password.clone(),
-                    *prefer_tcp,
+            if let Some(rtsp) = source.rtsp() {
+                let (user, pass, tcp, range, latency, guard) = (
+                    rtsp.username.cloned(),
+                    rtsp.password.cloned(),
+                    rtsp.prefer_tcp,
+                    rtsp.onvif_range,
                     cfg.latency_ms,
                     guard.clone(),
                 );
                 decode.connect("source-setup", false, move |args| {
                     if let Some(Ok(src)) = args.get(1).map(|v| v.get::<gst::Element>()) {
-                        configure_rtspsrc(
+                        configure_rtsp_playback(
                             &src,
                             user.as_deref(),
                             pass.as_ref().map(|p| p.expose()),
                             tcp,
                             latency,
                             &guard,
+                            range,
                         );
                     }
                     None
@@ -816,10 +818,22 @@ pub fn configure_rtspsrc(
     latency: u32,
     guard: &RtspGuard,
 ) {
+    configure_rtsp_playback(src, user, pass, tcp, latency, guard, None);
+}
+
+pub fn configure_rtsp_playback(
+    src: &gst::Element,
+    user: Option<&str>,
+    pass: Option<&str>,
+    tcp: bool,
+    latency: u32,
+    guard: &RtspGuard,
+    onvif_range: Option<vms_domain::TimeRange>,
+) {
     if src.find_property("latency").is_none() {
         return;
     }
-    guard.install(src);
+    guard.install_with_range(src, onvif_range);
     src.set_property("latency", latency);
     if tcp {
         src.set_property_from_str("protocols", "tcp");

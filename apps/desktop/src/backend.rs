@@ -389,7 +389,55 @@ impl Backend {
     ) -> VmsResult<Vec<Channel>> {
         match self {
             Self::Local(app) => app.add_device(site, device, credential, probe),
-            Self::Remote(gateway) => gateway.add_device(site, device, credential),
+            Self::Remote(gateway) => gateway.add_device(site, device, credential, probe),
+        }
+    }
+
+    pub fn test_rtsp_device(
+        &self,
+        draft: &Device,
+        path: &str,
+        credential: Option<&DeviceCredential>,
+    ) -> VmsResult<ProbeResult> {
+        match self {
+            Self::Local(app) => app.test_rtsp_device(draft, path, credential),
+            Self::Remote(gateway) => gateway.test_rtsp_device(draft, path, credential),
+        }
+    }
+
+    pub fn inspect_device_certificate(
+        &self,
+        draft: &Device,
+        existing: Option<&DeviceId>,
+    ) -> VmsResult<Option<String>> {
+        match self {
+            Self::Local(app) => app.inspect_device_certificate(draft, existing),
+            Self::Remote(gateway) => gateway.inspect_device_certificate(draft, existing),
+        }
+    }
+
+    pub fn trust_device_certificate(
+        &self,
+        draft: &Device,
+        existing: Option<&DeviceId>,
+        fingerprint: &str,
+    ) -> VmsResult<()> {
+        match self {
+            Self::Local(app) => app.trust_device_certificate(draft, existing, fingerprint),
+            Self::Remote(gateway) => {
+                gateway.change_device_certificate(draft, existing, Some(fingerprint))
+            }
+        }
+    }
+
+    pub fn reset_device_certificate(
+        &self,
+        draft: &Device,
+        existing: Option<&DeviceId>,
+    ) -> VmsResult<()> {
+        match self {
+            Self::Local(app) => app.reset_device_certificate(draft, existing),
+            Self::Remote(gateway) => gateway.change_device_certificate(draft, existing, None),
         }
     }
 

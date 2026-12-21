@@ -8,6 +8,21 @@ pub struct GenericRtspAdapter;
 
 const NO_API: &str = "generic RTSP sources expose no recording API";
 
+impl GenericRtspAdapter {
+    pub fn probe_path(&self, ctx: &DeviceContext, path: &str) -> VmsResult<ProbeResult> {
+        validate_rtsp_path(path)?;
+        let mut probe = self.probe(ctx)?;
+        let check = ctx.rtsp_session().describe(path)?;
+        probe.channels = vec![ProbedChannel::new(1, "Channel 1").with_live_path(path)];
+        if check.credentials_accepted {
+            probe.rtsp = RtspStatus::Verified;
+            probe.verified_stream = Some(path.to_owned());
+        }
+        probe.kind = DeviceKind::IpCamera;
+        Ok(probe)
+    }
+}
+
 impl VendorAdapter for GenericRtspAdapter {
     fn vendor(&self) -> Vendor {
         Vendor::GenericRtsp
@@ -70,7 +85,12 @@ impl VendorAdapter for GenericRtspAdapter {
                 CapabilityRecord::new(k, s, e, now)
             })
             .collect();
-        let mut result = ProbeResult::new(DeviceKind::Unknown, now).with_channel(channel);
+        let kind = if checked.is_some() {
+            DeviceKind::IpCamera
+        } else {
+            DeviceKind::Unknown
+        };
+        let mut result = ProbeResult::new(kind, now).with_channel(channel);
         result.capabilities = CapabilitySet::new(records);
         result.rtsp = live.status;
         result.verified_stream = live.proven;

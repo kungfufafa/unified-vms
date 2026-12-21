@@ -1191,6 +1191,11 @@ fn sites_devices_and_channels_normal_empty_and_invalid() {
         body(f.post("/api/devices/test", camera.clone(), cookie), 404)["error"],
         missing["error"]
     );
+    camera["verify_rtsp"] = json!(true);
+    assert_eq!(
+        body(f.post("/api/devices/test", camera.clone(), cookie), 404)["error"],
+        missing["error"]
+    );
     camera["sub_path"] = json!("/ch1/sub");
     let lookup = body(f.post("/api/devices/test", camera.clone(), cookie), 200);
     assert_eq!(lookup["rtsp"], "Verified");

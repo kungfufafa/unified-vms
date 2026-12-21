@@ -24,7 +24,9 @@ mod ezviz;
 mod generic;
 mod hikvision;
 mod http;
+mod onvif;
 mod p2p;
+mod pins;
 mod probe;
 mod rtsp;
 pub mod talk;
@@ -37,6 +39,7 @@ pub use ezviz::EzvizAdapter;
 pub use generic::GenericRtspAdapter;
 pub use hikvision::HikvisionAdapter;
 pub use http::{HttpClient, HttpResponse};
+pub use pins::pin_endpoint;
 
 use chrono::{DateTime, Utc};
 use std::sync::Arc;
@@ -205,6 +208,7 @@ pub struct StreamDescriptor {
     pub quality: StreamQuality,
     /// Playback streams carry the requested range so the player can map position to time.
     pub range: Option<TimeRange>,
+    pub onvif_replay: bool,
     pub prefer_tcp: bool,
 }
 
@@ -227,6 +231,7 @@ impl StreamDescriptor {
             password: credential.map(|c| c.password.clone()),
             quality,
             range: None,
+            onvif_replay: false,
             prefer_tcp: true,
         }
     }
@@ -241,6 +246,7 @@ impl StreamDescriptor {
 #[non_exhaustive]
 pub struct ProbedChannel {
     pub index: u32,
+    pub onvif_source_token: Option<String>,
     pub name: String,
     /// RTSP path (with query) of the main stream when the brand's default isn't the one
     /// that works. Never holds credentials.
@@ -262,6 +268,7 @@ impl ProbedChannel {
     pub fn new(index: u32, name: impl Into<String>) -> Self {
         Self {
             index,
+            onvif_source_token: None,
             name: name.into(),
             live_path: None,
             sub_path: None,
@@ -476,6 +483,31 @@ pub trait VendorAdapter: Send + Sync {
             "PTZ isn't available for this brand here",
         ))
     }
+
+    fn ptz_presets(&self, _ctx: &DeviceContext, _channel: &Channel) -> VmsResult<Vec<PtzPreset>> {
+        Err(VmsError::unsupported(
+            CapabilityKind::Ptz,
+            "PTZ presets are not available",
+        ))
+    }
+
+    fn goto_ptz_preset(
+        &self,
+        _ctx: &DeviceContext,
+        _channel: &Channel,
+        _token: &str,
+    ) -> VmsResult<()> {
+        Err(VmsError::unsupported(
+            CapabilityKind::Ptz,
+            "PTZ presets are not available",
+        ))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtzPreset {
+    pub token: String,
+    pub name: String,
 }
 
 pub fn adapter_for(vendor: Vendor) -> Arc<dyn VendorAdapter> {
@@ -486,6 +518,7 @@ pub fn adapter_for(vendor: Vendor) -> Arc<dyn VendorAdapter> {
         Vendor::Hikvision => Arc::new(HikvisionAdapter),
         Vendor::Ezviz => Arc::new(EzvizAdapter),
         Vendor::GenericRtsp => Arc::new(GenericRtspAdapter),
+        Vendor::Onvif => Arc::new(onvif::OnvifAdapter),
     }
 }
 

@@ -5,6 +5,70 @@ use vms_storage::*;
 
 const HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNo";
 
+#[test]
+fn device_certificate_pin_persists_and_must_be_reset_before_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.sqlite");
+    let first = "a".repeat(64);
+    let next = "b".repeat(64);
+    {
+        let db = Database::open(&path).unwrap();
+        assert!(db.device_certificate_pin("camera", 443).unwrap().is_none());
+        db.trust_device_certificate("camera", 443, &first).unwrap();
+    }
+    let db = Database::open(&path).unwrap();
+    assert_eq!(
+        db.device_certificate_pin("camera", 443).unwrap(),
+        Some(first.clone())
+    );
+    assert!(db.device_certificate_pin("camera", 8443).unwrap().is_none());
+    db.trust_device_certificate("camera", 443, &first).unwrap();
+    assert!(db.trust_device_certificate("camera", 443, &next).is_err());
+    db.reset_device_certificate("camera", 443).unwrap();
+    db.trust_device_certificate("camera", 443, &next).unwrap();
+    assert_eq!(
+        db.device_certificate_pin("camera", 443).unwrap(),
+        Some(next)
+    );
+}
+
+#[test]
+fn endpoint_pin_survives_shared_use_and_can_only_be_retired_when_orphaned() {
+    let db = Database::open_in_memory().unwrap();
+    let (site, mut first, _) = seed(&db);
+    first.https = true;
+    first.http_port = 443;
+    first.host = "Camera".into();
+    db.upsert_device(&first).unwrap();
+    let mut second = Device::new(site.id, "ONVIF", Vendor::Onvif, "camera");
+    second.https = true;
+    second.http_port = 443;
+    db.upsert_device(&second).unwrap();
+    let pin = "a".repeat(64);
+    db.trust_device_certificate("camera", 443, &pin).unwrap();
+    db.trust_device_certificate("cancelled", 443, &pin).unwrap();
+    assert_eq!(
+        db.orphan_certificate_pins().unwrap(),
+        [("cancelled".into(), 443, pin.clone())]
+    );
+    assert!(
+        db.retire_orphan_certificate_pin("camera", 443, &pin)
+            .is_err()
+    );
+    assert!(
+        db.retire_orphan_certificate_pin("cancelled", 443, &"b".repeat(64))
+            .is_err()
+    );
+    db.retire_orphan_certificate_pin("cancelled", 443, &pin)
+        .unwrap();
+    db.delete_device(&second.id).unwrap();
+    assert_eq!(db.device_certificate_pin("camera", 443).unwrap(), Some(pin));
+    first.http_port = 8443;
+    db.upsert_device(&first).unwrap();
+    assert!(db.device_certificate_pin("camera", 443).unwrap().is_none());
+    assert!(db.orphan_certificate_pins().unwrap().is_empty());
+}
+
 fn seed(db: &Database) -> (Site, Device, Vec<Channel>) {
     let site = Site::new("Kantor Pusat", "Asia/Jakarta").unwrap();
     db.upsert_site(&site).unwrap();
@@ -443,7 +507,7 @@ fn migration_v3_preserves_layouts_and_supports_16_cells() {
     }
 
     let mut db = Database::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 4);
+    assert_eq!(db.schema_version().unwrap(), 7);
     let kept = db.layout(&old_layout.id).unwrap();
     assert_eq!(kept.grid, GridSize::Four);
     assert_eq!(kept.slots()[0], Some(ch.id.clone()));
