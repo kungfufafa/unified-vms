@@ -443,7 +443,7 @@ fn migration_v3_preserves_layouts_and_supports_16_cells() {
     }
 
     let mut db = Database::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 3);
+    assert_eq!(db.schema_version().unwrap(), 4);
     let kept = db.layout(&old_layout.id).unwrap();
     assert_eq!(kept.grid, GridSize::Four);
     assert_eq!(kept.slots()[0], Some(ch.id.clone()));
@@ -456,6 +456,47 @@ fn migration_v3_preserves_layouts_and_supports_16_cells() {
     assert_eq!(loaded.slots().len(), 16);
     assert_eq!(loaded.slots()[15], Some(ch.id));
     db.delete_layout(&big.id).unwrap();
+}
+
+#[test]
+fn migration_v4_backfills_no_coordinates_and_stores_pins() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    for migration in [
+        include_str!("../migrations/0001_initial.sql"),
+        include_str!("../migrations/0002_layout_owner.sql"),
+        include_str!("../migrations/0003_grid_16.sql"),
+    ] {
+        conn.execute_batch(migration).unwrap();
+    }
+    conn.execute(
+        "INSERT INTO sites (id, name, timezone) VALUES ('hq', 'HQ', 'UTC')",
+        [],
+    )
+    .unwrap();
+    conn.execute_batch(include_str!("../migrations/0004_site_coordinates.sql"))
+        .unwrap();
+    let coordinates: (Option<f64>, Option<f64>) = conn
+        .query_row(
+            "SELECT latitude, longitude FROM sites WHERE id = 'hq'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(coordinates, (None, None));
+    assert!(
+        conn.execute("UPDATE sites SET latitude = -6.2 WHERE id = 'hq'", [])
+            .is_err()
+    );
+
+    let db = Database::open_in_memory().unwrap();
+    let mut site = Site::new("Jakarta", "Asia/Jakarta").unwrap();
+    site.set_coordinates(Some(-6.2), Some(106.84)).unwrap();
+    db.upsert_site(&site).unwrap();
+    assert_eq!(db.site(&site.id).unwrap(), site);
+    assert_eq!(db.sites().unwrap(), [site.clone()]);
+    site.set_coordinates(None, None).unwrap();
+    db.upsert_site(&site).unwrap();
+    assert_eq!(db.site(&site.id).unwrap(), site);
 }
 
 #[test]

@@ -32,7 +32,7 @@ pub fn bind_keys(cx: &mut App) {
 
 /// The open dialog.
 pub enum Dialog {
-    EditSite(EditSite),
+    EditSite(Box<EditSite>),
     RemoveSite(RemoveSite),
     /// Add a device (Brand, Connect, Review) or edit one.
     Device(Box<DeviceWizard>),
@@ -57,16 +57,18 @@ pub struct ResetWorkstation {
     _edit: Subscription,
 }
 
-/// "Edit site": the site's name and time zone.
+/// "Edit site": the site's name, time zone and map coordinates.
 pub struct EditSite {
     pub site: Site,
     pub name: Entity<TextInput>,
     pub timezone: Entity<TextInput>,
+    pub latitude: Entity<TextInput>,
+    pub longitude: Entity<TextInput>,
     pub name_error: Option<SharedString>,
     pub timezone_error: Option<SharedString>,
     pub error: Option<SharedString>,
     /// Clear a field's error as soon as the person edits it.
-    _edits: [Subscription; 2],
+    _edits: Vec<Subscription>,
 }
 
 /// "Remove site?": only offered for sites without devices.
@@ -80,7 +82,9 @@ impl Dialog {
     /// dialog opens or its step changes; without fields the dialog itself has focus.
     pub fn focus_order(&self, cx: &App) -> Vec<FocusHandle> {
         match self {
-            Dialog::EditSite(d) => vec![d.name.focus_handle(cx), d.timezone.focus_handle(cx)],
+            Dialog::EditSite(d) => [&d.name, &d.timezone, &d.latitude, &d.longitude]
+                .map(|input| input.focus_handle(cx))
+                .to_vec(),
             Dialog::Device(w) => w.focus_order(cx),
             Dialog::Location(d) => vec![d.name.focus_handle(cx), d.filter.focus_handle(cx)],
             Dialog::Setup(s) => s.focus_order(cx),
@@ -379,6 +383,25 @@ fn checked_field(
         .when_some(hint_text, |d, h| d.child(hint(h)))
 }
 
+pub(crate) fn set_site_coordinates(
+    site: &mut Site,
+    latitude: &str,
+    longitude: &str,
+) -> Result<(), VmsError> {
+    let parse = |label: &str, value: &str| {
+        let value = value.trim();
+        if value.is_empty() {
+            Ok(None)
+        } else {
+            value
+                .parse()
+                .map(Some)
+                .map_err(|_| VmsError::Validation(format!("{label} must be a number")))
+        }
+    };
+    site.set_coordinates(parse("latitude", latitude)?, parse("longitude", longitude)?)
+}
+
 impl Root {
     /// Opens `dialog` over everything else and focuses its first field. Focus goes back
     /// to where it was when the dialog closes.
@@ -481,7 +504,19 @@ impl Root {
     pub fn open_edit_site(&mut self, site: Site, window: &mut Window, cx: &mut Context<Self>) {
         let name = input(cx, "e.g. Jakarta office", false, &site.name);
         let timezone = input(cx, "Asia/Jakarta", false, &site.timezone);
-        let edits = [
+        let latitude = input(
+            cx,
+            "e.g. -6.2088",
+            false,
+            &site.latitude.map(|v| v.to_string()).unwrap_or_default(),
+        );
+        let longitude = input(
+            cx,
+            "e.g. 106.8456",
+            false,
+            &site.longitude.map(|v| v.to_string()).unwrap_or_default(),
+        );
+        let mut edits = vec![
             cx.subscribe(&name, |root, _, _: &Edited, cx| {
                 if let Some(Dialog::EditSite(d)) = &mut root.dialog {
                     d.name_error = None;
@@ -497,16 +532,26 @@ impl Root {
                 }
             }),
         ];
+        edits.extend([&latitude, &longitude].map(|field| {
+            cx.subscribe(field, |root, _, _: &Edited, cx| {
+                if let Some(Dialog::EditSite(d)) = &mut root.dialog {
+                    d.error = None;
+                    cx.notify();
+                }
+            })
+        }));
         let dialog = EditSite {
             site,
             name,
             timezone,
+            latitude,
+            longitude,
             name_error: None,
             timezone_error: None,
             error: None,
             _edits: edits,
         };
-        self.open_dialog(Dialog::EditSite(dialog), window, cx);
+        self.open_dialog(Dialog::EditSite(Box::new(dialog)), window, cx);
     }
 
     fn save_site_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -533,6 +578,15 @@ impl Root {
         };
         if let Some(field) = invalid {
             window.focus(&field);
+            cx.notify();
+            return;
+        }
+        if let Err(e) = set_site_coordinates(
+            &mut site,
+            &d.latitude.read(cx).text(),
+            &d.longitude.read(cx).text(),
+        ) {
+            d.error = Some(message(&e).into());
             cx.notify();
             return;
         }
@@ -570,6 +624,18 @@ impl Root {
                 &d.timezone,
                 d.timezone_error.as_ref(),
                 Some("For example Asia/Jakarta (WIB), Asia/Makassar (WITA) or Asia/Jayapura (WIT)"),
+            ))
+            .child(checked_field(
+                "Latitude (optional)",
+                &d.latitude,
+                None,
+                None,
+            ))
+            .child(checked_field(
+                "Longitude (optional)",
+                &d.longitude,
+                None,
+                None,
             ))
             .when_some(d.error.clone(), |f, e| {
                 f.child(notice(NoticeKind::Error, "Couldn't save the site", e))

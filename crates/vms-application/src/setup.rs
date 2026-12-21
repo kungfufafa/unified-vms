@@ -1697,6 +1697,8 @@ struct SiteDto {
     name: String,
     timezone: String,
     sort_order: i64,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
 }
 
 impl From<&Site> for SiteDto {
@@ -1706,6 +1708,8 @@ impl From<&Site> for SiteDto {
             name: s.name.clone(),
             timezone: s.timezone.clone(),
             sort_order: s.sort_order,
+            latitude: s.latitude,
+            longitude: s.longitude,
         }
     }
 }
@@ -2071,6 +2075,8 @@ fn site(d: &SiteDto) -> Option<Site> {
         name: d.name.trim().to_string(),
         timezone: text(&d.timezone)?.to_string(),
         sort_order: d.sort_order,
+        latitude: d.latitude,
+        longitude: d.longitude,
     };
     site.validate().ok()?;
     Some(site)
@@ -3699,6 +3705,27 @@ mod tests {
         let report = dst.import_setup(&again, &ImportOptions::default()).unwrap();
         assert!(report.skipped.contains(&conflict));
         assert!(!store.has(&key(&src.nvr)) && store.has(&key(&src.dvr)));
+    }
+
+    #[test]
+    fn an_import_is_refused_when_a_site_pin_moves_after_preview() {
+        let src = Source::new();
+        let mut site = src.site.clone();
+        site.set_coordinates(Some(-6.2), Some(106.8)).unwrap();
+        src.svc.save_site(&site).unwrap();
+        let export = src.export(ExportOptions::default());
+
+        let (dst, _) = signed_in();
+        dst.save_site(&site).unwrap();
+        let opened = dst.open_setup(&export.bytes, PASSPHRASE).unwrap();
+        site.set_coordinates(Some(-6.3), Some(106.9)).unwrap();
+        dst.save_site(&site).unwrap();
+
+        let err = dst
+            .import_setup(&opened, &ImportOptions::default())
+            .unwrap_err();
+        assert_eq!(validation(err), SETUP_CHANGED);
+        assert_eq!(dst.sites().unwrap(), vec![site]);
     }
 
     #[test]

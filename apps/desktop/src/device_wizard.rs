@@ -104,6 +104,8 @@ enum Field {
     Site,
     SiteName,
     SiteTz,
+    SiteLatitude,
+    SiteLongitude,
 }
 
 /// The device wizard (Add) and the Edit form.
@@ -122,6 +124,8 @@ pub struct DeviceWizard {
     pub name: Entity<TextInput>,
     pub site_name: Entity<TextInput>,
     pub site_tz: Entity<TextInput>,
+    site_latitude: Entity<TextInput>,
+    site_longitude: Entity<TextInput>,
     pub https: bool,
     pub advanced_open: bool,
     pub test: TestState,
@@ -289,6 +293,8 @@ impl DeviceWizard {
         let name = input(cx, "e.g. Kasir", false, if edit { &base.name } else { "" });
         let site_name = input(cx, "e.g. Jakarta office", false, "");
         let site_tz = input(cx, "Asia/Jakarta", false, local_tz.unwrap_or(""));
+        let site_latitude = input(cx, "e.g. -6.2088", false, "");
+        let site_longitude = input(cx, "e.g. 106.8456", false, "");
         let edits = [
             (&host, Field::Host),
             (&http_port, Field::WebPort),
@@ -298,6 +304,8 @@ impl DeviceWizard {
             (&name, Field::Name),
             (&site_name, Field::SiteName),
             (&site_tz, Field::SiteTz),
+            (&site_latitude, Field::SiteLatitude),
+            (&site_longitude, Field::SiteLongitude),
         ]
         .into_iter()
         .map(|(input, field)| watch(cx, input, field))
@@ -316,6 +324,8 @@ impl DeviceWizard {
             name,
             site_name,
             site_tz,
+            site_latitude,
+            site_longitude,
             advanced_open: false,
             test: TestState::Idle,
             saving: None,
@@ -383,6 +393,8 @@ impl DeviceWizard {
                 if self.site_choice == Some(SiteChoice::New) {
                     order.push(self.site_name.focus_handle(cx));
                     order.push(self.site_tz.focus_handle(cx));
+                    order.push(self.site_latitude.focus_handle(cx));
+                    order.push(self.site_longitude.focus_handle(cx));
                 }
             }
             (WizardMode::Edit, _) => {
@@ -403,6 +415,8 @@ impl DeviceWizard {
             Field::Name | Field::Site => &self.name,
             Field::SiteName => &self.site_name,
             Field::SiteTz => &self.site_tz,
+            Field::SiteLatitude => &self.site_latitude,
+            Field::SiteLongitude => &self.site_longitude,
         }
     }
 
@@ -1222,9 +1236,14 @@ impl Root {
         w.errors.remove(&Field::Site);
         if new {
             window.focus(&w.site_name.focus_handle(cx));
-        } else if [&w.site_name, &w.site_tz]
-            .iter()
-            .any(|i| i.focus_handle(cx).is_focused(window))
+        } else if [
+            &w.site_name,
+            &w.site_tz,
+            &w.site_latitude,
+            &w.site_longitude,
+        ]
+        .iter()
+        .any(|i| i.focus_handle(cx).is_focused(window))
         {
             // The new site's fields go away: keep Enter and Tab working.
             window.focus(&w.name.focus_handle(cx));
@@ -1506,7 +1525,22 @@ impl Root {
                 }
                 match zone {
                     Some(zone) if !name.is_empty() => match Site::new(name, zone) {
-                        Ok(site) => {
+                        Ok(mut site) => {
+                            if let Err(e) = crate::dialog::set_site_coordinates(
+                                &mut site,
+                                &w.site_latitude.read(cx).text(),
+                                &w.site_longitude.read(cx).text(),
+                            ) {
+                                let field = match &e {
+                                    VmsError::Validation(message)
+                                        if message.starts_with("longitude") =>
+                                    {
+                                        Field::SiteLongitude
+                                    }
+                                    _ => Field::SiteLatitude,
+                                };
+                                errors.push((field, message(&e).into()));
+                            }
                             device.site_id = site.id.clone();
                             Some(site)
                         }
@@ -2409,6 +2443,16 @@ impl Root {
                         },
                     ),
                 )
+                .child(form_field(
+                    "Latitude (optional)",
+                    &w.site_latitude,
+                    err(Field::SiteLatitude),
+                ))
+                .child(form_field(
+                    "Longitude (optional)",
+                    &w.site_longitude,
+                    err(Field::SiteLongitude),
+                ))
             })
             .when(cameras > 0, |f| f.child(camera_names).child(show))
             .when_some(w.error.clone(), |f, (title, help)| {
