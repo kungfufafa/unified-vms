@@ -66,7 +66,11 @@ fn supported(app: &AppService) -> Result<Vec<SupportedDevice>, ApiError> {
 }
 
 impl Hub {
-    pub(crate) fn status(&self, app: &AppService) -> Result<ResponseBox, ApiError> {
+    pub(crate) fn status(
+        &self,
+        app: &AppService,
+        push_available: bool,
+    ) -> Result<ResponseBox, ApiError> {
         let mut supported = supported(app)?;
         let watching = {
             let watchers = self.watchers.lock();
@@ -88,7 +92,7 @@ impl Hub {
             .collect();
         Ok(json_response(
             200,
-            serde_json::json!({ "supported_devices": supported, "watching": watching, "events": events }),
+            serde_json::json!({ "supported_devices": supported, "watching": watching, "events": events, "push_available": push_available }),
         ))
     }
 
@@ -96,7 +100,7 @@ impl Hub {
         &self,
         app: &Arc<AppService>,
         busy: &Arc<Mutex<usize>>,
-        push: &Push,
+        push: Option<&Push>,
     ) -> Result<(), ApiError> {
         let mut watchers = self.watchers.lock();
         watchers.retain(|watcher| !watcher.stop.load(Ordering::Acquire));
@@ -123,7 +127,7 @@ impl Hub {
             let all_watchers = self.watchers.clone();
             let events = self.events.clone();
             let subscriptions = self.subscriptions.clone();
-            let push = push.clone();
+            let push = push.cloned();
             let app = app.clone();
             if let Err(error) = thread::Builder::new().spawn(move || {
                 let _permit = permit;
@@ -142,7 +146,9 @@ impl Hub {
                             }
                             events.push_front(event.clone());
                         }
-                        if !worker.stop.load(Ordering::Acquire) {
+                        if let Some(push) = &push
+                            && !worker.stop.load(Ordering::Acquire)
+                        {
                             push.enqueue(&subscriptions, &event);
                         }
                     }

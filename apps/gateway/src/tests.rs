@@ -161,19 +161,20 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_push_secrets(&MemorySecretStore::default())
+    }
+
+    fn with_push_secrets(secrets: &dyn vms_security::SecretStore) -> Self {
         let data_dir = std::env::temp_dir().join(format!("uvms-gateway-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&data_dir).unwrap();
         let db = Database::open(data_dir.join("vms.sqlite3")).unwrap();
         let app = AppService::new(db, Arc::new(MemorySecretStore::default()));
-        let gateway = Arc::new(
-            Gateway::new(
-                app.isolated_session(),
-                false,
-                &data_dir,
-                &MemorySecretStore::default(),
-            )
-            .unwrap(),
-        );
+        let gateway = Arc::new(Gateway::new(
+            app.isolated_session(),
+            false,
+            &data_dir,
+            secrets,
+        ));
         let server = Server::http("127.0.0.1:0").unwrap();
         let address = format!("http://{}", server.server_addr());
         let stop = Arc::new(AtomicBool::new(false));
@@ -853,8 +854,7 @@ fn bootstrap_only_accepts_loopback_peers() {
         false,
         &f.data_dir,
         &MemorySecretStore::default(),
-    )
-    .unwrap();
+    );
     let request = |addr: &str| {
         TestRequest::new()
             .with_method(Method::Post)
@@ -1226,7 +1226,8 @@ fn alarm_endpoints_report_supported_devices_and_handle_empty_watches() {
     let login = f.bootstrap();
     let cookie = session(&login);
     let enabled = json!({"enabled":true});
-    let empty = json!({"supported_devices": [], "events": [], "watching": false});
+    let empty =
+        json!({"supported_devices": [], "events": [], "watching": false, "push_available": true});
     assert_eq!(f.get("/api/alarms", "").status(), 401);
     assert_eq!(
         f.post("/api/alarms/watch", enabled.clone(), "").status(),
@@ -1265,6 +1266,42 @@ fn alarm_endpoints_report_supported_devices_and_handle_empty_watches() {
     let channels = body(f.get("/api/channels", cookie), 200);
     assert_eq!(channels[0]["capabilities"]["alarms_supported"], true);
     assert_eq!(channels[0]["capabilities"]["talk_supported"], true);
+}
+
+#[test]
+fn gateway_serves_alarms_when_web_push_is_unavailable() {
+    use vms_domain::CredentialRef;
+    use vms_security::{DeviceCredential, SecretStore};
+
+    let secrets = MemorySecretStore::default();
+    secrets
+        .put(
+            &CredentialRef::from_raw(format!("{}gateway-vapid", CredentialRef::AUTH_PREFIX)),
+            &DeviceCredential::new("vapid", "invalid key"),
+        )
+        .unwrap();
+    let f = Fixture::with_push_secrets(&secrets);
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    assert_eq!(
+        body(f.get("/api/alarms", cookie), 200)["push_available"],
+        false
+    );
+    assert_eq!(
+        body(
+            f.post("/api/alarms/watch", json!({"enabled":true}), cookie),
+            200
+        )["push_available"],
+        false
+    );
+    assert_eq!(f.get("/api/push/vapid-public-key", cookie).status(), 503);
+    for path in ["subscribe", "unsubscribe", "status"] {
+        assert_eq!(
+            f.post(&format!("/api/push/{path}"), json!({}), cookie)
+                .status(),
+            503
+        );
+    }
 }
 
 #[test]

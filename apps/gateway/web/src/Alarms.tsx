@@ -5,7 +5,7 @@ import type { PlaybackRange } from './Parity';
 
 type Alarm = { channel_id: string; device_id: string; kind: string; received_at: string };
 type Row = Alarm & { last: string };
-type Status = { supported_devices: { id: string; name: string; connected: boolean }[]; watching: boolean; events: Alarm[] };
+type Status = { supported_devices: { id: string; name: string; connected: boolean }[]; watching: boolean; events: Alarm[]; push_available: boolean };
 type Toast = { row: Row; until: number };
 const key = (alarm: Alarm) => `${alarm.channel_id}:${alarm.kind}:${alarm.received_at}`;
 const sameKind = (a: Alarm, b: Alarm) => a.channel_id === b.channel_id && a.kind === b.kind;
@@ -82,7 +82,7 @@ export function Alarms({ visible, channels, open }: {
     return () => window.clearTimeout(timer);
   }, [toasts]);
   useEffect(() => {
-    if (!supported || !status?.watching || pushBusy) return;
+    if (!supported || !status?.push_available || !status.watching || pushBusy) return;
     const controller = new AbortController();
     void register().then(reg => reg.pushManager.getSubscription()).then(async subscription => {
       if (subscription && !controller.signal.aborted) {
@@ -153,8 +153,8 @@ export function Alarms({ visible, channels, open }: {
       {status?.watching && <ul className="items" aria-label="Recorder status">{status.supported_devices.map(device => <li key={device.id}>
         <span>{device.name}</span><span className={device.connected ? 'alarm-status watching' : 'alarm-status'}>{device.connected ? 'Connected' : 'Not connected'}</span>
       </li>)}</ul>}
-      <div className="actions"><button role="switch" aria-checked={enabled} disabled={!supported || !status?.watching || busy || pushBusy} onClick={() => void togglePush()}>Push notifications</button></div>
-      <p className="muted">{supported ? 'Push notifications last until you stop watching or your session ends.' : 'Web Push requires a supported browser in a secure context.'}</p>
+      <div className="actions"><button role="switch" aria-checked={enabled} disabled={!supported || !status?.push_available || !status.watching || busy || pushBusy} onClick={() => void togglePush()}>Push notifications</button></div>
+      <p className="muted">{status?.push_available === false ? 'Web Push is unavailable on this gateway.' : supported ? 'Push notifications last until you stop watching or your session ends.' : 'Web Push requires a supported browser in a secure context.'}</p>
       {error && <p className="error" role="alert">{error}</p>}{pushError && <p className="error" role="alert">{pushError}</p>}
       {status?.watching && !events.length && <p className="muted">No alarm since watching started</p>}
       {events.length > 0 && <ul className="items alarm-rows">{events.map(row => {

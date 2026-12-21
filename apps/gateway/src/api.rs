@@ -229,14 +229,21 @@ impl Gateway {
         match (&method, path) {
             (Method::Get, "/api/catalog") => catalog(app),
             (Method::Get, "/api/exports") => self.exports.list(app),
-            (Method::Get, "/api/alarms") => session.alarms.status(app),
+            (Method::Get, "/api/alarms") => session.alarms.status(app, self.push.is_some()),
             (Method::Get, "/api/push/vapid-public-key") => {
+                let push = self.push.as_ref().ok_or_else(|| {
+                    ApiError::new(503, "Web Push is unavailable on this gateway.")
+                })?;
                 session.alarms.authorize_push(app)?;
-                Ok(json_response(
-                    200,
-                    json!({ "public_key": self.push.public_key }),
-                ))
+                Ok(json_response(200, json!({ "public_key": push.public_key })))
             }
+            (
+                Method::Post,
+                "/api/push/subscribe" | "/api/push/unsubscribe" | "/api/push/status",
+            ) if self.push.is_none() => Err(ApiError::new(
+                503,
+                "Web Push is unavailable on this gateway.",
+            )),
             (Method::Post, "/api/push/subscribe") => {
                 session.alarms.subscribe(app, json_body(request)?)?;
                 Ok(Response::empty(204).boxed())
@@ -260,11 +267,13 @@ impl Gateway {
             (Method::Post, "/api/alarms/watch") => {
                 let input: AlarmInput = json_body(request)?;
                 if input.enabled {
-                    session.alarms.start(app, &self.alarm_workers, &self.push)?;
+                    session
+                        .alarms
+                        .start(app, &self.alarm_workers, self.push.as_ref())?;
                 } else {
                     session.alarms.stop();
                 }
-                session.alarms.status(app)
+                session.alarms.status(app, self.push.is_some())
             }
             (Method::Get, "/api/sites") => Ok(json_response(200, app.sites()?)),
             (Method::Post, "/api/sites") => {

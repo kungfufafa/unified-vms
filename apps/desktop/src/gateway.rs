@@ -753,15 +753,12 @@ mod tests {
 
         let server = Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}", server.server_addr());
-        let gateway = Arc::new(
-            unified_vms_gateway::Gateway::new(
-                app.isolated_session(),
-                false,
-                dir.path(),
-                &vms_security::MemorySecretStore::default(),
-            )
-            .unwrap(),
-        );
+        let gateway = Arc::new(unified_vms_gateway::Gateway::new(
+            app.isolated_session(),
+            false,
+            dir.path(),
+            &vms_security::MemorySecretStore::default(),
+        ));
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let server_worker = thread::spawn(move || {

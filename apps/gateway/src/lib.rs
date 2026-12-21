@@ -30,7 +30,7 @@ pub struct Gateway {
     streams: streams::Pool,
     exports: exports::Exports,
     alarm_workers: Arc<Mutex<usize>>,
-    push: push::Push,
+    push: Option<push::Push>,
     talk: talk::Manager,
     secure_cookies: bool,
 }
@@ -41,18 +41,25 @@ impl Gateway {
         secure_cookies: bool,
         data_dir: &Path,
         secrets: &dyn vms_security::SecretStore,
-    ) -> vms_domain::VmsResult<Self> {
-        Ok(Self {
+    ) -> Self {
+        let push = match push::Push::new(secrets) {
+            Ok(push) => Some(push),
+            Err(error) => {
+                tracing::warn!(error = %vms_security::redact_text(&error.to_string()), "Web Push is unavailable");
+                None
+            }
+        };
+        Self {
             app,
             sessions: auth::Sessions::default(),
             login_limit: auth::LoginLimit::default(),
             streams: streams::Pool::default(),
             exports: exports::Exports::new(data_dir.join("exports")),
             alarm_workers: Arc::default(),
-            push: push::Push::new(secrets)?,
+            push,
             talk: talk::Manager::default(),
             secure_cookies,
-        })
+        }
     }
 
     pub fn serve(self, server: Server) -> io::Result<()> {
