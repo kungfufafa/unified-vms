@@ -30,7 +30,13 @@ fn shutdown_signals_exit_cleanly_and_rejected_browser_dsn_is_not_logged() {
         let address = socket.local_addr().unwrap();
         drop(socket);
         let dir = std::env::temp_dir().join(format!("uvms-gateway-{}", uuid::Uuid::new_v4()));
-        let mut gateway = Command::new(env!("CARGO_BIN_EXE_unified-vms-gateway"))
+        let mut gateway = Command::new("sh")
+            .args([
+                "-c",
+                "trap '' HUP; exec \"$@\"",
+                "gateway",
+                env!("CARGO_BIN_EXE_unified-vms-gateway"),
+            ])
             .args([
                 "--listen",
                 &address.to_string(),
@@ -58,6 +64,12 @@ fn shutdown_signals_exit_cleanly_and_rejected_browser_dsn_is_not_logged() {
             }
             thread::sleep(Duration::from_millis(20));
         };
+        let hangup = Command::new("kill")
+            .args(["-HUP", &gateway.id().to_string()])
+            .status()
+            .unwrap();
+        thread::sleep(Duration::from_millis(400));
+        let ignored_hangup = hangup.success() && gateway.try_wait().unwrap().is_none();
         let signaled = Command::new("kill")
             .args([signal, &gateway.id().to_string()])
             .status()
@@ -74,7 +86,7 @@ fn shutdown_signals_exit_cleanly_and_rejected_browser_dsn_is_not_logged() {
         let _ = std::fs::remove_dir_all(dir);
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(
-            ready && signaled.success() && output.status.success(),
+            ready && ignored_hangup && signaled.success() && output.status.success(),
             "{signal}: {stderr}"
         );
         assert!(stderr.contains("SENTRY_BROWSER_DSN rejected"), "{stderr}");

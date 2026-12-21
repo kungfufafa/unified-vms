@@ -7,7 +7,7 @@ use std::{
     io::Cursor,
     path::{Path, PathBuf},
     sync::Arc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::AtomicBool,
 };
 use tracing_subscriber::prelude::*;
 use unified_vms_gateway::Gateway;
@@ -55,8 +55,7 @@ fn main() -> Result<(), StartupError> {
     };
     secure_cookies |= tls.is_some();
     let stopping = Arc::new(AtomicBool::new(false));
-    let signal = stopping.clone();
-    ctrlc::set_handler(move || signal.store(true, Ordering::Release))?;
+    install_shutdown_handlers(&stopping)?;
     let diagnostics = vms_diagnostics::Journal::default();
     tracing_subscriber::registry()
         .with(
@@ -85,6 +84,21 @@ fn main() -> Result<(), StartupError> {
     )
     .serve_until(server, &stopping)?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn install_shutdown_handlers(stopping: &Arc<AtomicBool>) -> std::io::Result<()> {
+    use signal_hook::consts::signal::{SIGINT, SIGTERM};
+
+    signal_hook::flag::register(SIGINT, stopping.clone())?;
+    signal_hook::flag::register(SIGTERM, stopping.clone())?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn install_shutdown_handlers(stopping: &Arc<AtomicBool>) -> Result<(), ctrlc::Error> {
+    let stopping = stopping.clone();
+    ctrlc::set_handler(move || stopping.store(true, std::sync::atomic::Ordering::Release))
 }
 
 fn path_arg(
