@@ -217,6 +217,7 @@ impl FormValues {
 enum Certificate {
     Offered(String),
     Pinned(String),
+    SystemTrusted,
     Changed { pinned: String, presented: String },
 }
 
@@ -2759,6 +2760,8 @@ impl Root {
                 .child(reset().when(!busy, |b| {
                     b.on_click(cx.listener(|root, _, _, cx| root.change_certificate_pin(true, cx)))
                 })),
+            Some(Certificate::SystemTrusted) => panel
+                .child(hint("This HTTPS certificate is trusted by the system. No pin is needed.")),
             Some(Certificate::Changed { pinned, presented }) => panel
                 .child(notice(NoticeKind::Warn, "The device's HTTPS certificate changed", "Verify the change on the device before resetting the saved pin."))
                 .child(hint(format!("Pinned SHA-256: {pinned}")))
@@ -2819,7 +2822,8 @@ impl Root {
                 }
                 w.certificate_check = None;
                 match result {
-                    Ok(pin) => w.certificate = Some(Certificate::Pinned(pin)),
+                    Ok(Some(pin)) => w.certificate = Some(Certificate::Pinned(pin)),
+                    Ok(None) => w.certificate = Some(Certificate::SystemTrusted),
                     Err(VmsError::CertificateUntrusted { fingerprint }) => {
                         w.certificate = Some(Certificate::Offered(fingerprint))
                     }

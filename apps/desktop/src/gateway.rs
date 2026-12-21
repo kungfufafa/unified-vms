@@ -348,10 +348,10 @@ impl Gateway {
         &self,
         draft: &Device,
         existing: Option<&DeviceId>,
-    ) -> VmsResult<String> {
+    ) -> VmsResult<Option<String>> {
         #[derive(Deserialize)]
         struct Certificate {
-            fingerprint: String,
+            fingerprint: Option<String>,
             trusted: bool,
         }
         let response: Certificate = self.parity(
@@ -364,7 +364,9 @@ impl Gateway {
             Ok(response.fingerprint)
         } else {
             Err(VmsError::CertificateUntrusted {
-                fingerprint: response.fingerprint,
+                fingerprint: response.fingerprint.ok_or_else(|| {
+                    VmsError::Protocol("Gateway did not return the HTTPS fingerprint".into())
+                })?,
             })
         }
     }

@@ -15,23 +15,30 @@ use ureq::unversioned::transport::{
 use vms_domain::{VmsError, VmsResult};
 
 pub(crate) type PinLookup = Arc<dyn Fn(&str, u16) -> VmsResult<Option<String>> + Send + Sync>;
+pub(crate) type CertificateObservation = Arc<Mutex<Option<(String, bool)>>>;
 
 pub fn pin_endpoint(host: &str, port: u16) -> (String, u16) {
     (host.trim_matches(['[', ']']).to_ascii_lowercase(), port)
 }
 
-pub(crate) fn agent(config: ureq::config::Config, lookup: PinLookup, inspect: bool) -> ureq::Agent {
+pub(crate) fn agent(
+    config: ureq::config::Config,
+    lookup: PinLookup,
+    observation: Option<CertificateObservation>,
+) -> ureq::Agent {
     ureq::Agent::with_parts(
         config,
-        ().chain(TcpConnector::default())
-            .chain(PinConnector { lookup, inspect }),
+        ().chain(TcpConnector::default()).chain(PinConnector {
+            lookup,
+            observation,
+        }),
         DefaultResolver::default(),
     )
 }
 
 struct PinConnector {
     lookup: PinLookup,
-    inspect: bool,
+    observation: Option<CertificateObservation>,
 }
 
 impl fmt::Debug for PinConnector {
@@ -63,7 +70,7 @@ impl<T: Transport> Connector<T> for PinConnector {
         let server =
             ServerName::try_from(host).map_err(|_| ureq::Error::Tls("invalid TLS server name"))?;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let platform = if !self.inspect && expected.is_none() {
+        let platform = if expected.is_none() {
             rustls_platform_verifier::Verifier::new(provider.clone())
                 .ok()
                 .map(|verifier| Arc::new(verifier) as Arc<dyn ServerCertVerifier>)
@@ -73,6 +80,7 @@ impl<T: Transport> Connector<T> for PinConnector {
         let verifier = Arc::new(PinVerifier {
             expected,
             platform,
+            observation: self.observation.clone(),
             provider: provider.clone(),
             failure: Mutex::new(None),
         });
@@ -120,6 +128,7 @@ fn verify_leaf(expected: Option<&str>, der: &[u8]) -> VmsResult<()> {
 struct PinVerifier {
     expected: Option<String>,
     platform: Option<Arc<dyn ServerCertVerifier>>,
+    observation: Option<CertificateObservation>,
     provider: Arc<CryptoProvider>,
     failure: Mutex<Option<VmsError>>,
 }
@@ -133,10 +142,24 @@ impl ServerCertVerifier for PinVerifier {
         ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if self.expected.is_none()
-            && let Some(platform) = &self.platform
-            && let Ok(verified) = platform.verify_server_cert(leaf, intermediates, name, ocsp, now)
-        {
+        let verified = self
+            .platform
+            .as_ref()
+            .filter(|_| self.expected.is_none())
+            .and_then(|platform| {
+                platform
+                    .verify_server_cert(leaf, intermediates, name, ocsp, now)
+                    .ok()
+            });
+        if let Some(observation) = &self.observation {
+            if let Ok(mut observation) = observation.lock() {
+                *observation = Some((hex::encode(Sha256::digest(leaf)), verified.is_some()));
+            }
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        if let Some(verified) = verified {
             return Ok(verified);
         }
         match verify_leaf(self.expected.as_deref(), leaf.as_ref()) {
@@ -245,6 +268,7 @@ mod tests {
         let mut verifier = PinVerifier {
             expected: None,
             platform: Some(platform),
+            observation: None,
             provider,
             failure: Mutex::new(None),
         };
@@ -254,6 +278,18 @@ mod tests {
                 .verify_server_cert(leaf, &[], &name, &[], UnixTime::now())
                 .is_ok()
         );
+        let observation = CertificateObservation::default();
+        verifier.observation = Some(observation.clone());
+        assert!(
+            verifier
+                .verify_server_cert(leaf, &[], &name, &[], UnixTime::now())
+                .is_err()
+        );
+        assert_eq!(
+            *observation.lock().unwrap(),
+            Some((hex::encode(Sha256::digest(leaf)), true))
+        );
+        verifier.observation = None;
         verifier.expected = Some("0".repeat(64));
         assert!(
             verifier
@@ -341,7 +377,10 @@ mod tests {
             http.get(&url, None),
             Err(VmsError::CertificateMismatch { .. })
         ));
-        assert_eq!(http.inspect_certificate(&url).unwrap(), fingerprint);
+        assert_eq!(
+            http.inspect_certificate(&url).unwrap(),
+            (fingerprint, false)
+        );
         assert_eq!(server.join().unwrap(), 1);
     }
 }

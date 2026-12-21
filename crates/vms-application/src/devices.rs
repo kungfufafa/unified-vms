@@ -96,16 +96,17 @@ impl AppService {
         &self,
         draft: &Device,
         existing: Option<&DeviceId>,
-    ) -> VmsResult<String> {
+    ) -> VmsResult<Option<String>> {
         let pin = self.device_certificate(draft, existing)?;
         let ctx = DeviceContext::new(draft, None, &self.http);
-        let presented = self.http.inspect_certificate(&ctx.base_url())?;
+        let (presented, platform_trusted) = self.http.inspect_certificate(&ctx.base_url())?;
         match pin {
             Some(expected) if expected != presented => Err(VmsError::CertificateMismatch {
                 expected,
                 presented,
             }),
-            Some(_) => Ok(presented),
+            Some(_) => Ok(Some(presented)),
+            None if platform_trusted => Ok(None),
             None => Err(VmsError::CertificateUntrusted {
                 fingerprint: presented,
             }),
@@ -126,6 +127,19 @@ impl AppService {
         {
             return Err(VmsError::Validation(
                 "Invalid SHA-256 certificate fingerprint".into(),
+            ));
+        }
+        let ctx = DeviceContext::new(draft, None, &self.http);
+        let (presented, platform_trusted) = self.http.inspect_certificate(&ctx.base_url())?;
+        if presented != fingerprint {
+            return Err(VmsError::CertificateMismatch {
+                expected: fingerprint.to_owned(),
+                presented,
+            });
+        }
+        if platform_trusted {
+            return Err(VmsError::Validation(
+                "This HTTPS certificate is already trusted by the system".into(),
             ));
         }
         let result = self

@@ -402,7 +402,7 @@ impl Backend {
         &self,
         draft: &Device,
         existing: Option<&DeviceId>,
-    ) -> VmsResult<String> {
+    ) -> VmsResult<Option<String>> {
         match self {
             Self::Local(app) => app.inspect_device_certificate(draft, existing),
             Self::Remote(gateway) => gateway.inspect_device_certificate(draft, existing),

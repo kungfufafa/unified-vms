@@ -323,10 +323,11 @@ impl Gateway {
                     CertificateOperation::Inspect => match app
                         .inspect_device_certificate(&input.device, existing)
                     {
-                        Ok(fingerprint) => Ok(json_response(
+                        Ok(Some(fingerprint)) => Ok(json_response(
                             200,
                             json!({ "fingerprint": fingerprint, "trusted": true }),
                         )),
+                        Ok(None) => Ok(json_response(200, json!({ "trusted": true }))),
                         Err(VmsError::CertificateUntrusted { fingerprint }) => Ok(json_response(
                             200,
                             json!({ "fingerprint": fingerprint, "trusted": false }),

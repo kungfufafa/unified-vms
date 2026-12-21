@@ -71,7 +71,7 @@ impl HttpClient {
     ) -> Self {
         let lookup: crate::pins::PinLookup = std::sync::Arc::new(lookup);
         let config = device_config(self.timeout, None, true);
-        self.pinned_agent = Some(crate::pins::agent(config, lookup.clone(), false));
+        self.pinned_agent = Some(crate::pins::agent(config, lookup.clone(), None));
         self.pins = Some(lookup);
         self
     }
@@ -90,22 +90,27 @@ impl HttpClient {
         self.timeout
     }
 
-    pub fn inspect_certificate(&self, url: &str) -> VmsResult<String> {
+    pub fn inspect_certificate(&self, url: &str) -> VmsResult<(String, bool)> {
         let target = Target::parse(url);
+        let observation = crate::pins::CertificateObservation::default();
         let agent = crate::pins::agent(
             device_config(self.timeout, None, true),
             std::sync::Arc::new(|_, _| Ok(None)),
-            true,
+            Some(observation.clone()),
         );
-        match agent.get(url).call() {
-            Err(error) => match transport_error(error, &target) {
-                VmsError::CertificateUntrusted { fingerprint } => Ok(fingerprint),
-                error => Err(error),
-            },
-            Ok(_) => Err(VmsError::Protocol(
-                "No HTTPS certificate was observed".into(),
-            )),
+        if !target.https {
+            return Err(VmsError::Validation(
+                "Certificate inspection requires HTTPS".into(),
+            ));
         }
+        let result = agent.get(url).call();
+        if let Some(certificate) = observation.lock().ok().and_then(|mut value| value.take()) {
+            return Ok(certificate);
+        }
+        Err(match result {
+            Err(error) => transport_error(error, &target),
+            Ok(_) => VmsError::Protocol("No HTTPS certificate was observed".into()),
+        })
     }
 
     pub(crate) fn soap(&self, url: &str, action: &str, body: &str) -> VmsResult<HttpResponse> {
@@ -218,7 +223,7 @@ impl HttpClient {
             target.https && self.pins.is_some(),
         );
         let agent = if let Some(pins) = self.pins.as_ref().filter(|_| target.https) {
-            crate::pins::agent(config, pins.clone(), false)
+            crate::pins::agent(config, pins.clone(), None)
         } else {
             config.into()
         };
