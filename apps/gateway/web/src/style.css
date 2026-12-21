@@ -300,7 +300,9 @@ dd { margin: 0; } dt { color: var(--muted); }
   .auth-topbar { padding: 0 16px; } .login { padding: 28px 24px; }
   .tile-title { padding: 4px; font-size: 10px; } .video-badges { top: 4px; left: 4px; right: 4px; gap: 4px; } .video-status, .transport-badge { padding: 1px 4px; font-size: 9px; }
   .wall-4 .tile-title, .wall-4 .video-badges { display: none; } .empty-tile span:not(.icon) { display: none; }
-  .focus-stage { height: 50dvh; min-height: 240px; }
+  .focus-stage { height: auto; min-height: 0; }
+  .focus-stage .playback-shell { flex: none; }
+  .focus-stage .focus-video { flex: none; height: 45dvh; min-height: 200px; }
   .video-toolbar, .playback-controls { justify-content: flex-start; padding: 8px; }
   .video-toolbar button, .playback-controls button, .quick-ranges button, .export-actions button, .export-actions .button { min-height: 36px; }
   .camera-tools { padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); }
