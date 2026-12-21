@@ -3,7 +3,7 @@
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use vms_application::{SecretString, Session};
-use vms_domain::{Action, Role, User, VmsError, VmsResult};
+use vms_domain::{Role, User, VmsError, VmsResult};
 
 use crate::dialog::Confirm;
 use crate::problem_text::{message, sentence};

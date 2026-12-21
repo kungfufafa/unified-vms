@@ -148,20 +148,6 @@ pub fn csv_escape(value: &str) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::csv_escape;
-
-    #[test]
-    fn audit_csv_neutralizes_spreadsheet_formulas() {
-        for value in ["=1+1", "+1", "-1", "@SUM(A1)", "\t=1"] {
-            assert_eq!(csv_escape(value), format!("'{value}"));
-        }
-        assert_eq!(csv_escape("\r=1"), "\"'\r=1\"");
-        assert_eq!(csv_escape("=SUM(1,2)"), "\"'=SUM(1,2)\"");
-    }
-}
-
 pub fn format_audit_csv(rows: &[&AuditEvent]) -> String {
     let mut out = String::from("seq,timestamp_utc,username,action,target,outcome,detail,hash\n");
     for e in rows {
@@ -335,5 +321,19 @@ impl Database {
             n += 1;
         }
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::csv_escape;
+
+    #[test]
+    fn audit_csv_neutralizes_spreadsheet_formulas() {
+        for value in ["=1+1", "+1", "-1", "@SUM(A1)", "\t=1"] {
+            assert_eq!(csv_escape(value), format!("'{value}"));
+        }
+        assert_eq!(csv_escape("\r=1"), "\"'\r=1\"");
+        assert_eq!(csv_escape("=SUM(1,2)"), "\"'=SUM(1,2)\"");
     }
 }
