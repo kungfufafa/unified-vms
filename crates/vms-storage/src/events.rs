@@ -86,7 +86,7 @@ impl Database {
                         stamp(at - chrono::Duration::seconds(60)),
                         device.site_id.as_str()
                     ],
-                |row| row.get::<_, i64>(0),
+                    |row| row.get(0),
                 )
                 .optional()
                 .map_err(db_err)?;
@@ -149,7 +149,7 @@ impl Database {
                 ":global": user.role.implicit_global(),
                 ":user": user.id.as_str(),
             },
-            |row| row.get(0),
+            |row| row.get::<_, i64>(0),
         ).map_err(db_err)?;
         let mut query = self
             .conn()
