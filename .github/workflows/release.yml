@@ -149,7 +149,11 @@ jobs:
         run: |
           $url = "https://gstreamer.freedesktop.org/data/pkg/windows/$env:GST_VERSION/msvc/gstreamer-1.0-msvc-x86_64-$env:GST_VERSION.exe"
           $exe = Join-Path $env:RUNNER_TEMP 'gstreamer.exe'
-          curl.exe -fsSL --http1.1 --retry 5 --retry-all-errors --retry-delay 5 $url -o $exe
+          for ($i = 1; $i -le 10; $i++) {
+            curl.exe -fsSL --http1.1 -C - $url -o $exe
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Seconds 10
+          }
           if ($LASTEXITCODE -ne 0) { throw "GStreamer download failed with curl exit $LASTEXITCODE" }
           if ((Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() -ne $env:GST_SHA256) { throw 'GStreamer installer checksum mismatch' }
           $p = Start-Process $exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TYPE=devel' -Wait -PassThru
@@ -181,7 +185,11 @@ jobs:
             name="gstreamer-1.0-$GST_VERSION-universal.pkg"
             [ "$kind" = devel ] && name="gstreamer-1.0-devel-$GST_VERSION-universal.pkg"
             sum_var="GST_MAC_$(echo $kind | tr a-z A-Z)_SHA256"
-            curl -fsSL --http1.1 --retry 5 --retry-all-errors --retry-delay 5 "$base/$name" -o "$RUNNER_TEMP/$kind.pkg"
+            for i in $(seq 1 10); do
+              curl -fsSL --http1.1 -C - "$base/$name" -o "$RUNNER_TEMP/$kind.pkg" && break
+              [ "$i" = 10 ] && exit 1
+              sleep 10
+            done
             echo "${!sum_var}  $RUNNER_TEMP/$kind.pkg" | shasum -a 256 -c -
             sudo installer -pkg "$RUNNER_TEMP/$kind.pkg" -target /
           done
