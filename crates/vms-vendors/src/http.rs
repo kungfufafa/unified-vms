@@ -71,7 +71,7 @@ impl HttpClient {
     ) -> Self {
         let lookup: crate::pins::PinLookup = std::sync::Arc::new(lookup);
         let config = device_config(self.timeout, None, true);
-        self.pinned_agent = Some(crate::pins::agent(config, lookup.clone()));
+        self.pinned_agent = Some(crate::pins::agent(config, lookup.clone(), false));
         self.pins = Some(lookup);
         self
     }
@@ -88,6 +88,21 @@ impl HttpClient {
     /// Time limit of one request; probes use it for their live video check too.
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    pub fn inspect_certificate(&self, url: &str) -> VmsResult<String> {
+        let target = Target::parse(url);
+        let agent = crate::pins::agent(
+            device_config(self.timeout, None, true),
+            std::sync::Arc::new(|_, _| Ok(None)),
+            true,
+        );
+        match agent.get(url).call() {
+            Err(error) => Err(transport_error(error, &target)),
+            Ok(_) => Err(VmsError::Protocol(
+                "No HTTPS certificate was observed".into(),
+            )),
+        }
     }
 
     pub(crate) fn soap(&self, url: &str, action: &str, body: &str) -> VmsResult<HttpResponse> {
@@ -200,7 +215,7 @@ impl HttpClient {
             target.https && self.pins.is_some(),
         );
         let agent = if let Some(pins) = self.pins.as_ref().filter(|_| target.https) {
-            crate::pins::agent(config, pins.clone())
+            crate::pins::agent(config, pins.clone(), false)
         } else {
             config.into()
         };

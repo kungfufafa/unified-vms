@@ -101,9 +101,7 @@ impl AppService {
             return Ok(pin);
         }
         let ctx = DeviceContext::new(draft, None, &self.http);
-        self.http.get(&ctx.base_url(), None)?;
-        self.device_certificate(draft, existing)?
-            .ok_or_else(|| VmsError::Protocol("No HTTPS certificate was observed".into()))
+        self.http.inspect_certificate(&ctx.base_url())
     }
 
     pub fn trust_device_certificate(

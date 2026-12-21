@@ -20,16 +20,19 @@ pub fn pin_endpoint(host: &str, port: u16) -> (String, u16) {
     (host.trim_matches(['[', ']']).to_ascii_lowercase(), port)
 }
 
-pub(crate) fn agent(config: ureq::config::Config, lookup: PinLookup) -> ureq::Agent {
+pub(crate) fn agent(config: ureq::config::Config, lookup: PinLookup, inspect: bool) -> ureq::Agent {
     ureq::Agent::with_parts(
         config,
         ().chain(TcpConnector::default())
-            .chain(PinConnector(lookup)),
+            .chain(PinConnector { lookup, inspect }),
         DefaultResolver::default(),
     )
 }
 
-struct PinConnector(PinLookup);
+struct PinConnector {
+    lookup: PinLookup,
+    inspect: bool,
+}
 
 impl fmt::Debug for PinConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -56,12 +59,20 @@ impl<T: Transport> Connector<T> for PinConnector {
             .authority()
             .ok_or(ureq::Error::Tls("missing device authority"))?;
         let (host, port) = pin_endpoint(authority.host(), authority.port_u16().unwrap_or(443));
-        let expected = (self.0)(&host, port).map_err(|e| ureq::Error::Other(Box::new(e)))?;
+        let expected = (self.lookup)(&host, port).map_err(|e| ureq::Error::Other(Box::new(e)))?;
         let server =
             ServerName::try_from(host).map_err(|_| ureq::Error::Tls("invalid TLS server name"))?;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let platform = if !self.inspect && expected.is_none() {
+            rustls_platform_verifier::Verifier::new(provider.clone())
+                .ok()
+                .map(|verifier| Arc::new(verifier) as Arc<dyn ServerCertVerifier>)
+        } else {
+            None
+        };
         let verifier = Arc::new(PinVerifier {
             expected,
+            platform,
             provider: provider.clone(),
             failure: Mutex::new(None),
         });
@@ -108,6 +119,7 @@ fn verify_leaf(expected: Option<&str>, der: &[u8]) -> VmsResult<()> {
 #[derive(Debug)]
 struct PinVerifier {
     expected: Option<String>,
+    platform: Option<Arc<dyn ServerCertVerifier>>,
     provider: Arc<CryptoProvider>,
     failure: Mutex<Option<VmsError>>,
 }
@@ -116,11 +128,17 @@ impl ServerCertVerifier for PinVerifier {
     fn verify_server_cert(
         &self,
         leaf: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _name: &ServerName<'_>,
-        _ocsp: &[u8],
-        _now: UnixTime,
+        intermediates: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        if self.expected.is_none()
+            && let Some(platform) = &self.platform
+            && let Ok(verified) = platform.verify_server_cert(leaf, intermediates, name, ocsp, now)
+        {
+            return Ok(verified);
+        }
         match verify_leaf(self.expected.as_deref(), leaf.as_ref()) {
             Ok(()) => Ok(ServerCertVerified::assertion()),
             Err(error) => {
@@ -210,6 +228,43 @@ impl Transport for TlsTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trusted_chain_needs_no_pin_but_cannot_override_an_existing_pin() {
+        let fixture = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let leaf = fixture.cert.der();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(leaf.clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let platform = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let mut verifier = PinVerifier {
+            expected: None,
+            platform: Some(platform),
+            provider,
+            failure: Mutex::new(None),
+        };
+        let name = ServerName::try_from("localhost").unwrap();
+        assert!(
+            verifier
+                .verify_server_cert(leaf, &[], &name, &[], UnixTime::now())
+                .is_ok()
+        );
+        verifier.expected = Some("0".repeat(64));
+        assert!(
+            verifier
+                .verify_server_cert(leaf, &[], &name, &[], UnixTime::now())
+                .is_err()
+        );
+        assert!(matches!(
+            *verifier.failure.lock().unwrap(),
+            Some(VmsError::CertificateMismatch { .. })
+        ));
+    }
 
     #[test]
     fn verifies_exact_sha256_leaf_pin() {
