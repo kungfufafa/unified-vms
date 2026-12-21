@@ -83,9 +83,9 @@ fn address_key(device: &Device) -> AddressKey {
 
 /// A local channel, as matching needs it.
 struct LocalChannel {
-    device: DeviceId,
     index: u32,
     name: String,
+    onvif_source_token: Option<String>,
 }
 
 /// A local layout, as matching needs it.
@@ -107,6 +107,7 @@ struct Local {
     channels: HashMap<ChannelId, LocalChannel>,
     /// Channel id by device and channel number.
     channel_numbers: HashMap<(DeviceId, u32), ChannelId>,
+    channel_sources: HashMap<(DeviceId, String), ChannelId>,
     users: HashSet<UserId>,
     /// Account ids by username in ASCII lowercase, as SQLite's NOCASE compares them.
     usernames: HashMap<String, UserId>,
@@ -135,7 +136,7 @@ impl Database {
         planner.sites();
         planner.areas();
         planner.devices();
-        planner.channels();
+        planner.channels()?;
         planner.capabilities();
         planner.users();
         planner.groups();
@@ -168,12 +169,16 @@ impl Database {
         }
         let mut channels = HashMap::new();
         let mut channel_numbers = HashMap::new();
+        let mut channel_sources = HashMap::new();
         for c in self.all_channels()? {
             channel_numbers.insert((c.device_id.clone(), c.index), c.id.clone());
+            if let Some(token) = &c.onvif_source_token {
+                channel_sources.insert((c.device_id.clone(), token.clone()), c.id.clone());
+            }
             let local = LocalChannel {
-                device: c.device_id,
                 index: c.index,
                 name: c.name,
+                onvif_source_token: c.onvif_source_token,
             };
             channels.insert(c.id, local);
         }
@@ -214,6 +219,7 @@ impl Database {
             addresses,
             channels,
             channel_numbers,
+            channel_sources,
             users,
             usernames,
             groups,
@@ -763,18 +769,60 @@ impl Planner<'_, '_> {
         }
     }
 
-    /// Channels match by id only when device and channel number match too; otherwise the
-    /// local channel with that device and number is updated, and a file id that belongs to
-    /// another camera here gets a new id.
-    fn channels(&mut self) {
+    /// Channels with a source token match by device and token, not by channel number.
+    /// Other channels match by number. A file id that belongs to another camera gets a new id.
+    fn channels(&mut self) -> VmsResult<()> {
         let input = self.input;
         let in_file: HashSet<&ChannelId> = input.channels.iter().map(|c| &c.id).collect();
         let mut mint = Mint::new(self.earlier.map(|p| p.channels.as_slice()));
         let mut numbers: HashSet<(DeviceId, u32)> = HashSet::new();
+        let mut sources = HashSet::new();
         for file in &input.channels {
             let device = self.plan.ids.devices.get(&file.device_id).cloned();
+            let mut index = file.index;
+            let create = |mint: &mut Mint<ChannelId>| Decision::Create {
+                id: if self.local.channels.contains_key(&file.id) {
+                    mint.id(
+                        &file.id,
+                        |id| self.local.channels.contains_key(id) || in_file.contains(id),
+                        ChannelId::new,
+                    )
+                } else {
+                    file.id.clone()
+                },
+            };
+            let token = file.onvif_source_token.as_ref();
             let decision = match &device {
                 None => skip(SkipReason::MissingReference),
+                Some(device) if let Some(token) = token => {
+                    let key = (device.clone(), token.clone());
+                    if !sources.insert(key.clone()) {
+                        skip(SkipReason::Duplicate)
+                    } else if let Some(id) = self.local.channel_sources.get(&key) {
+                        index = self.local.channels[id].index;
+                        Decision::Update {
+                            local_id: id.clone(),
+                            change: (),
+                        }
+                    } else {
+                        let free = |index| {
+                            let key = (device.clone(), index);
+                            !self.local.channel_numbers.contains_key(&key)
+                                && !numbers.contains(&key)
+                        };
+                        if !free(index) {
+                            index = (1..=MAX_CHANNEL_INDEX)
+                                .find(|&index| free(index))
+                                .ok_or_else(|| {
+                                    VmsError::Validation(
+                                        "No free channel indexes for ONVIF sources".into(),
+                                    )
+                                })?;
+                        }
+                        numbers.insert((device.clone(), index));
+                        create(&mut mint)
+                    }
+                }
                 Some(device) if !numbers.insert((device.clone(), file.index)) => {
                     skip(SkipReason::Duplicate)
                 }
@@ -783,27 +831,17 @@ impl Planner<'_, '_> {
                         .local
                         .channel_numbers
                         .get(&(device.clone(), file.index));
-                    match (self.local.channels.get(&file.id), same_number) {
-                        (Some(here), _) if here.device == *device && here.index == file.index => {
-                            Decision::Update {
-                                local_id: file.id.clone(),
-                                change: (),
-                            }
+                    match same_number {
+                        Some(local_id)
+                            if self.local.channels[local_id].onvif_source_token.is_some() =>
+                        {
+                            skip(SkipReason::Duplicate)
                         }
-                        (_, Some(local_id)) => Decision::Update {
+                        Some(local_id) => Decision::Update {
                             local_id: local_id.clone(),
                             change: (),
                         },
-                        (Some(_), None) => Decision::Create {
-                            id: mint.id(
-                                &file.id,
-                                |id| self.local.channels.contains_key(id) || in_file.contains(id),
-                                ChannelId::new,
-                            ),
-                        },
-                        (None, None) => Decision::Create {
-                            id: file.id.clone(),
-                        },
+                        None => create(&mut mint),
                     }
                 }
             };
@@ -823,13 +861,14 @@ impl Planner<'_, '_> {
                         // Saving the camera checks its name again, and a name kept from
                         // before today's name rules would fail there.
                         .filter(|name| validate_name(name).is_ok())
-                        .unwrap_or_else(|| camera_name(file.index)),
-                    _ => camera_name(file.index),
+                        .unwrap_or_else(|| camera_name(index)),
+                    _ => camera_name(index),
                 };
                 self.plan.ids.channels.insert(file.id.clone(), id.clone());
                 self.work.channels.push(Channel {
                     id,
                     device_id: device,
+                    index,
                     name,
                     area_id,
                     ..file.clone()
@@ -841,6 +880,7 @@ impl Planner<'_, '_> {
                 decision,
             });
         }
+        Ok(())
     }
 
     /// Every device the import creates or updates gets exactly the file's records for it.

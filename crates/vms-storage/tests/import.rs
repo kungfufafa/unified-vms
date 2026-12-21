@@ -103,6 +103,47 @@ fn import(db: &Database, input: &ImportInput) -> (ImportPlan, ImportStats) {
     (plan, stats)
 }
 
+#[test]
+fn onvif_import_matches_source_tokens_before_local_channel_numbers() {
+    let db = Database::open_in_memory().unwrap();
+    let site = site("Office");
+    let device = Device::new(site.id.clone(), "ONVIF", Vendor::Onvif, "192.0.2.1");
+    db.upsert_site(&site).unwrap();
+    db.upsert_device(&device).unwrap();
+    let mut front = channel(&device, 2, "Front");
+    front.onvif_source_token = Some("front".into());
+    let mut back = channel(&device, 1, "Back");
+    back.onvif_source_token = Some("back".into());
+    db.upsert_channel(&front).unwrap();
+    db.upsert_channel(&back).unwrap();
+
+    let mut exported = channel(&device, 1, "Main entrance");
+    exported.onvif_source_token = front.onvif_source_token.clone();
+    let mut yard = channel(&device, 2, "Yard");
+    yard.onvif_source_token = Some("yard".into());
+    let mut layout = SavedLayout::new("Entrance", Some(site.id.clone()), GridSize::One).unwrap();
+    layout.set_slot(0, Some(exported.id.clone())).unwrap();
+    let (plan, _) = import(
+        &db,
+        &ImportInput {
+            sites: vec![site],
+            devices: vec![device.clone()],
+            channels: vec![exported.clone(), yard.clone()],
+            layouts: vec![layout.clone()],
+            ..ImportInput::default()
+        },
+    );
+    assert_eq!(plan.ids.channels[&exported.id], front.id);
+    front.name = exported.name;
+    front.sort_order = exported.sort_order;
+    yard.index = 3;
+    assert_eq!(
+        db.channels(&device.id).unwrap(),
+        [back, front.clone(), yard]
+    );
+    assert_eq!(db.layout(&layout.id).unwrap().slots(), &[Some(front.id)]);
+}
+
 /// A setup with a bit of everything: two sites with nested areas, devices with a saved
 /// password and probe results, cameras with overrides, capabilities, accounts with grants,
 /// groups, shared and personal layouts, and a "Last view".
