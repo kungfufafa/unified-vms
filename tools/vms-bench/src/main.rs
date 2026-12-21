@@ -169,32 +169,25 @@ impl Config {
 
 fn validate_json_path(path: &Path) -> Result<()> {
     let check = || -> Result<()> {
-        if !path.file_name().is_some_and(|name| {
-            path.as_os_str()
-                .as_encoded_bytes()
-                .ends_with(name.as_encoded_bytes())
-        }) {
-            bail!("expected a file path");
-        }
-        match fs::metadata(path) {
-            Ok(metadata) => {
-                if !metadata.is_file() {
-                    bail!("not a regular file");
-                }
-                OpenOptions::new().write(true).open(path)?;
+        let mut destination = path.to_path_buf();
+        loop {
+            match OpenOptions::new().write(true).open(&destination) {
+                Ok(_) => return Ok(()),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                if fs::symlink_metadata(path).is_ok() {
-                    bail!("symlink target does not exist");
-                }
-                let parent = path
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                tempfile::NamedTempFile::new_in(parent)?.close()?;
+            match fs::read_link(&destination) {
+                Ok(target) => destination = destination.with_file_name(target),
+                Err(error) if error.kind() == ErrorKind::NotFound => break,
+                Err(error) => return Err(error.into()),
             }
-            Err(error) => return Err(error.into()),
         }
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&destination)?;
+        drop(file);
+        fs::remove_file(destination)?;
         Ok(())
     };
     check().with_context(|| format!("invalid --json path '{}'", path.display()))
@@ -283,5 +276,37 @@ mod tests {
         assert!(validate_json_path(&dir.path().join("missing/report.json")).is_err());
         assert!(validate_json_path(&dir.path().join("report.json/nested.json")).is_err());
         assert!(validate_json_path(&dir.path().join("nonexistent/")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_preflight_accepts_dev_null() {
+        validate_json_path(Path::new("/dev/null")).expect("writable device");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_preflight_follows_symlinks_without_leaving_a_new_report() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("temporary output directory");
+        let link = dir.path().join("report-link.json");
+        let intermediate = dir.path().join("next-link.json");
+        let target = dir.path().join("report.json");
+        symlink("next-link.json", &link).expect("relative symlink");
+        symlink(&target, &intermediate).expect("absolute symlink");
+        validate_json_path(&link).expect("dangling links to a writable target");
+        assert!(!target.exists());
+        assert_eq!(
+            fs::read_link(&link).expect("first symlink"),
+            Path::new("next-link.json")
+        );
+        assert_eq!(
+            fs::read_link(&intermediate).expect("second symlink"),
+            target
+        );
+        fs::write(&link, b"previous result").expect("write via symlink");
+        validate_json_path(&link).expect("symlinks to an existing report");
+        assert_eq!(fs::read(&target).expect("read report"), b"previous result");
     }
 }
