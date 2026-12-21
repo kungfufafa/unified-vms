@@ -2,7 +2,9 @@ mod pipeline;
 mod stats;
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -16,8 +18,9 @@ const HELP: &str = "Offline concurrent GStreamer decode benchmark
 Usage: vms-bench [OPTIONS]
 
   --decoder MODE       auto | vaapi | d3d11 | vt | software [auto]
+  --no-fallback        Require hardware decoding on every tile
   --tiles N            Concurrent tiles, 1–256 [16]
-  --resolution WxH     Even dimensions, up to 3840x2160 [640x360]
+  --resolution WxH     Even dimensions, 16x16 to 3840x2160 [640x360]
   --codec CODEC        h264 | h265 [h264]
   --fps N              Target frames per second, 1–60 [15]
   --warmup SECONDS     Warmup per phase, 0–300 [3]
@@ -33,6 +36,7 @@ Usage: vms-bench [OPTIONS]
 #[derive(Serialize)]
 struct Config {
     decoder: Mode,
+    no_fallback: bool,
     tiles: usize,
     width: u32,
     height: u32,
@@ -50,6 +54,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             decoder: Mode::Auto,
+            no_fallback: false,
             tiles: 16,
             width: 640,
             height: 360,
@@ -86,6 +91,10 @@ impl Config {
             if matches!(key, "-h" | "--help") {
                 return Ok(None);
             }
+            if key == "--no-fallback" {
+                cfg.no_fallback = true;
+                continue;
+            }
             if !key.starts_with("--") {
                 bail!("unexpected argument: {key} (see --help)");
             }
@@ -93,6 +102,9 @@ impl Config {
                 .next()
                 .with_context(|| format!("missing value for {key}"))?;
             if key == "--json" {
+                if value.as_encoded_bytes().starts_with(b"-") {
+                    bail!("missing value for --json");
+                }
                 cfg.json = value.into();
                 continue;
             }
@@ -135,6 +147,9 @@ impl Config {
                 _ => bail!("unknown option: {key} (see --help)"),
             }
         }
+        if cfg.no_fallback && cfg.decoder == Mode::Software {
+            bail!("--no-fallback cannot be used with --decoder software");
+        }
         if !(1..=256).contains(&cfg.tiles) || !(1..=60).contains(&cfg.fps) {
             bail!("expected 1–256 tiles and 1–60 fps");
         }
@@ -152,12 +167,47 @@ impl Config {
     }
 }
 
+fn validate_json_path(path: &Path) -> Result<()> {
+    let check = || -> Result<()> {
+        if !path.file_name().is_some_and(|name| {
+            path.as_os_str()
+                .as_encoded_bytes()
+                .ends_with(name.as_encoded_bytes())
+        }) {
+            bail!("expected a file path");
+        }
+        match fs::metadata(path) {
+            Ok(metadata) => {
+                if !metadata.is_file() {
+                    bail!("not a regular file");
+                }
+                OpenOptions::new().write(true).open(path)?;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if fs::symlink_metadata(path).is_ok() {
+                    bail!("symlink target does not exist");
+                }
+                let parent = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                tempfile::NamedTempFile::new_in(parent)?.close()?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    };
+    check().with_context(|| format!("invalid --json path '{}'", path.display()))
+}
+
 fn run() -> Result<bool> {
     let Some(config) = Config::parse(std::env::args_os().skip(1))? else {
         println!("{HELP}");
         return Ok(true);
     };
     gstreamer::init().context("initializing GStreamer")?;
+    pipeline::validate_sink(&config)?;
+    validate_json_path(&config.json)?;
     let clip = Clip::generate(&config)?;
     let warmup = Duration::from_secs(config.warmup_seconds);
     let duration = Duration::from_secs(config.duration_seconds);
@@ -186,5 +236,52 @@ fn main() -> ExitCode {
             eprintln!("vms-bench: {error:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_fallback_is_a_hardware_only_switch() {
+        let parse = |args: &[&str]| Config::parse(args.iter().map(OsString::from));
+        assert!(!parse(&[]).expect("defaults").expect("config").no_fallback);
+        let config = parse(&["--no-fallback", "--decoder", "vaapi"])
+            .expect("valid hardware gate")
+            .expect("config");
+        assert!(config.no_fallback);
+        assert_eq!(config.decoder, Mode::Vaapi);
+        assert!(parse(&["--decoder", "software", "--no-fallback"]).is_err());
+    }
+
+    #[test]
+    fn json_does_not_consume_a_following_option() {
+        for flag in ["--help", "-h", "--tiles"] {
+            let result = Config::parse(["--json", flag].into_iter().map(OsString::from));
+            assert_eq!(
+                result.err().expect("missing JSON path").to_string(),
+                "missing value for --json"
+            );
+        }
+        let config = Config::parse(["--json", "./-report.json"].into_iter().map(OsString::from))
+            .expect("valid relative path")
+            .expect("config");
+        assert_eq!(config.json, PathBuf::from("./-report.json"));
+    }
+
+    #[test]
+    fn json_preflight_checks_destination_without_truncating() {
+        let dir = tempfile::tempdir().expect("temporary output directory");
+        let report = dir.path().join("report.json");
+        validate_json_path(&report).expect("new report path");
+        assert!(!report.exists());
+        fs::write(&report, b"previous result").expect("write existing report");
+        validate_json_path(&report).expect("existing report path");
+        assert_eq!(fs::read(&report).expect("read report"), b"previous result");
+        assert!(validate_json_path(dir.path()).is_err());
+        assert!(validate_json_path(&dir.path().join("missing/report.json")).is_err());
+        assert!(validate_json_path(&dir.path().join("report.json/nested.json")).is_err());
+        assert!(validate_json_path(&dir.path().join("nonexistent/")).is_err());
     }
 }

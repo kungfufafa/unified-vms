@@ -13,6 +13,7 @@ gstreamer-app.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sysinfo.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

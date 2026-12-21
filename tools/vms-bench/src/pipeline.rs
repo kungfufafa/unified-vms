@@ -203,6 +203,40 @@ fn element(factory: &str) -> Result<gst::Element> {
         .with_context(|| format!("cannot create GStreamer element '{factory}'"))
 }
 
+fn decoded_caps(cfg: &Config) -> gst::Caps {
+    gst::Caps::builder("video/x-raw")
+        .field("format", "BGRA")
+        .field("width", cfg.width as i32)
+        .field("height", cfg.height as i32)
+        .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+        .build()
+}
+
+fn sink_pad(sink: &gst::Element) -> Result<gst::Pad> {
+    sink.static_pad("sink")
+        .context("benchmark sink must have a static 'sink' pad")
+}
+
+pub fn validate_sink(cfg: &Config) -> Result<()> {
+    let check = || -> Result<()> {
+        let sink = element(&cfg.sink)?;
+        if !sink
+            .factory()
+            .is_some_and(|factory| factory.has_type(gst::ElementFactoryType::SINK))
+        {
+            bail!("GStreamer element is not a sink");
+        }
+        if !sink_pad(&sink)?
+            .pad_template_caps()
+            .can_intersect(&decoded_caps(cfg))
+        {
+            bail!("benchmark sink must accept the decoded BGRA video");
+        }
+        Ok(())
+    };
+    check().with_context(|| format!("invalid --sink factory '{}'", cfg.sink))
+}
+
 struct Attempt {
     pipeline: Running,
     seen: Arc<AtomicBool>,
@@ -251,14 +285,8 @@ impl Attempt {
             let decode = element(factory)?;
             let convert = element("videoconvert")?;
             let scale = element("videoscale")?;
-            let caps = gst::Caps::builder("video/x-raw")
-                .field("format", "BGRA")
-                .field("width", cfg.width as i32)
-                .field("height", cfg.height as i32)
-                .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
-                .build();
             let filter = element("capsfilter")?;
-            filter.set_property("caps", caps);
+            filter.set_property("caps", decoded_caps(cfg));
             pipeline
                 .0
                 .add_many([&parser, &decode, &convert, &scale, &filter])?;
@@ -272,8 +300,7 @@ impl Attempt {
         let frames = frames.clone();
         let weak = pipeline.0.downgrade();
         let period_ns = 1_000_000_000 / u64::from(cfg.fps);
-        sink.static_pad("sink")
-            .context("benchmark sink must have a static 'sink' pad")?
+        sink_pad(&sink)?
             .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 seen_probe.store(true, Ordering::Relaxed);
                 if let Some(buffer) = info.buffer()
@@ -312,6 +339,7 @@ impl Attempt {
     }
 }
 
+#[derive(Clone)]
 struct DecoderPlan {
     candidates: Vec<Option<&'static str>>,
     fallback_reasons: Vec<String>,
@@ -339,6 +367,19 @@ impl DecoderPlan {
             fallback_reasons,
         }
     }
+
+    fn require_hardware(mut self, codec: Codec) -> Result<Self> {
+        self.candidates
+            .retain(|&decoder| decoder != Some(codec.software()));
+        if self.candidates.is_empty() {
+            let reason = self
+                .fallback_reasons
+                .first()
+                .map_or("no hardware backend selected", String::as_str);
+            bail!("--no-fallback requires a hardware decoder: {reason}");
+        }
+        Ok(self)
+    }
 }
 
 pub struct Tile {
@@ -351,18 +392,24 @@ pub struct Tile {
 
 impl Tile {
     pub fn start_all(cfg: &Config, clip: &Clip, baseline: bool) -> Result<Vec<Self>> {
+        let plan = if baseline {
+            DecoderPlan {
+                candidates: vec![None],
+                fallback_reasons: Vec::new(),
+            }
+        } else {
+            let plan = DecoderPlan::new(cfg.decoder, std::env::consts::OS, cfg.codec, |name| {
+                gst::ElementFactory::find(name).is_some()
+            });
+            if cfg.no_fallback {
+                plan.require_hardware(cfg.codec)?
+            } else {
+                plan
+            }
+        };
         let mut tiles = Vec::with_capacity(cfg.tiles);
         for i in 0..cfg.tiles {
-            let plan = if baseline {
-                DecoderPlan {
-                    candidates: vec![None],
-                    fallback_reasons: Vec::new(),
-                }
-            } else {
-                DecoderPlan::new(cfg.decoder, std::env::consts::OS, cfg.codec, |name| {
-                    gst::ElementFactory::find(name).is_some()
-                })
-            };
+            let plan = plan.clone();
             let mut tile = Self {
                 frames: Arc::new(Mutex::new(Frames::default())),
                 decoder: None,
@@ -440,6 +487,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preflight_checks_sink_factory_and_pad_caps() {
+        gst::init().expect("GStreamer");
+        let mut cfg = Config::default();
+        for sink in ["fakesink", "appsink"] {
+            cfg.sink = sink.into();
+            validate_sink(&cfg).expect("compatible sink");
+        }
+        for sink in [
+            "no-such-vms-bench-factory",
+            "videotestsrc",
+            "videoconvert",
+            "pulsesink",
+        ] {
+            cfg.sink = sink.into();
+            assert!(validate_sink(&cfg).is_err(), "{sink}");
+        }
+    }
+
+    #[test]
     fn auto_selects_platform_specific_hardware() {
         for (os, factory) in [
             ("linux", "vah264dec"),
@@ -470,6 +536,26 @@ mod tests {
         assert_eq!(plan.candidates.pop(), Some(Some("vah265dec")));
         assert_eq!(plan.candidates.pop(), Some(Some("vaapih265dec")));
         assert_eq!(plan.candidates.pop(), Some(Some("avdec_h265")));
+    }
+
+    #[test]
+    fn require_hardware_keeps_alternate_factories_but_never_software() {
+        let mut plan = DecoderPlan::new(Mode::Vaapi, "linux", Codec::H265, |_| true)
+            .require_hardware(Codec::H265)
+            .expect("available hardware factories");
+        assert_eq!(plan.candidates.pop(), Some(Some("vah265dec")));
+        assert_eq!(plan.candidates.pop(), Some(Some("vaapih265dec")));
+        assert!(plan.candidates.is_empty());
+        assert!(
+            DecoderPlan::new(Mode::Vaapi, "linux", Codec::H265, |_| false)
+                .require_hardware(Codec::H265)
+                .is_err()
+        );
+        assert!(
+            DecoderPlan::new(Mode::Auto, "unsupported", Codec::H265, |_| true)
+                .require_hardware(Codec::H265)
+                .is_err()
+        );
     }
 
     #[test]

@@ -39,10 +39,17 @@ cargo run --release -p vms-bench -- --decoder auto --tiles 16 --resolution 640x3
 cargo run --release -p vms-bench -- --decoder software --tiles 16 --resolution 640x360 --codec h264 --fps 15 --warmup 3 --duration 10 --json decode-software.json
 ```
 
-Swap `auto` for `vaapi`, `d3d11`, or `vt` for a GPU-specific comparison. The default
+Swap `auto` for `vaapi`, `d3d11`, or `vt` for a GPU-specific comparison. For a CI GPU gate,
+add `--no-fallback` to require hardware decoding on every tile. Alternate hardware factories
+can still be tried, but if any tile cannot start hardware decoding the run exits with status 1
+without writing a report. This flag cannot be combined with `--decoder software`.
+
+`--resolution` accepts even dimensions from `16x16` to `3840x2160`. The default
 `--sink fakesink` discards decoded frames; `--sink appsink` pulls/discards them through an
 application callback. Other compatible video sink factories with a static `sink` pad can be
-selected, but their work counts against the overhead estimate. Run
+selected, but their work counts against the overhead estimate. The sink factory and JSON
+destination are checked before the benchmark starts. To write to a filename beginning with a
+dash, use a path like `./-report.json`. Run
 `cargo run -p vms-bench -- --help` for the complete options.
 
 ## Read the report
