@@ -211,3 +211,50 @@ fn a_refused_password_fails_the_export_and_is_not_sent_again() {
     assert_eq!(credentialed.load(Ordering::SeqCst), 1);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
+
+/// The `mvhd` duration of an MP4, in seconds.
+fn mp4_duration_secs(bytes: &[u8]) -> f64 {
+    let at = bytes.windows(4).position(|w| w == b"mvhd").unwrap();
+    let body = &bytes[at + 4..];
+    let be32 = |range: std::ops::Range<usize>| u32::from_be_bytes(body[range].try_into().unwrap());
+    if body[0] == 1 {
+        let duration = u64::from_be_bytes(body[24..32].try_into().unwrap());
+        duration as f64 / f64::from(be32(20..24))
+    } else {
+        f64::from(be32(16..20)) / f64::from(be32(12..16))
+    }
+}
+
+#[test]
+fn export_duration_matches_the_requested_length() {
+    vms_media::init().unwrap();
+    let cfg = SimConfig {
+        port: 0,
+        cameras: 1,
+        width: 320,
+        height: 240,
+        ..SimConfig::default()
+    };
+    let server = SimServer::start(&cfg).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("clip.mp4");
+    let src = MediaSource::Rtsp {
+        uri: format!("rtsp://127.0.0.1:{}/ch1/main", server.port),
+        username: None,
+        password: None,
+        prefer_tcp: true,
+    };
+    export_clip(
+        &src,
+        &out,
+        Duration::from_secs(4),
+        &AtomicBool::new(false),
+        &meta(),
+    )
+    .unwrap();
+    let secs = mp4_duration_secs(&std::fs::read(&out).unwrap());
+    assert!(
+        (3.0..=4.2).contains(&secs),
+        "exported {secs:.2} s for a 4 s clip"
+    );
+}

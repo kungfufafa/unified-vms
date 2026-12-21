@@ -1239,8 +1239,7 @@ impl AppService {
                     exported_at_utc: Utc::now().to_rfc3339(),
                     application: concat!("unified-vms ", env!("CARGO_PKG_VERSION")).to_string(),
                 };
-                let max = range.duration().to_std().unwrap_or_default()
-                    + std::time::Duration::from_secs(10);
+                let max = range.duration().to_std().unwrap_or_default();
                 vms_recording::export_clip(&src, &out, max, cancel, &meta)
             });
         job.finished_at = Some(Utc::now());

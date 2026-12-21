@@ -522,7 +522,10 @@ impl Gateway {
                     }
                 }
                 ["", "api", "exports", filename] if method == Method::Get => {
-                    self.exports.download(app, filename)
+                    let inline = parameter(query, "inline") == Some("1");
+                    let range_header = auth::header(request, "Range").map(str::to_owned);
+                    self.exports
+                        .download(app, filename, inline, range_header.as_deref())
                 }
                 ["", "api", "sites", id] if method == Method::Put => {
                     let id = SiteId::parse(id)?;
@@ -614,7 +617,10 @@ impl Gateway {
                 ["", "api", "channels", id, operation] => {
                     let id = ChannelId::parse(id)?;
                     match (&method, *operation) {
-                        (Method::Get, "status" | "snapshot.jpg" | "stream.mjpeg") => {
+                        (
+                            Method::Get,
+                            "status" | "snapshot.jpg" | "stream.mjpeg" | "stream.mp4",
+                        ) => {
                             if !app.can_on_channel(&id, Action::ViewLive) {
                                 return Err(ApiError::new(
                                     403,
@@ -623,10 +629,16 @@ impl Gateway {
                             }
                             let quality = quality(query)?;
                             match *operation {
-                                "status" => {
-                                    Ok(json_response(200, self.streams.status(&id, quality)))
-                                }
+                                "status" => Ok(json_response(
+                                    200,
+                                    self.streams.status(
+                                        &id,
+                                        quality,
+                                        parameter(query, "transport") == Some("mjpeg"),
+                                    ),
+                                )),
                                 "snapshot.jpg" => self.streams.snapshot(app, id, quality),
+                                "stream.mp4" => self.streams.fmp4(session, id, quality),
                                 _ => self.streams.mjpeg(
                                     session,
                                     id,
@@ -641,6 +653,13 @@ impl Gateway {
                                 timestamp(query, "end")?,
                             )?;
                             Ok(json_response(200, app.search_recordings(&id, range)?))
+                        }
+                        (Method::Get, "playback.mp4") => {
+                            let range = TimeRange::new(
+                                timestamp(query, "start")?,
+                                timestamp(query, "end")?,
+                            )?;
+                            self.streams.playback_fmp4(session, id, range)
                         }
                         (Method::Get, "playback.mjpeg" | "preview.mjpeg") => {
                             let range = TimeRange::new(

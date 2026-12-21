@@ -39,7 +39,7 @@ pub(crate) fn asset(path: &str, telemetry: Option<&BrowserConfig>) -> Option<Res
     };
     let response = content(Response::from_string(data), mime);
     let mut policy = String::from(
-        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data: https://tile.openstreetmap.org; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data: https://tile.openstreetmap.org; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
     );
     if let ("/", Some(telemetry)) = (path, telemetry) {
         policy.push_str("; connect-src 'self' ");

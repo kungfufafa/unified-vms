@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, brands, message, type Brand, type Channel, type Device, type Permissions, type Quality, type Site, type User } from './api';
 import { DeviceForm, Management, Modal, SiteForm } from './Catalog';
-import { FocusVideo, Wall } from './Video';
+import { FocusVideo, PlaybackVideo, Wall } from './Video';
 import { CameraTools, ExportsPanel, type PlaybackRange } from './Parity';
 import { Alarms } from './Alarms';
+import type { TransportPreference } from './fmp4';
 import { BrandCard, Icon, nativeBrands, StatusBar, ThemeButton } from './Chrome';
 import { Users } from './Users';
 import { AuditTrail, Diagnostics, FindDevices, SetupImport } from './GatewayTools';
@@ -48,9 +49,10 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
   const [shared, setShared] = useState(false);
   const [layoutBusy, setLayoutBusy] = useState(false);
   const [quality, setQuality] = useState<Quality>('sub');
+  const [transportMode, setTransportMode] = useState<TransportPreference>('auto');
+  const [playbackRange, setPlaybackRange] = useState<PlaybackRange | null>(null);
   const [page, setPage] = useState(0);
   const [focusId, setFocus] = useState<string | null>(null);
-  const [preRoll, setPreRoll] = useState<(PlaybackRange & { channelId: string })>();
   const [brand, setBrand] = useState<Brand | 'all'>('all');
   const [siteId, setSite] = useState('');
   const [search, setSearch] = useState('');
@@ -129,7 +131,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
     : visible, [active, channels, visible]);
   const focus = channels.find(channel => channel.id === focusId);
   const openCamera = (id: string, range?: PlaybackRange) => {
-    setPreRoll(range && { ...range, channelId: id }); setFocus(id); setView('live'); setJump(false);
+    setFocus(id); setPlaybackRange(range ?? null); setView('live'); setJump(false);
     if (window.innerWidth < 768) setDrawer(false);
   };
   useEffect(() => {
@@ -145,6 +147,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
     if (!id) return;
     if (channels.some(channel => channel.id === id && channel.enabled && channel.capabilities.live)) {
       setFocus(id);
+      setPlaybackRange(null);
       setView('live');
     }
     url.searchParams.delete('alarm');
@@ -155,10 +158,10 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
     if (next === 'map') retryLocations();
     setView(next); setAccount(false); setJump(false); if (window.innerWidth < 768) setDrawer(false);
   };
-  const resetWall = useCallback(() => { savedActive.current = undefined; setActive(undefined); setEditing(false); setSelectedTile(0); setPage(0); setFocus(null); setView('live'); }, []);
+  const resetWall = useCallback(() => { savedActive.current = undefined; setActive(undefined); setEditing(false); setSelectedTile(0); setPage(0); setFocus(null); setPlaybackRange(null); setView('live'); }, []);
   const openSite = useCallback((site: Site) => {
     resetWall();
-    setBrand('all'); setSearch(''); setSite(site.id); setPreRoll(undefined);
+    setBrand('all'); setSearch(''); setSite(site.id); setPlaybackRange(null);
   }, [resetWall]);
   const resetFilteredWall = () => { if (!active) resetWall(); };
   const saved = async () => {
@@ -263,7 +266,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
       <button className="rail-button" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => setShortcuts(true)}><Icon name="keyboard" /></button>
       <button className="rail-button" title="System settings" aria-label="System settings" aria-current={view === 'settings' ? 'page' : undefined} onClick={() => selectView('settings')}><Icon name="settings-2" /></button>
     </nav>
-    <header className="topbar">
+    <header className={`topbar${view === 'live' && focus ? ' has-focus' : ''}`}>
       <div className="topbar-start">{view === 'live' ? <>
         <button className="icon-button drawer-toggle" aria-expanded={drawer} aria-controls="sidebar" aria-label={drawer ? 'Hide camera drawer' : 'Show camera drawer'} title={drawer ? 'Hide camera drawer' : 'Show camera drawer'} onClick={() => setDrawer(!drawer)}><Icon name={drawer ? 'panel-left-close' : 'panel-left-open'} /></button><span className="vrule" />
         <button className="view-tab" aria-pressed={!focus && !siteId && !active} onClick={() => { setSite(''); resetWall(); }}>Free view</button>
@@ -312,7 +315,18 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
         {error && <div className="error banner" role="alert">{error}<button onClick={() => { setError(''); void refreshAfterImport(); }}>Retry</button></div>}
         {catalogError && <div className="error banner" role="alert">Could not load sites and cameras: {catalogError}<button onClick={retryLocations}>Retry locations</button></div>}
         {view === 'live' && (catalogLoading || devicesLoading ? <div className="wall-message muted">Loading cameras…</div> : focus ? <div className="focus" key={focus.id}>
-          <div className="focus-stage"><FocusVideo key={`${quality}:${retry}`} channel={focus} quality={quality} /><div className="video-toolbar"><button onClick={() => { setFocus(null); setPreRoll(undefined); }}><Icon name="arrow-left" />Back to wall</button><div className="segmented" aria-label="Video quality">{(['sub', 'main'] as const).map(value => <button key={value} aria-pressed={quality === value} onClick={() => setQuality(value)}>{value === 'sub' ? 'Sub' : 'Main'}</button>)}</div><button onClick={() => setRetry(value => value + 1)}><Icon name="refresh-cw" />Retry video</button></div></div><CameraTools channel={focus} quality={quality} preRoll={preRoll?.channelId === focus.id ? preRoll : undefined} />
+          <div className="focus-stage">
+            {playbackRange
+              ? <PlaybackVideo key={`pb:${playbackRange.start}:${playbackRange.end}:${transportMode}:${retry}`} channel={focus} range={playbackRange} mode={transportMode} onClose={() => setPlaybackRange(null)} />
+              : <FocusVideo key={`${quality}:${transportMode}:${retry}`} channel={focus} quality={quality} mode={transportMode} />}
+            <div className="video-toolbar">
+              <button onClick={() => { setPlaybackRange(null); setFocus(null); }}><Icon name="arrow-left" />Back to wall</button>
+              {!playbackRange && <div className="segmented" aria-label="Video quality">{(['sub', 'main'] as const).map(value => <button key={value} aria-pressed={quality === value} onClick={() => setQuality(value)}>{value === 'sub' ? 'Sub' : 'Main'}</button>)}</div>}
+              <div className="segmented" aria-label="Stream transport">{([['auto', 'H.264'], ['mjpeg', 'MJPEG']] as const).map(([value, label]) => <button key={value} aria-pressed={transportMode === value} onClick={() => setTransportMode(value)}>{label}</button>)}</div>
+              <button onClick={() => setRetry(value => value + 1)}><Icon name="refresh-cw" />Retry video</button>
+            </div>
+          </div>
+          <CameraTools channel={focus} quality={quality} onPlay={setPlaybackRange} activePlayback={playbackRange} />
         </div> : !active && !siteId && !devices.length && canManageDevices ? <div className="onboarding-stage"><section className="onboarding"><header><h2>Connect your first recorder or camera</h2><p className="muted">Choose a brand below to connect your device.</p></header><div className="brand-grid">{nativeBrands.map(value => <BrandCard key={value} brand={value} onClick={() => addDevice(value)} />)}</div><div className="actions"><button className="primary" onClick={() => addDevice()}><Icon name="plus" />Add device</button><button onClick={() => addDevice('generic_rtsp')}><Icon name="video" />RTSP camera</button>{findDevices && <button onClick={findDevices}>Scan local network</button>}{importSetup && <button onClick={importSetup}>Import .uvms</button>}</div></section></div>
           : active || visible.length ? <>{active && <div className="layout-toolbar actions">
             <strong>{active.name}</strong>{canEditLayout(active) && (editing ? <>
