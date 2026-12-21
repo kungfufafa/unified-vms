@@ -349,13 +349,16 @@ impl Root {
             changed = true;
             match msg {
                 Msg::GatewayAlarm(event) => {
+                    let Some(channel) = event.channel_id else {
+                        continue;
+                    };
                     let Some(kind) = AlarmKind::ALL
                         .into_iter()
                         .find(|kind| kind.label() == event.kind)
                     else {
                         continue;
                     };
-                    self.push_alarm(event.channel_id, kind, event.received_at, event.notify);
+                    self.push_alarm(channel, kind, event.received_at, event.notify);
                 }
                 Msg::Watch(device, AlarmWatch::Connected) => {
                     self.alarms.down.retain(|(id, ..)| *id != device);

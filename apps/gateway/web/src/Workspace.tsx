@@ -8,6 +8,7 @@ import { BrandCard, Icon, nativeBrands, StatusBar, ThemeButton } from './Chrome'
 import { Users } from './Users';
 import { AuditTrail, Diagnostics, FindDevices, SetupImport } from './GatewayTools';
 import { SiteMap } from './SiteMap';
+import { DeviceHealthSettings } from './DeviceHealthSettings';
 
 type Layout = 1 | 2 | 3 | 4;
 const grids = { 1: 'One', 2: 'Four', 3: 'Nine', 4: 'Sixteen' } as const;
@@ -134,6 +135,12 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
   useEffect(() => {
     if (catalogLoading || catalogError) return;
     const url = new URL(window.location.href);
+    if (url.searchParams.get('view') === 'alarms') {
+      setView('alarms');
+      url.searchParams.delete('view');
+      window.history.replaceState(null, '', url);
+      return;
+    }
     const id = url.searchParams.get('alarm');
     if (!id) return;
     if (channels.some(channel => channel.id === id && channel.enabled && channel.capabilities.live)) {
@@ -326,6 +333,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
         {view === 'users' && canManageUsers && <Users actor={user} sites={sites} channels={channels} />}
         {view === 'settings' && <div className="management">
           <section className="panel"><header className="section-head"><div><h2>Appearance</h2><p className="muted">Light and dark chrome. Video stays dark in both themes.</p></div><button onClick={toggleTheme}><Icon name={theme === 'dark' ? 'sun' : 'moon'} />{theme === 'dark' ? 'Light theme' : 'Dark theme'}</button></header></section>
+          {canManageDevices && <DeviceHealthSettings />}
           {importSetup && <section className="panel"><header className="section-head"><div><h2>Import setup file</h2><p className="muted">Preview collisions and changes before importing a .uvms file.</p></div><button onClick={importSetup}>Import…</button></header></section>}
           {permissions?.export_diagnostics && <Diagnostics />}
           <section className="panel"><h2>Session</h2><p className="muted">Signed in as {user.display_name}. Sessions unlock controls for 12 hours.</p><button onClick={signOut}><Icon name="log-out" />Sign out</button></section>

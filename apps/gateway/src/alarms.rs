@@ -38,12 +38,55 @@ enum WatchState {
 }
 
 #[derive(Clone, Serialize)]
-struct Event {
-    channel_id: ChannelId,
+pub(crate) struct Event {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel_id: Option<ChannelId>,
     device_id: DeviceId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_name: Option<String>,
     kind: &'static str,
     received_at: DateTime<Utc>,
     notify: bool,
+}
+
+impl Event {
+    pub(crate) fn device_health(
+        device: &vms_domain::Device,
+        kind: &'static str,
+        received_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            channel_id: None,
+            device_id: device.id.clone(),
+            device_name: Some(device.name.clone()),
+            kind,
+            received_at,
+            notify: true,
+        }
+    }
+
+    fn visible(&self, app: &AppService) -> bool {
+        match &self.channel_id {
+            Some(channel) => app.can_on_channel(channel, Action::ViewLive),
+            None => app.can_view_device_health(&self.device_id),
+        }
+    }
+}
+
+fn record(events: &Mutex<VecDeque<Event>>, event: &Event) {
+    let mut events = events.lock();
+    if events.len() == MAX_EVENTS {
+        events.pop_back();
+    }
+    events.push_front(event.clone());
+}
+
+fn health_available(app: &AppService) -> Result<bool, ApiError> {
+    Ok(app.monitor_health_settings()?.enabled
+        && app
+            .devices(None)?
+            .iter()
+            .any(|device| !device.vendor.uses_serial() && app.can_view_device_health(&device.id)))
 }
 
 #[derive(Serialize)]
@@ -106,6 +149,7 @@ impl Hub {
         &self,
         app: &AppService,
         push_available: bool,
+        mut health_events: Vec<Event>,
     ) -> Result<ResponseBox, ApiError> {
         let mut supported = supported(app)?;
         let watching = {
@@ -132,14 +176,14 @@ impl Hub {
                 .iter()
                 .any(|watcher| !watcher.stop.load(Ordering::Acquire))
         };
-        let events: Vec<_> = self.events.lock().iter().cloned().collect();
-        let events: Vec<_> = events
-            .into_iter()
-            .filter(|event| app.can_on_channel(&event.channel_id, Action::ViewLive))
-            .collect();
+        health_events.extend(self.events.lock().iter().cloned());
+        health_events.retain(|event| event.visible(app));
+        health_events.sort_by_key(|event| std::cmp::Reverse(event.received_at));
+        health_events.truncate(MAX_EVENTS);
+        let health_available = health_available(app)?;
         Ok(json_response(
             200,
-            serde_json::json!({ "supported_devices": supported, "watching": watching, "events": events, "push_available": push_available }),
+            serde_json::json!({ "supported_devices": supported, "watching": watching, "events": health_events, "push_available": push_available, "health_available": health_available }),
         ))
     }
 
@@ -182,23 +226,19 @@ impl Hub {
                     AlarmWatch::Connected => *worker.state.lock() = WatchState::Connected,
                     AlarmWatch::Disconnected => *worker.state.lock() = WatchState::Reconnecting,
                     AlarmWatch::Alarm(channel_id, kind, received_at, notify) => {
-                        let event = Event { device_id: worker.id.clone(), channel_id, kind: kind.label(), received_at, notify };
-                        {
-                            let mut events = events.lock();
-                            if worker.stop.load(Ordering::Acquire) {
-                                return;
-                            }
-                            if events.len() == MAX_EVENTS {
-                                events.pop_back();
-                            }
-                            events.push_front(event.clone());
+                        let event = Event { device_id: worker.id.clone(), channel_id: Some(channel_id), device_name: None, kind: kind.label(), received_at, notify };
+                        let all_watchers = all_watchers.lock();
+                        if worker.stop.load(Ordering::Acquire) {
+                            return;
                         }
+                        record(&events, &event);
                         if let Some(push) = &push
                             && notify
-                            && !worker.stop.load(Ordering::Acquire)
+                            && event.visible(&app)
                         {
                             push.enqueue(&subscriptions, &event);
                         }
+                        drop(all_watchers);
                     }
                 });
                 let watchers = all_watchers.lock();
@@ -207,7 +247,9 @@ impl Hub {
                     tracing::warn!(device_id = %worker.id, error = %vms_security::redact_text(&error.to_string()), "alarm watcher stopped");
                 }
                 worker.stop.store(true, Ordering::Release);
-                if !watchers.iter().any(|watcher| !watcher.stop.load(Ordering::Acquire)) {
+                if !watchers.iter().any(|watcher| !watcher.stop.load(Ordering::Acquire))
+                    && !health_available(&app).unwrap_or(false)
+                {
                     subscriptions.lock().clear();
                 }
             }) {
@@ -222,19 +264,36 @@ impl Hub {
         Ok(())
     }
 
-    pub(crate) fn stop(&self) {
+    fn stop_watchers(&self, clear_subscriptions: bool) {
         let mut watchers = self.watchers.lock();
-        self.subscriptions.lock().clear();
+        if clear_subscriptions {
+            self.subscriptions.lock().clear();
+        }
         for watcher in watchers.drain(..) {
             watcher.stop.store(true, Ordering::Release);
         }
     }
 
+    pub(crate) fn stop(&self) {
+        self.stop_watchers(true);
+    }
+
+    pub(crate) fn stop_vendor_watch(&self, app: &AppService) -> Result<(), ApiError> {
+        self.stop_watchers(!health_available(app)?);
+        Ok(())
+    }
+
+    pub(crate) fn publish_health(&self, app: &AppService, push: &Push, event: &Event) {
+        if !self.subscriptions.lock().is_empty() && event.visible(app) {
+            push.enqueue(&self.subscriptions, event);
+        }
+    }
+
     pub(crate) fn authorize_push(&self, app: &AppService) -> Result<(), ApiError> {
-        if supported(app)?.is_empty() {
+        if supported(app)?.is_empty() && !health_available(app)? {
             return Err(ApiError::new(
                 403,
-                "No supported recorder is available to watch.",
+                "No device is available for alarm notifications.",
             ));
         }
         Ok(())
@@ -250,6 +309,7 @@ impl Hub {
         if !watchers
             .iter()
             .any(|watcher| !watcher.stop.load(Ordering::Acquire))
+            && !health_available(app)?
         {
             return Err(ApiError::new(
                 409,

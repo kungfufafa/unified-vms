@@ -10,6 +10,7 @@
 //! called with the database guard held (the locks are not re-entrant).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod device_health;
 mod devices;
 mod events;
 mod setup;

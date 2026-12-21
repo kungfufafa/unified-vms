@@ -259,7 +259,19 @@ impl Gateway {
                 .boxed())
             }
             (Method::Get, "/api/exports") => self.exports.list(app),
-            (Method::Get, "/api/alarms") => session.alarms.status(app, self.push.is_some()),
+            (Method::Get, "/api/alarms") => {
+                session
+                    .alarms
+                    .status(app, self.push.is_some(), self.health.events())
+            }
+            (Method::Get, "/api/alarms/device-health") => {
+                Ok(json_response(200, app.device_health_settings()?))
+            }
+            (Method::Put, "/api/alarms/device-health") => {
+                let settings = json_body(request)?;
+                app.save_device_health_settings(settings)?;
+                Ok(json_response(200, settings))
+            }
             (Method::Post, "/api/alarms/history") => {
                 let input: AlarmHistoryInput = json_body(request)?;
                 Ok(json_response(
@@ -339,9 +351,11 @@ impl Gateway {
                         .alarms
                         .start(app, &self.alarm_workers, self.push.as_ref())?;
                 } else {
-                    session.alarms.stop();
+                    session.alarms.stop_vendor_watch(app)?;
                 }
-                session.alarms.status(app, self.push.is_some())
+                session
+                    .alarms
+                    .status(app, self.push.is_some(), self.health.events())
             }
             (Method::Get, "/api/sites") => Ok(json_response(200, app.sites()?)),
             (Method::Post, "/api/sites") => {
