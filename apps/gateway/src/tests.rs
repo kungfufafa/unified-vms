@@ -1153,6 +1153,7 @@ fn site_updates_preserve_coordinates_omitted_by_older_clients() {
 
 #[test]
 fn sites_devices_and_channels_normal_empty_and_invalid() {
+    let simulator = test_rtsp_camera();
     let f = Fixture::new();
     let login = f.bootstrap();
     let cookie = session(&login);
@@ -1179,16 +1180,31 @@ fn sites_devices_and_channels_normal_empty_and_invalid() {
     assert_eq!(body(f.get("/api/sites", cookie), 200), json!([site]));
     let mut camera = json!({
         "site_id":site["id"], "name":"Entrance", "brand":"generic_rtsp",
-        "mode":"local", "host":"127.0.0.1", "rtsp_port":8554, "live_path":"/live/main",
+        "mode":"local", "host":"127.0.0.1", "rtsp_port":simulator.port, "live_path":"/nonexistent",
     });
+    let missing = body(f.post("/api/devices/test", camera.clone(), cookie), 404);
+    assert_eq!(missing["error"], "no stream at /nonexistent (RTSP 404)");
+    assert_eq!(f.post("/api/devices", camera.clone(), cookie).status(), 404);
+    camera["live_path"] = json!("/ch1/main");
+    camera["sub_path"] = json!("/nonexistent");
+    assert_eq!(
+        body(f.post("/api/devices/test", camera.clone(), cookie), 404)["error"],
+        missing["error"]
+    );
+    camera["verify_rtsp"] = json!(true);
+    assert_eq!(
+        body(f.post("/api/devices/test", camera.clone(), cookie), 404)["error"],
+        missing["error"]
+    );
+    camera["sub_path"] = json!("/ch1/sub");
     let lookup = body(f.post("/api/devices/test", camera.clone(), cookie), 200);
-    assert_eq!(lookup["rtsp"], "NotChecked");
+    assert_eq!(lookup["rtsp"], "Verified");
     assert_eq!(lookup["channels"][0]["name"], "Entrance");
     camera["live_path"] = json!("rtsp://127.0.0.1/bad");
     assert_eq!(f.post("/api/devices", camera.clone(), cookie).status(), 400);
-    camera["live_path"] = json!("/live/main");
+    camera["live_path"] = json!("/ch1/main");
     let saved = body(f.post("/api/devices", camera.clone(), cookie), 201);
-    assert_eq!(saved["channels"][0]["live_path_override"], "/live/main");
+    assert_eq!(saved["channels"][0]["live_path_override"], "/ch1/main");
     assert_eq!(f.post("/api/devices", camera, cookie).status(), 400);
     let devices = body(f.get("/api/devices", cookie), 200);
     assert_eq!(devices, json!([saved["device"]]));
@@ -1631,6 +1647,8 @@ fn talk_endpoints_report_idle_and_reject_unknown_or_unsupported_channels() {
 
 #[test]
 fn same_host_rtsp_cameras_are_distinguished_by_video_port() {
+    let first = test_rtsp_camera();
+    let second = test_rtsp_camera();
     let f = Fixture::new();
     let login = f.bootstrap();
     let cookie = session(&login);
@@ -1644,10 +1662,10 @@ fn same_host_rtsp_cameras_are_distinguished_by_video_port() {
     );
     let mut camera = json!({
         "site_id":site["id"], "name":"Entrance", "brand":"generic_rtsp",
-        "mode":"local", "host":"127.0.0.1", "rtsp_port":8554, "live_path":"/live/main",
+        "mode":"local", "host":"127.0.0.1", "rtsp_port":first.port, "live_path":"/ch1/main",
     });
     assert_eq!(f.post("/api/devices", camera.clone(), cookie).status(), 201);
-    camera["rtsp_port"] = json!(8555);
+    camera["rtsp_port"] = json!(second.port);
     camera["name"] = json!("Back door");
     assert_eq!(f.post("/api/devices", camera.clone(), cookie).status(), 201);
     assert_eq!(f.post("/api/devices", camera, cookie).status(), 400);
@@ -1827,16 +1845,79 @@ fn serves_shared_gpui_artwork_before_authentication() {
     assert_eq!(f.get("/brand/missing.svg", "").status(), 404);
 }
 
-#[test]
-fn streams_simulated_camera_and_shares_session_with_snapshot() {
-    let simulator = vms_simulator::SimServer::start(&vms_simulator::SimConfig {
+fn test_rtsp_camera() -> vms_simulator::SimServer {
+    vms_simulator::SimServer::start(&vms_simulator::SimConfig {
         port: 0,
         cameras: 1,
         width: 320,
         height: 180,
         ..Default::default()
     })
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn generic_rtsp_path_edit_recovers_live_status_without_replacing_the_channel() {
+    let simulator = test_rtsp_camera();
+    vms_media::init().unwrap();
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let site = body(
+        f.post(
+            "/api/sites",
+            json!({"name":"Office","timezone":"UTC"}),
+            cookie,
+        ),
+        201,
+    );
+    let mut camera = json!({
+        "site_id":site["id"], "name":"Entrance", "brand":"generic_rtsp", "mode":"local",
+        "host":"127.0.0.1", "rtsp_port":simulator.port, "live_path":"/ch1/main",
+        "sub_path":"/ch1/sub",
+    });
+    let added = body(f.post("/api/devices", camera.clone(), cookie), 201);
+    let device = format!("/api/devices/{}", added["device"]["id"].as_str().unwrap());
+    let id = added["channels"][0]["id"].as_str().unwrap();
+    let watch = format!("/api/channels/{id}/stream.mjpeg?quality=main&frames=1");
+    let status = format!("/api/channels/{id}/status?quality=main");
+    assert_eq!(f.get(&watch, cookie).status(), 200);
+
+    camera["live_path"] = json!("rtsp://127.0.0.1/invalid");
+    camera["name"] = json!("Not saved");
+    assert_eq!(f.put(&device, camera.clone(), cookie).status(), 400);
+    let stored = body(f.get("/api/devices", cookie), 200);
+    assert_eq!(stored[0]["live_path"], "/ch1/main");
+    assert_eq!(stored[0]["name"], "Entrance");
+
+    camera["name"] = json!("Entrance");
+    camera["live_path"] = json!("/nonexistent");
+    camera.as_object_mut().unwrap().remove("sub_path");
+    let edited = body(f.put(&device, camera.clone(), cookie), 200);
+    assert_eq!(edited["channels"][0]["id"], id);
+    assert_eq!(edited["device"]["live_path"], "/nonexistent");
+    assert_eq!(edited["device"]["sub_path"], "/ch1/sub");
+    assert_eq!(f.get(&watch, cookie).status(), 504);
+    let failed = body(f.get(&status, cookie), 200);
+    assert_eq!(
+        failed["state"]["Offline"]["failure"], "not_found",
+        "{failed}"
+    );
+    assert_eq!(failed["label"], "Offline: Stream not found");
+    assert_eq!(failed["stats"]["wrong_passwords"], 0);
+
+    camera["live_path"] = json!("/ch1/main");
+    camera["sub_path"] = json!("");
+    let recovered = body(f.put(&device, camera, cookie), 200);
+    assert_eq!(recovered["channels"][0]["id"], id);
+    assert_eq!(recovered["device"]["sub_path"], Value::Null);
+    assert_eq!(f.get(&watch, cookie).status(), 200);
+    assert_eq!(body(f.get(&status, cookie), 200)["state"], "Playing");
+}
+
+#[test]
+fn streams_simulated_camera_and_shares_session_with_snapshot() {
+    let simulator = test_rtsp_camera();
     vms_media::init().unwrap();
     let f = Fixture::new();
     let login = f.bootstrap();

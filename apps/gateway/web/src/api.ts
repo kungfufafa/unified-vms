@@ -31,6 +31,7 @@ export type Site = { id: string; name: string; timezone: string; latitude: numbe
 export type Device = {
   id: string; name: string; site_id: string; brand: Brand; host: string; mode: 'local' | 'serial';
   http_port?: number; rtsp_port?: number; https?: boolean;
+  live_path?: string | null; sub_path?: string | null;
 };
 export type Channel = {
   id: string;
