@@ -406,13 +406,15 @@ impl Root {
                     crate::assets::ICON_DOWNLOAD,
                     "Diagnostics",
                     "Sanitized logs, system information, and device counts for support",
-                    button("set-export-diagnostics", "Download diagnostics")
-                        .when(self.picker_open, |b| b.opacity(0.5).cursor_default())
-                        .when(!self.picker_open, |b| {
-                            b.on_click(cx.listener(|this, _, window, cx| {
-                                this.save_diagnostics(window, cx)
-                            }))
-                        }),
+                    div().flex().justify_end().child(
+                        button("set-export-diagnostics", "Download diagnostics")
+                            .when(self.picker_open, |b| b.opacity(0.5).cursor_default())
+                            .when(!self.picker_open, |b| {
+                                b.on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_diagnostics(window, cx)
+                                }))
+                            }),
+                    ),
                 ))
             })
             .when(standalone, |d| d.child(integrations_card))
