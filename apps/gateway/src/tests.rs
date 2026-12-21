@@ -1020,6 +1020,34 @@ fn site_coordinates_are_editable_and_filtered_by_site_grants() {
 }
 
 #[test]
+fn site_updates_preserve_coordinates_omitted_by_older_clients() {
+    let f = Fixture::new();
+    let owner = f.bootstrap();
+    let admin = session(&owner);
+    let site = body(
+        f.post(
+            "/api/sites",
+            json!({"name":"Jakarta", "timezone":"Asia/Jakarta", "latitude":-6.2, "longitude":106.8}),
+            admin,
+        ),
+        201,
+    );
+    let path = format!("/api/sites/{}", site["id"].as_str().unwrap());
+    let renamed = body(
+        f.put(
+            &path,
+            json!({"name":"Jakarta HQ", "timezone":"Asia/Jakarta"}),
+            admin,
+        ),
+        200,
+    );
+    assert_eq!(renamed["name"], "Jakarta HQ");
+    assert_eq!(renamed["latitude"], site["latitude"]);
+    assert_eq!(renamed["longitude"], site["longitude"]);
+    assert_eq!(body(f.get("/api/sites", admin), 200), json!([renamed]));
+}
+
+#[test]
 fn sites_devices_and_channels_normal_empty_and_invalid() {
     let f = Fixture::new();
     let login = f.bootstrap();
