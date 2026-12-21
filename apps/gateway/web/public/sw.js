@@ -1,21 +1,25 @@
 self.addEventListener('push', event => {
   let alarm;
   try { alarm = event.data?.json(); } catch { return; }
-  if (typeof alarm?.channel_id !== 'string' || typeof alarm.kind !== 'string') return;
+  const channel = alarm?.channel_id;
+  const health = typeof alarm?.device_id === 'string' && typeof alarm.device_name === 'string'
+    && ['Device offline', 'Device recovered'].includes(alarm.kind);
+  if (typeof alarm?.kind !== 'string' || (typeof channel !== 'string' && !health)) return;
   event.waitUntil(self.registration.showNotification('Unified VMS alarm', {
-    body: alarm.kind,
+    body: health ? `${alarm.kind}: ${alarm.device_name}` : alarm.kind,
     icon: '/icon.svg',
-    tag: `alarm:${alarm.channel_id}:${alarm.kind}`,
-    data: { channel: alarm.channel_id },
+    tag: health ? `health:${alarm.device_id}` : `alarm:${channel}:${alarm.kind}`,
+    data: health ? { health: true } : { channel },
   }));
 });
 
 self.addEventListener('notificationclick', event => {
   event.notification.close();
   const channel = event.notification.data?.channel;
-  if (typeof channel !== 'string') return;
   const url = new URL('/', self.location.origin);
-  url.searchParams.set('alarm', channel);
+  if (event.notification.data?.health === true) url.searchParams.set('view', 'alarms');
+  else if (typeof channel === 'string') url.searchParams.set('alarm', channel);
+  else return;
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     for (const client of windows) {

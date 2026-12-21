@@ -191,6 +191,7 @@ pub struct Root {
     pub selected_row: Option<SidebarRow>,
     pub rec: RecState,
     pub page: Page,
+    pub health_form: crate::settings_ui::HealthForm,
     pub show_recordings: bool,
     pub admin: crate::users::UserAdmin,
     pub audit: Vec<AuditEvent>,
@@ -417,6 +418,7 @@ impl Root {
             selected_row: None,
             rec: RecState::new(),
             page: Page::Live,
+            health_form: crate::settings_ui::HealthForm::default(),
             show_recordings: false,
             admin: crate::users::UserAdmin::new(cx),
             audit: Vec::new(),
@@ -741,6 +743,12 @@ impl Root {
             Page::Events => {
                 self.alarms.unseen = 0;
                 self.page = Page::Events;
+            }
+            Page::Settings => {
+                if self.page != Page::Settings {
+                    self.load_health_settings(cx);
+                }
+                self.page = Page::Settings;
             }
             _ => self.page = page,
         }

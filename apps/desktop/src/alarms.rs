@@ -346,6 +346,9 @@ impl Root {
             changed = true;
             match msg {
                 Msg::GatewayAlarm(event) => {
+                    let Some(channel) = event.channel_id else {
+                        continue;
+                    };
                     let Some(kind) = [
                         AlarmKind::Motion,
                         AlarmKind::LineCrossing,
@@ -358,7 +361,7 @@ impl Root {
                     .find(|kind| kind.label() == event.kind) else {
                         continue;
                     };
-                    self.push_alarm(event.channel_id, kind, event.received_at);
+                    self.push_alarm(channel, kind, event.received_at);
                 }
                 Msg::Watch(device, AlarmWatch::Connected) => {
                     self.alarms.down.retain(|(id, ..)| *id != device);

@@ -501,6 +501,27 @@ pub fn media_endpoint(device: &Device) -> (String, u16) {
     (device.host.clone(), device.rtsp_port)
 }
 
+/// Checks whether a direct device accepts a TCP connection on its video or management port.
+/// Serial-only devices have no direct endpoint and return no observation.
+pub fn device_reachable(device: &Device) -> Option<bool> {
+    if device.vendor.uses_serial() {
+        return None;
+    }
+    let timeout = Duration::from_secs(2);
+    let reachable = |port| {
+        port != 0
+            && rtsp::RtspSession::new(&device.host, port, None, timeout)
+                .connect()
+                .is_ok()
+    };
+    Some(
+        reachable(device.rtsp_port)
+            || device.vendor != Vendor::GenericRtsp
+                && device.http_port != device.rtsp_port
+                && reachable(device.http_port),
+    )
+}
+
 /// Time limit of one device request, and of the live video check of a probe.
 pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 

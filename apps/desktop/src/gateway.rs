@@ -55,7 +55,7 @@ pub struct AlarmDevice {
 #[derive(Clone, Deserialize, PartialEq, Eq, Hash)]
 pub struct Alarm {
     pub device_id: DeviceId,
-    pub channel_id: ChannelId,
+    pub channel_id: Option<ChannelId>,
     pub kind: String,
     pub received_at: DateTime<Utc>,
 }
@@ -628,6 +628,26 @@ impl Gateway {
             watch.map(|enabled| json!({ "enabled": enabled })),
             Some(Action::ViewLive),
         ))
+    }
+
+    pub fn device_health_settings(&self) -> VmsResult<DeviceHealthSettings> {
+        decode(self.request(
+            "/api/alarms/device-health",
+            Some(&self.cookie()?),
+            None,
+            Some(Action::ManageDevice),
+        ))
+    }
+
+    pub fn save_device_health_settings(&self, settings: DeviceHealthSettings) -> VmsResult<()> {
+        self.request_method(
+            &Method::PUT,
+            "/api/alarms/device-health",
+            Some(&self.cookie()?),
+            Some(json!(settings)),
+            Some(Action::ManageDevice),
+        )
+        .map(drop)
     }
 }
 
