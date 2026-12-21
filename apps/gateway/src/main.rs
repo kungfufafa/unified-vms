@@ -1,6 +1,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::{env, path::PathBuf, sync::Arc};
+use tracing_subscriber::prelude::*;
 use unified_vms_gateway::Gateway;
 use vms_application::AppService;
 use vms_storage::Database;
@@ -37,8 +38,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             _ => return Err(format!("unknown argument: {}", arg.to_string_lossy()).into()),
         }
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+    let diagnostics = vms_diagnostics::Journal::default();
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_filter(tracing_subscriber::EnvFilter::from_default_env()),
+        )
+        .with(diagnostics.layer())
         .init();
     vms_media::init()?;
     let db = Database::open(data_dir.join("vms.sqlite3"))?;
@@ -48,9 +54,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         vms_security::platform_store(&data_dir)
     };
     let server = tiny_http::Server::http(&listen)?;
-    tracing::info!(address = %server.server_addr(), "gateway listening");
+    tracing::info!(name: "gateway.started", address = %server.server_addr(), "gateway listening");
     Gateway::new(
-        AppService::new(db, secrets.clone()),
+        AppService::new(db, secrets.clone()).with_diagnostics(diagnostics),
         secure_cookies,
         &data_dir,
         secrets.as_ref(),

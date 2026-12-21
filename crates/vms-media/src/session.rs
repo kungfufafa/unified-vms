@@ -268,7 +268,7 @@ fn run(shared: Arc<Shared>, source: MediaSource, cfg: LiveConfig) {
                     return;
                 }
                 let detail = vms_security::redact_text(&detail);
-                tracing::warn!(failure = ?kind, %detail, "live session failed");
+                tracing::warn!(name: "media.session_failed", failure = ?kind, %detail, "live session failed");
                 shared.stats.lock().last_error = Some(detail.clone());
                 if had_frames {
                     attempt = 0;

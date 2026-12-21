@@ -79,6 +79,17 @@ web app to manage the shared setup or export clips; connected desktop is for vie
   the new computer. Keep the passphrase separate from the file; see the
   [transfer guide](docs/INSTALL.md#move-to-another-computer).
 
+## Export diagnostics for support
+
+As a system owner or administrator, open **System Settings → Diagnostics → Download diagnostics**.
+The JSON bundle contains the service version and platform, device counts by vendor and type, and
+up to 512 recent application log entries. Logs include timestamps, severity, source locations (Rust
+module and line number), and fixed event codes where available. The bundle does not include log messages,
+credentials, device addresses or names, filesystem paths, or camera footage.
+
+In gateway mode (browser or desktop), the download describes the gateway, not the client.
+API clients can send an authenticated `POST /api/diagnostics/export` to download the same file.
+
 ## Build from source
 
 Use Rust 1.92 or newer and GStreamer with development files. The

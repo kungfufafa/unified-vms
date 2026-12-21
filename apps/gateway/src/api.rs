@@ -41,7 +41,7 @@ impl From<VmsError> for ApiError {
             _ => 502,
         };
         let detail = if status == 500 {
-            tracing::warn!(error = %vms_security::redact_text(&error.to_string()), "gateway operation failed");
+            tracing::warn!(name: "gateway.request_failed", error = %vms_security::redact_text(&error.to_string()), "gateway operation failed");
             "Gateway operation failed; check the server log.".into()
         } else {
             vms_security::redact_text(&error.to_string())
@@ -228,6 +228,15 @@ impl Gateway {
         }
         match (&method, path) {
             (Method::Get, "/api/catalog") => catalog(app),
+            (Method::Post, "/api/diagnostics/export") => {
+                let bytes = app.export_diagnostics(vms_diagnostics::Service::Gateway)?;
+                Ok(with_header(
+                    content(Response::from_data(bytes), "application/json"),
+                    "Content-Disposition",
+                    &format!("attachment; filename=\"{}\"", vms_diagnostics::FILE_NAME),
+                )
+                .boxed())
+            }
             (Method::Get, "/api/exports") => self.exports.list(app),
             (Method::Get, "/api/alarms") => session.alarms.status(app, self.push.is_some()),
             (Method::Get, "/api/push/vapid-public-key") => {
@@ -626,6 +635,7 @@ fn permissions(app: &AppService) -> Value {
         "manage_shared_layouts": app.can(Action::ManageDevice),
         "import_setup": app.can(Action::ManageDevice),
         "discover_devices": app.can(Action::ManageDevice),
+        "export_diagnostics": app.can(Action::ManageDevice),
         "manage_devices": app.can(Action::ManageDevice)
             || app.sites().unwrap_or_default().iter().any(|site| app.can_on_site(&site.id, Action::ManageDevice)),
     })

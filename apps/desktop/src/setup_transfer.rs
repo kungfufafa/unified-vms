@@ -727,7 +727,7 @@ fn picker_error() -> (SharedString, SharedString) {
 
 /// Where the save panel starts: Documents in the home folder, else the home folder. Reads
 /// the disk: call it off the UI thread.
-fn start_folder() -> PathBuf {
+pub(crate) fn start_folder() -> PathBuf {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);

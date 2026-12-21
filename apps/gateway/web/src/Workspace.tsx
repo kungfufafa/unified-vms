@@ -6,7 +6,7 @@ import { CameraTools, ExportsPanel, type PlaybackRange } from './Parity';
 import { Alarms } from './Alarms';
 import { BrandCard, Icon, nativeBrands, StatusBar, ThemeButton } from './Chrome';
 import { Users } from './Users';
-import { AuditTrail, FindDevices, SetupImport } from './GatewayTools';
+import { AuditTrail, Diagnostics, FindDevices, SetupImport } from './GatewayTools';
 
 type Layout = 1 | 2 | 3 | 4;
 const grids = { 1: 'One', 2: 'Four', 3: 'Nine', 4: 'Sixteen' } as const;
@@ -281,7 +281,12 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
           editSite={site => setModal({ kind: 'site', site })} editDevice={device => setModal({ kind: 'device', device })}
           onRemoveSite={removeSite} onRemove={async id => { await api('/devices/' + encodeURIComponent(id), { method: 'DELETE' }); await refresh(); }} />}
         {view === 'users' && canManageUsers && <Users actor={user} sites={sites} channels={channels} />}
-        {view === 'settings' && <div className="management"><section className="panel"><header className="section-head"><div><h2>Appearance</h2><p className="muted">Light and dark chrome. Video stays dark in both themes.</p></div><button onClick={toggleTheme}><Icon name={theme === 'dark' ? 'sun' : 'moon'} />{theme === 'dark' ? 'Light theme' : 'Dark theme'}</button></header></section>{importSetup && <section className="panel"><header className="section-head"><div><h2>Import setup file</h2><p className="muted">Preview collisions and changes before importing a .uvms file.</p></div><button onClick={importSetup}>Import…</button></header></section>}<section className="panel"><h2>Session</h2><p className="muted">Signed in as {user.display_name}. Sessions unlock controls for 12 hours.</p><button onClick={signOut}><Icon name="log-out" />Sign out</button></section></div>}
+        {view === 'settings' && <div className="management">
+          <section className="panel"><header className="section-head"><div><h2>Appearance</h2><p className="muted">Light and dark chrome. Video stays dark in both themes.</p></div><button onClick={toggleTheme}><Icon name={theme === 'dark' ? 'sun' : 'moon'} />{theme === 'dark' ? 'Light theme' : 'Dark theme'}</button></header></section>
+          {importSetup && <section className="panel"><header className="section-head"><div><h2>Import setup file</h2><p className="muted">Preview collisions and changes before importing a .uvms file.</p></div><button onClick={importSetup}>Import…</button></header></section>}
+          {permissions?.export_diagnostics && <Diagnostics />}
+          <section className="panel"><h2>Session</h2><p className="muted">Signed in as {user.display_name}. Sessions unlock controls for 12 hours.</p><button onClick={signOut}><Icon name="log-out" />Sign out</button></section>
+        </div>}
       </main>
     </div>
     <StatusBar status={`Signed in as ${user.display_name}${user.role ? ` (${({system_owner: 'IT / System owner', administrator: 'Administrator', supervisor: 'Supervisor', operator: 'Operator'} as Record<string, string>)[user.role] ?? user.role})` : ''}`} version={version} />
