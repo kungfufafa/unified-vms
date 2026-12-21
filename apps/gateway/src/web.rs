@@ -17,6 +17,10 @@ pub(crate) fn asset(path: &str, telemetry: Option<&BrowserConfig>) -> Option<Res
             include_str!("../assets/app.js"),
             "application/javascript; charset=utf-8",
         ),
+        "/telemetry.js" => (
+            include_str!("../assets/telemetry.js"),
+            "application/javascript; charset=utf-8",
+        ),
         "/app.css" => (include_str!("../assets/app.css"), "text/css; charset=utf-8"),
         "/licenses.txt" => (
             include_str!("../assets/licenses.txt"),

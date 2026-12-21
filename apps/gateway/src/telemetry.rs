@@ -74,12 +74,24 @@ impl BrowserConfig {
         if opted_out() {
             return None;
         }
-        Self::parse(&env::var("SENTRY_BROWSER_DSN").ok()?)
+        match env::var("SENTRY_BROWSER_DSN") {
+            Ok(value) if value.trim().is_empty() => None,
+            Err(env::VarError::NotPresent) => None,
+            value => {
+                let config = value.ok().and_then(|value| Self::parse(&value));
+                if config.is_none() {
+                    eprintln!(
+                        "Warning: SENTRY_BROWSER_DSN rejected; expected a public HTTPS Sentry DSN without a password, query, or fragment."
+                    );
+                }
+                config
+            }
+        }
     }
 
     pub(crate) fn parse(value: &str) -> Option<Self> {
         let value = value.trim();
-        let dsn = parse_dsn(value)?;
+        let dsn: sentry::types::Dsn = value.parse().ok()?;
         if !value.starts_with("https://")
             || value.contains(['?', '#'])
             || dsn.secret_key().is_some()
@@ -124,6 +136,7 @@ fn client_options(dsn: sentry::types::Dsn) -> sentry::ClientOptions {
     options.environment = Some(ENVIRONMENT.into());
     options.server_name = Some("gateway".into());
     options.default_integrations = false;
+    options.shutdown_timeout = std::time::Duration::from_secs(2);
     options.before_send = Some(Arc::new(|event| Some(scrub_event(event))));
     options.add_integration(PanicIntegration::new())
 }

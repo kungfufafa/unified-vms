@@ -7,6 +7,7 @@ use std::{
     io::Cursor,
     path::{Path, PathBuf},
     sync::Arc,
+    sync::atomic::{AtomicBool, Ordering},
 };
 use tracing_subscriber::prelude::*;
 use unified_vms_gateway::Gateway;
@@ -53,6 +54,9 @@ fn main() -> Result<(), StartupError> {
         _ => return Err("--tls-cert and --tls-key must be supplied together".into()),
     };
     secure_cookies |= tls.is_some();
+    let stopping = Arc::new(AtomicBool::new(false));
+    let signal = stopping.clone();
+    ctrlc::set_handler(move || signal.store(true, Ordering::Release))?;
     let diagnostics = vms_diagnostics::Journal::default();
     tracing_subscriber::registry()
         .with(
@@ -79,7 +83,7 @@ fn main() -> Result<(), StartupError> {
         &data_dir,
         secrets.as_ref(),
     )
-    .serve(server)?;
+    .serve_until(server, &stopping)?;
     Ok(())
 }
 

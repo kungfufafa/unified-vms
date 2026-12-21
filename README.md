@@ -109,7 +109,7 @@ video and clip export (`vms-media`, `vms-recording`), and data and credentials
 
 The gateway embeds its React frontend, so Rust builds don't need Node.js. If you edit
 [`apps/gateway/web`](apps/gateway/web), run `npm ci && npm run build` there and include the regenerated
-`index.html`, `app.js`, `app.css`, and `sw.js` in [`apps/gateway/assets`](apps/gateway/assets).
+`index.html`, `app.js`, `telemetry.js`, `app.css`, and `sw.js` in [`apps/gateway/assets`](apps/gateway/assets).
 
 Gateway Sentry reporting is off by default. Set `SENTRY_DSN` in the gateway process environment
 to report panics, HTTP 5xx errors, repeated live stream reconnects, and sampled request traces.

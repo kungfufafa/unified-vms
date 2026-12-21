@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { api, message, onSessionExpired, type Health } from './api';
 import { Auth } from './Auth';
 import { Workspace } from './Workspace';
-import { initBrowserTelemetry, reportReactError } from './telemetry';
+import { initBrowserTelemetry, reportReactError, reportUncaughtReactError } from './telemetry';
 import './style.css';
 
 type Theme = 'dark' | 'light';
@@ -43,10 +43,9 @@ function App() {
   </>;
   return <Auth health={health} notice={notice} signedIn={result => { setHealth(previous => ({ version: previous?.version, authenticated: true, needs_bootstrap: false, ...result })); setNotice(''); }} theme={theme} toggleTheme={toggleTheme} />;
 }
-void initBrowserTelemetry().then(enabled => {
-  createRoot(document.getElementById('root')!, enabled ? {
-    onUncaughtError: reportReactError,
-    onCaughtError: reportReactError,
-    onRecoverableError: reportReactError,
-  } : undefined).render(<App />);
-});
+createRoot(document.getElementById('root')!, {
+  onUncaughtError: reportUncaughtReactError,
+  onCaughtError: reportReactError,
+  onRecoverableError: reportReactError,
+}).render(<App />);
+void initBrowserTelemetry();

@@ -1738,6 +1738,13 @@ fn serves_public_html_react_bundle_manifest_and_icon() {
     let html = html.body_mut().read_to_string().unwrap();
     assert!(html.contains("id=\"root\""));
     assert!(html.contains("href=\"/licenses.txt\""));
+    assert!(!html.contains("/telemetry.js"));
+    let telemetry = f.get("/telemetry.js", "");
+    assert_eq!(telemetry.status(), 200);
+    assert_eq!(
+        telemetry.headers()["content-type"],
+        "application/javascript; charset=utf-8"
+    );
     let mut licenses = f.get("/licenses.txt", "");
     assert_eq!(licenses.status(), 200);
     assert!(
