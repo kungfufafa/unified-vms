@@ -14,7 +14,8 @@ vms-media.workspace = true
 vms-storage.workspace = true
 vms-security.workspace = true
 vms-vendors.workspace = true
-tiny_http.workspace = true
+tiny_http = { workspace = true, features = ["ssl-rustls"] }
+rustls-pemfile = "0.2.1"
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

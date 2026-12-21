@@ -50,10 +50,9 @@ With the default settings, open <http://127.0.0.1:8080> **on that computer** and
 administrator if the gateway has no accounts yet. Create a site and add devices in the web app.
 The gateway uses the normal local data folder by default; pass `-- --data-dir ./gateway-data`
 to the command above for a separate catalog.
-For access from another computer or phone, put an HTTPS reverse proxy in front of the loopback
-gateway. Preserve the Host header, turn off buffering for MJPEG video, and restart the gateway
-with `--secure-cookies` after the first account is set up. Do not expose the plain HTTP listener
-to the public internet.
+For access from another computer or phone, follow the [gateway remote access guide](docs/REMOTE_ACCESS.md)
+to use Tailscale Serve, Cloudflare Tunnel, or the gateway's built-in TLS without configuring a
+separate reverse proxy. Do not expose the plain HTTP listener to the public internet.
 
 On a supported browser, open **Events & Live Alarms**, select **Watch for alarms**, then enable
 **Push notifications** and grant browser permission. Notifications can arrive with the app closed
