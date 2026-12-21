@@ -5,7 +5,7 @@ export async function initBrowserTelemetry() {
   if (navigator.doNotTrack === '1') return false;
   try {
     const response = await fetch('/api/config/telemetry', {
-      cache: 'no-store', credentials: 'omit', signal: AbortSignal.timeout(2000),
+      cache: 'no-store', credentials: 'same-origin', signal: AbortSignal.timeout(2000),
     });
     if (!response.ok) return false;
     const config = await response.json();
