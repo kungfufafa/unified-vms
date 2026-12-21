@@ -4,6 +4,7 @@ export const brands = {
   hikvision: 'Hikvision',
   ezviz: 'EZVIZ',
   generic_rtsp: 'RTSP',
+  onvif: 'ONVIF',
 } as const;
 
 export type Brand = keyof typeof brands;
@@ -50,8 +51,10 @@ export type Channel = {
   };
 };
 
+export type Certificate = { fingerprint?: string; trusted: boolean; reason?: string };
+export type CertificatePin = { host: string; port: number; fingerprint: string };
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(public status: number, message: string, public certificate?: { expected?: string; presented: string }) {
     super(message);
   }
 }
@@ -67,7 +70,7 @@ export async function request(path: string, options: RequestInit = {}, auth = tr
   if (!response.ok) {
     if (response.status === 401 && auth && !options.signal?.aborted) onExpired?.();
     const detail = await response.json().catch(() => null);
-    throw new ApiError(response.status, detail?.error || `Request failed (${response.status}).`);
+    throw new ApiError(response.status, detail?.error || `Request failed (${response.status}).`, detail?.certificate);
   }
   return response;
 }
