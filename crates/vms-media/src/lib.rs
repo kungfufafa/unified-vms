@@ -57,6 +57,13 @@ pub enum MediaSource {
         password: Option<SecretString>,
         prefer_tcp: bool,
     },
+    OnvifReplay {
+        uri: String,
+        username: Option<String>,
+        password: Option<SecretString>,
+        prefer_tcp: bool,
+        range: vms_domain::TimeRange,
+    },
     /// Any URI GStreamer can open (e.g. `file:///` for exported clips).
     Uri(String),
     GatewayMjpeg {
@@ -69,10 +76,52 @@ pub enum MediaSource {
     },
 }
 
+pub struct RtspSource<'a> {
+    pub uri: &'a str,
+    pub username: Option<&'a String>,
+    pub password: Option<&'a SecretString>,
+    pub prefer_tcp: bool,
+    pub onvif_range: Option<vms_domain::TimeRange>,
+}
+
+impl MediaSource {
+    pub fn rtsp(&self) -> Option<RtspSource<'_>> {
+        let (uri, username, password, prefer_tcp, onvif_range) = match self {
+            Self::Rtsp {
+                uri,
+                username,
+                password,
+                prefer_tcp,
+            } => (uri, username, password, prefer_tcp, None),
+            Self::OnvifReplay {
+                uri,
+                username,
+                password,
+                prefer_tcp,
+                range,
+            } => (uri, username, password, prefer_tcp, Some(*range)),
+            _ => return None,
+        };
+        Some(RtspSource {
+            uri,
+            username: username.as_ref(),
+            password: password.as_ref(),
+            prefer_tcp: *prefer_tcp,
+            onvif_range,
+        })
+    }
+}
+
 impl fmt::Debug for MediaSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Rtsp {
+                uri,
+                username,
+                prefer_tcp,
+                ..
+            }
+            | Self::OnvifReplay {
                 uri,
                 username,
                 prefer_tcp,

@@ -143,12 +143,13 @@ impl<'s> RtspAttempt<'s> {
             refused: None,
             wrong: 0,
         };
-        let MediaSource::Rtsp {
+        let Some(crate::RtspSource {
             uri,
             username: Some(user),
             password: Some(password),
             prefer_tcp,
-        } = source
+            ..
+        }) = source.rtsp()
         else {
             return Ok(attempt);
         };
@@ -158,7 +159,7 @@ impl<'s> RtspAttempt<'s> {
         attempt.sign_in = Some(SignIn {
             user: user.clone(),
             password: password.clone(),
-            tcp: *prefer_tcp,
+            tcp: prefer_tcp,
         });
         attempt.ticket = match registry().admit(key, uri, stop) {
             Admission::Go(ticket) => Some(ticket),

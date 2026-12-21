@@ -15,7 +15,9 @@ use vms_domain::*;
 use vms_security::{DeviceCredential, redact_text};
 use vms_storage::{AuditOutcome, Database};
 use vms_vendors::alarms::alarms_supported;
-use vms_vendors::{DeviceContext, ProbeResult, ProbedChannel, RtspStatus, adapter_for};
+use vms_vendors::{
+    DeviceContext, GenericRtspAdapter, ProbeResult, ProbedChannel, RtspStatus, adapter_for,
+};
 
 use crate::{AppService, note_accepted, note_refused, refused_sign_in, store_error};
 
@@ -51,6 +53,186 @@ impl CredentialChange {
 }
 
 impl AppService {
+    fn certificate_target(
+        &self,
+        draft: &Device,
+        existing: Option<&DeviceId>,
+    ) -> VmsResult<(User, String, u16)> {
+        let user = match existing {
+            Some(id) => {
+                let saved = self.db.lock().device(id);
+                let (user, device) = self.managed(saved, |d| d.site_id.clone())?;
+                if same_host(draft, &device) && draft.http_port == device.http_port {
+                    user
+                } else {
+                    self.authorize(Action::ManageDevice, &AccessTarget::global())?
+                }
+            }
+            None => self.authorize(Action::ManageDevice, &AccessTarget::global())?,
+        };
+        if !draft.https
+            || draft.vendor.uses_serial()
+            || matches!(draft.vendor, Vendor::GenericRtsp | Vendor::Ezviz)
+        {
+            return Err(VmsError::Validation(
+                "This endpoint does not use a device HTTPS certificate".into(),
+            ));
+        }
+        draft.validate()?;
+        let (host, port) = vms_vendors::pin_endpoint(&draft.host, draft.http_port);
+        Ok((user, host, port))
+    }
+
+    pub fn device_certificate(
+        &self,
+        draft: &Device,
+        existing: Option<&DeviceId>,
+    ) -> VmsResult<Option<String>> {
+        let (_, host, port) = self.certificate_target(draft, existing)?;
+        self.db.lock().device_certificate_pin(&host, port)
+    }
+
+    pub fn inspect_device_certificate(
+        &self,
+        draft: &Device,
+        existing: Option<&DeviceId>,
+    ) -> VmsResult<Option<String>> {
+        self.audit_certificate_attempt(
+            draft,
+            existing,
+            "device.certificate.inspect",
+            |host, port| {
+                let pin = self.db.lock().device_certificate_pin(host, port)?;
+                let ctx = DeviceContext::new(draft, None, &self.http);
+                let (presented, reason) = self.http.inspect_certificate(&ctx.base_url())?;
+                match pin {
+                    Some(expected) if expected != presented => Err(VmsError::CertificateMismatch {
+                        expected,
+                        presented,
+                    }),
+                    Some(_) => Ok(Some(presented)),
+                    None => match reason {
+                        None => Ok(None),
+                        Some(reason) => Err(VmsError::CertificateTrustRequired {
+                            fingerprint: presented,
+                            reason,
+                        }),
+                    },
+                }
+            },
+        )
+    }
+
+    pub fn trust_device_certificate(
+        &self,
+        draft: &Device,
+        existing: Option<&DeviceId>,
+        fingerprint: &str,
+    ) -> VmsResult<()> {
+        self.audit_certificate_attempt(draft, existing, "device.certificate.trust", |host, port| {
+            if fingerprint.len() != 64
+                || !fingerprint
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(VmsError::Validation(
+                    "Invalid SHA-256 certificate fingerprint".into(),
+                ));
+            }
+            let ctx = DeviceContext::new(draft, None, &self.http);
+            let (presented, reason) = self.http.inspect_certificate(&ctx.base_url())?;
+            if presented != fingerprint {
+                return Err(VmsError::CertificateMismatch {
+                    expected: fingerprint.to_owned(),
+                    presented,
+                });
+            }
+            if reason.is_none() {
+                return Err(VmsError::Validation(
+                    "This HTTPS certificate is already trusted by the system".into(),
+                ));
+            }
+            self.db
+                .lock()
+                .trust_device_certificate(host, port, fingerprint)
+        })
+    }
+
+    fn audit_certificate_attempt<T>(
+        &self,
+        draft: &Device,
+        existing: Option<&DeviceId>,
+        action: &str,
+        run: impl FnOnce(&str, u16) -> VmsResult<T>,
+    ) -> VmsResult<T> {
+        let (user, target, result) = match self.certificate_target(draft, existing) {
+            Ok((user, host, port)) => {
+                let result = run(&host, port);
+                (Some(user), format!("{host}:{port}"), result)
+            }
+            Err(error) => (
+                self.current_user(),
+                existing.map_or_else(|| "device draft".into(), ToString::to_string),
+                Err(error),
+            ),
+        };
+        let status = match &result {
+            Err(VmsError::CertificateTrustRequired { .. })
+                if action == "device.certificate.inspect" =>
+            {
+                AuditOutcome::Success
+            }
+            Err(VmsError::PermissionDenied { .. } | VmsError::Unauthenticated) => {
+                AuditOutcome::Denied
+            }
+            _ => outcome(&result),
+        };
+        self.audit(user.as_ref(), action, &target, status, result_code(&result));
+        result
+    }
+
+    pub fn reset_device_certificate(
+        &self,
+        draft: &Device,
+        existing: Option<&DeviceId>,
+    ) -> VmsResult<()> {
+        let (user, host, port) = self.certificate_target(draft, existing)?;
+        let result = self.db.lock().reset_device_certificate(&host, port);
+        self.audit(
+            Some(&user),
+            "device.certificate.reset",
+            &format!("{host}:{port}"),
+            outcome(&result),
+            "reset HTTPS certificate pin",
+        );
+        result
+    }
+
+    pub fn orphan_certificate_pins(&self) -> VmsResult<Vec<(String, u16, String)>> {
+        self.authorize(Action::ManageDevice, &AccessTarget::global())?;
+        self.db.lock().orphan_certificate_pins()
+    }
+
+    pub fn retire_orphan_certificate_pin(
+        &self,
+        host: &str,
+        port: u16,
+        fingerprint: &str,
+    ) -> VmsResult<()> {
+        let user = self.authorize(Action::ManageDevice, &AccessTarget::global())?;
+        let result = self
+            .db
+            .lock()
+            .retire_orphan_certificate_pin(host, port, fingerprint);
+        self.audit(
+            Some(&user),
+            "device.certificate.retire",
+            &format!("{host}:{port}"),
+            outcome(&result),
+            result_code(&result),
+        );
+        result
+    }
     /// Tests a connection to a device without saving it: probes `draft` the way adding it
     /// would and returns what was found, or the error whose [`VmsError::device_problem`]
     /// says what stopped it.
@@ -117,6 +299,45 @@ impl AppService {
             target.as_str(),
             outcome(&result),
             &detail,
+        );
+        result
+    }
+
+    pub fn test_rtsp_device(
+        &self,
+        draft: &Device,
+        path: &str,
+        credential: Option<&DeviceCredential>,
+    ) -> VmsResult<ProbeResult> {
+        let user = self.authorize(Action::ManageDevice, &AccessTarget::global())?;
+        if draft.vendor != Vendor::GenericRtsp {
+            return Err(VmsError::Validation(
+                "Expected a generic RTSP device".into(),
+            ));
+        }
+        draft.validate()?;
+        let ctx = DeviceContext::new(draft, credential, &self.http);
+        let result = GenericRtspAdapter.probe_path(&ctx, path);
+        if let Some(credential) = credential {
+            match &result {
+                Ok(probe) => note_passed(draft, credential, probe),
+                Err(e) if refused_sign_in(e) => note_refused(draft, credential),
+                _ => {}
+            }
+        }
+        if result.is_ok() {
+            lift_rejections(draft);
+        }
+        self.audit(
+            Some(&user),
+            "device.test",
+            draft.id.as_str(),
+            outcome(&result),
+            &format!(
+                "vendor=generic_rtsp host={} result={}",
+                draft.host,
+                result_code(&result)
+            ),
         );
         result
     }
@@ -290,17 +511,45 @@ impl AppService {
         let saved = db.channels(id)?;
         let verified = probe.rtsp == RtspStatus::Verified;
         let mut seen = HashSet::new();
+        let mut seen_sources = HashSet::new();
+        let mut free_indexes =
+            (1..=MAX_CHANNEL_INDEX).filter(|i| !saved.iter().any(|c| c.index == *i));
         for found in &probe.channels {
-            if !(1..=MAX_CHANNEL_INDEX).contains(&found.index) || !seen.insert(found.index) {
-                continue;
-            }
-            let channel = match saved.iter().find(|c| c.index == found.index) {
+            let current = if device.vendor == Vendor::Onvif {
+                let Some(source) = found
+                    .onvif_source_token
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if !seen_sources.insert(source) {
+                    continue;
+                }
+                saved
+                    .iter()
+                    .find(|c| c.onvif_source_token.as_deref() == Some(source))
+            } else {
+                if !(1..=MAX_CHANNEL_INDEX).contains(&found.index) || !seen.insert(found.index) {
+                    continue;
+                }
+                saved.iter().find(|c| c.index == found.index)
+            };
+            let channel = match current {
                 Some(current) => {
                     let refreshed = refreshed(current, found, verified);
                     if refreshed == *current {
                         continue;
                     }
                     refreshed
+                }
+                None if device.vendor == Vendor::Onvif => {
+                    let index = free_indexes.next().ok_or_else(|| {
+                        VmsError::Validation("No free channel indexes for ONVIF sources".into())
+                    })?;
+                    let mut channel = found.clone();
+                    channel.index = index;
+                    new_channel(id, &channel)?
                 }
                 None => new_channel(id, found)?,
             };
@@ -949,8 +1198,10 @@ fn same_alarm_input(a: &Device, channels: &[Channel], b: &Device, current: &[Cha
         && a.credential_ref == b.credential_ref
         && channels
             .iter()
-            .map(|channel| (&channel.id, channel.index))
-            .eq(current.iter().map(|channel| (&channel.id, channel.index)))
+            .map(|channel| (&channel.id, channel.index, &channel.onvif_source_token))
+            .eq(current
+                .iter()
+                .map(|channel| (&channel.id, channel.index, &channel.onvif_source_token)))
 }
 
 /// After a connection check passed, live view, playback, export and recording searches may
@@ -1047,6 +1298,7 @@ fn path_after_probe(
 /// A camera of the device that isn't saved yet, with the probed name and stream paths.
 fn new_channel(device: &DeviceId, found: &ProbedChannel) -> VmsResult<Channel> {
     let mut channel = Channel::new(device.clone(), found.index, camera_name(found))?;
+    channel.onvif_source_token = found.onvif_source_token.clone();
     channel.live_path_override = valid_path(found.live_path.clone());
     channel.sub_path_override = valid_path(found.sub_path.clone());
     Ok(channel)
@@ -1418,6 +1670,30 @@ mod tests {
     }
 
     #[test]
+    fn certificate_attempts_audit_validation_failures_and_denials() {
+        let svc = service();
+        let site = saved_site(&svc, "Jakarta HQ");
+        let mut draft = recorder(&site);
+        assert!(svc.inspect_device_certificate(&draft, None).is_err());
+        draft.https = true;
+        assert!(
+            svc.trust_device_certificate(&draft, None, "not a fingerprint")
+                .is_err()
+        );
+        sign_in_as_operator(&svc, |_| vec![]);
+        assert!(svc.trust_device_certificate(&draft, None, "").is_err());
+        assert_eq!(audited(&svc, "device.certificate.inspect")[0].0, "failed");
+        let rows = audited(&svc, "device.certificate.trust");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "failed");
+        assert_eq!(rows[1].0, "denied");
+        assert!(
+            rows.iter()
+                .all(|(_, detail)| !detail.contains("not a fingerprint"))
+        );
+    }
+
+    #[test]
     fn can_follows_role_grants_and_session_without_auditing() {
         let svc = service();
         assert!(svc.can(Action::ManageDevice));
@@ -1778,6 +2054,38 @@ mod tests {
         let stored = svc.db.lock().device(&device.id).unwrap();
         assert_eq!(stored.credential_ref, Some(key));
         assert_eq!(audited(&svc, "device.add").len(), 1);
+    }
+
+    #[test]
+    fn onvif_reprobe_keeps_channel_ids_bound_to_their_sources() {
+        let (_, svc) = store_and_service();
+        let site = saved_site(&svc, "Jakarta HQ");
+        let mut device = Device::new(site.id, "Recorder", Vendor::Onvif, "192.0.2.1");
+        let make_probe = |tokens: &[&str]| {
+            let mut result = ProbeResult::new(DeviceKind::Nvr, Utc::now());
+            result.channels = tokens
+                .iter()
+                .zip(1..)
+                .map(|(token, index)| {
+                    let mut channel = ProbedChannel::new(index, *token);
+                    channel.onvif_source_token = Some((*token).to_string());
+                    channel
+                })
+                .collect();
+            result
+        };
+        let before = svc
+            .add_device(None, &mut device, None, &make_probe(&["back", "front"]))
+            .unwrap();
+        let db = svc.db.lock();
+        let after = db
+            .write(|db| {
+                AppService::apply_probe(db, &device.id, &device, &make_probe(&["front", "yard"]))
+            })
+            .unwrap();
+        assert_eq!(before, after[..2]);
+        assert_eq!(after[2].onvif_source_token.as_deref(), Some("yard"));
+        assert_ne!(after[2].id, before[0].id);
     }
 
     #[test]

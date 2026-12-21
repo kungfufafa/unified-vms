@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { api, brands, message, type Brand, type Device, type Site } from './api';
+import { api, ApiError, brands, message, type Brand, type Certificate, type CertificatePin, type Device, type Site } from './api';
 import { BrandCard, BrandMark, Icon, nativeBrands } from './Chrome';
 import { SitePicker } from './SiteMap';
 
@@ -74,14 +74,45 @@ export function DeviceForm({ device, sites, close, saved, initialBrand, initialA
   const [clearCredential, setClearCredential] = useState(false);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState({ error: false, text: '' });
+  const [certificate, setCertificate] = useState<(Certificate & { expected?: string }) | null>(null);
   const serial = mode === 'serial';
   const generic = brand === 'generic_rtsp';
-  const web = !serial && (brand === 'hikvision' || brand === 'dahua');
+  const web = !serial && (brand === 'hikvision' || brand === 'dahua' || brand === 'onvif');
   const cloud = serial && (brand === 'hikvision' || brand === 'ezviz');
   function changeBrand(next: Brand) {
     setBrand(next);
     if (next === 'imou') setMode('serial');
-    if (next === 'generic_rtsp') setMode('local');
+    if (next === 'generic_rtsp' || next === 'onvif') setMode('local');
+  }
+  async function certificateOperation(operation: 'inspect' | 'trust' | 'reset', form: HTMLFormElement) {
+    const fields = new FormData(form);
+    const host = String(fields.get('host') ?? '').trim();
+    if (!host) { setFeedback({ error: true, text: 'Enter the device hostname or IP.' }); return; }
+    if (operation === 'reset' && !window.confirm('Reset the pin for every device using this HTTPS address and port?')) return;
+    const fingerprint = operation === 'trust' ? certificate?.fingerprint : undefined;
+    setBusy(true);
+    setFeedback({ error: false, text: '' });
+    try {
+      const data = {
+        operation, fingerprint, existing: device?.id,
+        device: {
+          id: device?.id ?? fields.get('site_id'), site_id: fields.get('site_id'),
+          name: String(fields.get('name') || 'Device'), vendor: brand, kind: 'unknown', host,
+          https: true, http_port: Number(fields.get('http_port') || 443), rtsp_port: Number(fields.get('rtsp_port') || 554),
+        },
+      };
+      const result = await api<Certificate>('/devices/certificate', { data });
+      if (operation === 'inspect') setCertificate(result);
+      if (operation === 'trust') setCertificate({ trusted: true, fingerprint });
+      if (operation === 'reset') {
+        setCertificate(null);
+        setFeedback({ error: false, text: 'Certificate pin reset. Inspect the new certificate before trusting it.' });
+      }
+    } catch (err) {
+      const pin = err instanceof ApiError ? err.certificate : undefined;
+      setCertificate(pin?.expected ? { fingerprint: pin.presented, expected: pin.expected, trusted: false } : null);
+      setFeedback({ error: true, text: message(err) });
+    } finally { setBusy(false); }
   }
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -89,7 +120,8 @@ export function DeviceForm({ device, sites, close, saved, initialBrand, initialA
     const data: Record<string, unknown> = Object.fromEntries(fields);
     for (const port of ['http_port', 'rtsp_port']) data[port] = fields.get(port) ? Number(fields.get(port)) : undefined;
     if (device && generic && data.rtsp_port !== device.rtsp_port) data.http_port = data.rtsp_port;
-    data.https = device ? https : web && https;
+    data.https = web && https;
+    if (!device && generic) data.verify_rtsp = true;
     if (device) data.clear_credential = clearCredential;
     setBusy(true);
     setFeedback({ error: false, text: device ? 'Saving…' : 'Testing connection…' });
@@ -115,8 +147,8 @@ export function DeviceForm({ device, sites, close, saved, initialBrand, initialA
   }
   return <Modal title={device ? 'Edit device' : 'Add device'} onClose={close}>
     {!device && <div className="wizard-steps">{(['brand', 'connect', 'review'] as const).map((value, index) => <span key={value} className={step === value ? 'active' : ''}><span className="step-number">{index + 1}</span>{value[0].toUpperCase() + value.slice(1)}</span>)}</div>}
-    {step === 'brand' && <><p className="muted">Choose the brand of your recorder or camera.</p><div className="brand-grid">{nativeBrands.map(value => <BrandCard key={value} brand={value} onClick={() => { changeBrand(value); setStep('connect'); }} />)}</div><div className="actions"><button onClick={() => { changeBrand('generic_rtsp'); setStep('connect'); }}>Generic RTSP</button><button onClick={close}>Cancel</button></div></>}
-    <form onSubmit={submit} hidden={step !== 'connect'}>
+    {step === 'brand' && <><p className="muted">Choose the brand of your recorder or camera.</p><div className="brand-grid">{nativeBrands.map(value => <BrandCard key={value} brand={value} onClick={() => { changeBrand(value); setStep('connect'); }} />)}</div><div className="actions"><button onClick={() => { changeBrand('onvif'); setStep('connect'); }}>ONVIF</button><button onClick={() => { changeBrand('generic_rtsp'); setStep('connect'); }}>Generic RTSP</button><button onClick={close}>Cancel</button></div></>}
+    <form onSubmit={submit} hidden={step !== 'connect'} onChange={() => setCertificate(null)}>
       <fieldset disabled={busy}>
       <label>Name<input name="name" defaultValue={device?.name} required maxLength={120} /></label>
       <div className="form-row">
@@ -127,7 +159,7 @@ export function DeviceForm({ device, sites, close, saved, initialBrand, initialA
       </div>
       <label>Connection<select name="mode" value={mode} disabled={!!device} onChange={event => setMode(event.target.value as Device['mode'])}>
         {brand !== 'imou' && <option value="local">Local IP</option>}
-        {!generic && <option value="serial">Serial number / P2P</option>}
+        {!generic && brand !== 'onvif' && <option value="serial">Serial number / P2P</option>}
       </select></label>
       <label>{serial ? 'Serial number' : 'Hostname or IP'}<input name="host" defaultValue={device?.host ?? initialAddress} required /></label>
       {!serial && <div className="form-row">
@@ -135,6 +167,19 @@ export function DeviceForm({ device, sites, close, saved, initialBrand, initialA
         <label>RTSP port<input name="rtsp_port" type="number" min="1" max="65535" defaultValue={device?.rtsp_port} placeholder="554" /></label>
       </div>}
       {web && <label className="check"><input type="checkbox" checked={https} onChange={event => setHttps(event.target.checked)} /> Use HTTPS for the device web API</label>}
+      {web && https && <section aria-label="HTTPS certificate">
+        <div className="actions">
+          <button type="button" onClick={event => { if (event.currentTarget.form) void certificateOperation('inspect', event.currentTarget.form); }}>Inspect HTTPS certificate</button>
+          {certificate?.fingerprint && !certificate.trusted && !certificate.expected && <button type="button" onClick={event => { if (event.currentTarget.form) void certificateOperation('trust', event.currentTarget.form); }}>Trust fingerprint</button>}
+          {(certificate?.expected || (certificate?.trusted && certificate.fingerprint)) && <button type="button" onClick={event => { if (event.currentTarget.form) void certificateOperation('reset', event.currentTarget.form); }}>Reset certificate pin</button>}
+        </div>
+        {certificate && <p className="muted" style={{ overflowWrap: 'anywhere' }} role="status">
+          {certificate.expected ? `Certificate changed. Pinned SHA-256: ${certificate.expected}. Presented SHA-256: ${certificate.fingerprint}.`
+            : certificate.fingerprint ? `${certificate.trusted ? 'Pinned' : 'Verify this fingerprint with the device before trusting it.'} SHA-256: ${certificate.fingerprint}`
+              : 'Certificate trusted by the system.'}
+          {certificate.reason && ` System verification: ${certificate.reason}`}
+        </p>}
+      </section>}
       <label>{cloud ? 'Regional API domain' : 'Device username'}<input name="username" autoComplete="off" disabled={clearCredential}
         placeholder={cloud ? (brand === 'hikvision' ? 'isgp-team.hikcentralconnect.com' : 'isgpopen.ezvizlife.com') : generic ? '' : 'admin'} /></label>
       <label>{cloud ? 'Cloud access token' : brand === 'imou' ? 'Safety code or device password' : brand === 'ezviz' ? 'Verification code' : generic ? 'Device password (optional)' : 'Device password'}
@@ -164,6 +209,17 @@ export function Management({ sites, devices, canManageDevices, addSite, addDevic
   onRemoveSite: (id: string) => Promise<void>; onRemove: (id: string) => Promise<void>;
 }) {
   const [target, setTarget] = useState<{ kind: 'site' | 'device'; id: string; name: string } | null>(null);
+  const [orphanPins, setOrphanPins] = useState<CertificatePin[] | null>(null);
+  const [pinError, setPinError] = useState('');
+  const [pinsBusy, setPinsBusy] = useState(false);
+  async function reviewPins(retire?: CertificatePin) {
+    setPinsBusy(true); setPinError('');
+    try {
+      if (retire) await api('/devices/certificate/orphans', { data: retire });
+      setOrphanPins(await api<CertificatePin[]>('/devices/certificate/orphans'));
+    } catch (err) { setPinError(message(err)); }
+    finally { setPinsBusy(false); }
+  }
   const [removing, setRemoving] = useState(false);
   const [error, setError] = useState('');
   function confirm(kind: 'site' | 'device', { id, name }: Site | Device) {
@@ -189,6 +245,14 @@ export function Management({ sites, devices, canManageDevices, addSite, addDevic
         {canManageDevices && <div className="actions"><button onClick={() => editSite(site)}>Edit</button>
           <button className="danger" onClick={() => confirm('site', site)}>Remove</button></div>}</li>)}</ul>
     </section>
+    {canManageDevices && <section className="panel">
+      <header className="section-head"><h2>Unused HTTPS certificate pins</h2><button disabled={pinsBusy} onClick={() => void reviewPins()}>Review pins</button></header>
+      {pinError && <p role="alert" className="error">{pinError}</p>}
+      {orphanPins?.length === 0 && <p className="muted">No unused pins.</p>}
+      <ul className="items">{orphanPins?.map(pin => <li key={JSON.stringify([pin.host, pin.port])}><div style={{ overflowWrap: 'anywhere' }}>
+        <strong>{pin.host} · port {pin.port}</strong><small>SHA-256: {pin.fingerprint}</small></div>
+        <button disabled={pinsBusy} className="danger" onClick={() => { if (window.confirm('Retire this unused HTTPS certificate pin?')) void reviewPins(pin); }}>Retire pin</button></li>)}</ul>
+    </section>}
     <section className="panel">
       <header className="section-head"><h2>Devices</h2><div className="actions">
         {findDevices && <button onClick={findDevices}><Icon name="search" />Find devices</button>}
