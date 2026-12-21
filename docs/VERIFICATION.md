@@ -14,6 +14,20 @@ check, set `UVMS_GATEWAY_URL` per the README and sign in with both an administra
 limited operator. Confirm that the operator's visible cameras and enabled controls match the
 configured grants, then unset the variable and sign in to the separate standalone workspace.
 
+## Gateway HTTPS, RTSP, and mobile Web Push
+
+Ran the gateway with `--secure-cookies` behind a local HTTPS reverse proxy in the Linux VM.
+HTTPS login returned a Secure cookie. The gateway returned HTTP 200 for live MJPEG and JPEG
+snapshots from both `rtsp://demo.kerberos.io:8554/stream` (public H.264) and a local MediaMTX
+stream fed by FFmpeg. The verification client checked the JPEG markers for both responses.
+
+In Chrome with a mobile-width viewport, started alarm watching and enabled Push notifications.
+The mock Hikvision recorder connected and emitted alarms. Chrome received the encrypted push
+via FCM and displayed a system notification; the mobile panel showed the alarm row and toast.
+VM evidence: `/home/ubuntu/evidence/mobile-alarm-controls.png`, `mobile-alarm-toast.png`,
+`chrome-received-notification.png`, `https-public-final.log`, and `https-mediamtx-final.log`
+(all in the same evidence directory). This was not a physical mobile device or recorder test.
+
 ## Automated tests (spec v2)
 Run on 2026-12-07 on macOS 27.2 (arm64) with rustc 1.99.1 and GStreamer 1.28.9 from Homebrew:
 

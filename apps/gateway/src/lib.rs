@@ -5,6 +5,7 @@ mod api;
 mod auth;
 mod exports;
 mod parity;
+mod push;
 mod streams;
 mod talk;
 #[cfg(test)]
@@ -29,12 +30,25 @@ pub struct Gateway {
     streams: streams::Pool,
     exports: exports::Exports,
     alarm_workers: Arc<Mutex<usize>>,
+    push: Option<push::Push>,
     talk: talk::Manager,
     secure_cookies: bool,
 }
 
 impl Gateway {
-    pub fn new(app: AppService, secure_cookies: bool, data_dir: &Path) -> Self {
+    pub fn new(
+        app: AppService,
+        secure_cookies: bool,
+        data_dir: &Path,
+        secrets: &dyn vms_security::SecretStore,
+    ) -> Self {
+        let push = match push::Push::new(secrets) {
+            Ok(push) => Some(push),
+            Err(error) => {
+                tracing::warn!(error = %vms_security::redact_text(&error.to_string()), "Web Push is unavailable");
+                None
+            }
+        };
         Self {
             app,
             sessions: auth::Sessions::default(),
@@ -42,6 +56,7 @@ impl Gateway {
             streams: streams::Pool::default(),
             exports: exports::Exports::new(data_dir.join("exports")),
             alarm_workers: Arc::default(),
+            push,
             talk: talk::Manager::default(),
             secure_cookies,
         }

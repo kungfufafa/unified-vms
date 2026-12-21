@@ -5,8 +5,7 @@ import { TalkButton } from './Talk';
 type Span = { range: { start: string; end: string }; kind: string };
 type Clip = { filename: string; sha256: string; bytes: number; download_url: string };
 type ExportFile = Omit<Clip, 'filename' | 'sha256'> & { name: string; modified_at: string };
-type Alarm = { channel_id: string; device_id: string; kind: string; received_at: string };
-type Alarms = { supported_devices: { id: string; name: string }[]; watching: boolean; events: Alarm[] };
+export type PlaybackRange = { start: string; end: string };
 
 const displayTime = (value: string) => new Date(value).toLocaleString();
 const size = (bytes: number) => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`;
@@ -74,7 +73,7 @@ function RecordingTools({ channel }: { channel: Channel }) {
   </section>;
 }
 
-export function CameraTools({ channel, quality }: { channel: Channel; quality: Quality }) {
+export function CameraTools({ channel, quality, preRoll }: { channel: Channel; quality: Quality; preRoll?: PlaybackRange }) {
   const [error, setError] = useState('');
   const [moving, setMoving] = useState(false);
   const live = channel.enabled && channel.capabilities.live;
@@ -101,59 +100,12 @@ export function CameraTools({ channel, quality }: { channel: Channel; quality: Q
       </>}
       {error && <p className="error" role="alert">{error}</p>}
     </section>}
+    {preRoll && channel.capabilities.recordings && <section className="panel">
+      <h2>Alarm playback</h2>
+      <img key={preRoll.start} className="alarm-playback" src={'/api' + cameraPath(channel.id, 'playback.mjpeg') + '?' + new URLSearchParams(preRoll)} alt="Alarm recording playback" />
+    </section>}
     {(channel.capabilities.recordings || channel.capabilities.export) && <RecordingTools channel={channel} />}
   </div>;
-}
-
-export function AlarmsPanel() {
-  const [status, setStatus] = useState<Alarms | null>(null);
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  const action = useRef<AbortController | null>(null);
-  const generation = useRef(0);
-  useEffect(() => {
-    const controller = new AbortController();
-    let timer: number;
-    async function poll() {
-      const epoch = generation.current;
-      try {
-        const data = await api<Alarms>('/alarms', { signal: controller.signal });
-        if (!controller.signal.aborted && !action.current && generation.current === epoch) {
-          setStatus(data);
-        }
-      } catch (err) {
-        if (!controller.signal.aborted && !action.current && generation.current === epoch) setError(message(err));
-      }
-      if (!controller.signal.aborted) timer = window.setTimeout(poll, 2500);
-    }
-    void poll();
-    return () => { controller.abort(); window.clearTimeout(timer); action.current?.abort(); };
-  }, []);
-  async function toggle() {
-    const controller = new AbortController();
-    action.current = controller;
-    generation.current++;
-    setBusy(true);
-    setError('');
-    try { setStatus(await api<Alarms>('/alarms/watch', { data: { enabled: !status?.watching }, signal: controller.signal })); }
-    catch (err) { if (!controller.signal.aborted) setError(message(err)); }
-    finally { action.current = null; if (!controller.signal.aborted) setBusy(false); }
-  }
-  return <section className="panel">
-    <header className="section-head"><h2>Live alarm events</h2>
-      <button className="alert-toggle" aria-pressed={status?.watching ?? false} disabled={busy || !status || (!status.watching && !status.supported_devices.length)}
-        onClick={() => void toggle()}>{status?.watching ? 'Stop watching' : 'Start watching'}</button>
-    </header>
-    {error && <p className="error" role="alert">{error}</p>}
-    {status ? <>
-      <p className={status.watching ? 'alarm-status watching' : 'alarm-status'}>{status.watching ? 'Watching' : 'Not watching'} · {status.supported_devices.length} supported devices</p>
-      {!status.events.length && <p className="muted">No alarm events received.</p>}
-      <ul className="items">{status.events.map((alarm, index) => <li key={`${alarm.channel_id}:${alarm.received_at}:${index}`}>
-        <div><strong>{alarm.kind}</strong><small>{status.supported_devices.find(device => device.id === alarm.device_id)?.name ?? 'Camera'}</small></div>
-        <time dateTime={alarm.received_at}>{displayTime(alarm.received_at)}</time>
-      </li>)}</ul>
-    </> : !error && <p className="muted">Loading alarms…</p>}
-  </section>;
 }
 
 export function ExportsPanel() {

@@ -757,6 +757,7 @@ mod tests {
             app.isolated_session(),
             false,
             dir.path(),
+            &vms_security::MemorySecretStore::default(),
         ));
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();

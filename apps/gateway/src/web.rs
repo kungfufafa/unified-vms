@@ -17,6 +17,10 @@ pub(crate) fn asset(path: &str) -> Option<ResponseBox> {
             "application/javascript; charset=utf-8",
         ),
         "/app.css" => (include_str!("../assets/app.css"), "text/css; charset=utf-8"),
+        "/sw.js" => (
+            include_str!("../assets/sw.js"),
+            "application/javascript; charset=utf-8",
+        ),
         "/manifest.webmanifest" => (
             include_str!("../assets/manifest.webmanifest"),
             "application/manifest+json",

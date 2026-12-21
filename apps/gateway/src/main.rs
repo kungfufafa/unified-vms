@@ -49,6 +49,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     let server = tiny_http::Server::http(&listen)?;
     tracing::info!(address = %server.server_addr(), "gateway listening");
-    Gateway::new(AppService::new(db, secrets), secure_cookies, &data_dir).serve(server)?;
+    Gateway::new(
+        AppService::new(db, secrets.clone()),
+        secure_cookies,
+        &data_dir,
+        secrets.as_ref(),
+    )
+    .serve(server)?;
     Ok(())
 }

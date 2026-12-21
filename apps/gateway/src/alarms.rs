@@ -11,14 +11,16 @@ use vms_application::{AlarmWatch, AppService, alarms_supported};
 use vms_domain::{Action, ChannelId, DeviceId, Vendor};
 
 use crate::api::{ApiError, json_response};
+use crate::push::{self, Push, SubscriptionInput, Subscriptions};
 
 const MAX_WATCHERS: usize = 32;
 const MAX_EVENTS: usize = 100;
 
 #[derive(Default)]
 pub(crate) struct Hub {
-    watchers: Mutex<Vec<Arc<Watcher>>>,
+    watchers: Arc<Mutex<Vec<Arc<Watcher>>>>,
     events: Arc<Mutex<VecDeque<Event>>>,
+    subscriptions: Subscriptions,
 }
 
 struct Watcher {
@@ -64,7 +66,11 @@ fn supported(app: &AppService) -> Result<Vec<SupportedDevice>, ApiError> {
 }
 
 impl Hub {
-    pub(crate) fn status(&self, app: &AppService) -> Result<ResponseBox, ApiError> {
+    pub(crate) fn status(
+        &self,
+        app: &AppService,
+        push_available: bool,
+    ) -> Result<ResponseBox, ApiError> {
         let mut supported = supported(app)?;
         let watching = {
             let watchers = self.watchers.lock();
@@ -86,7 +92,7 @@ impl Hub {
             .collect();
         Ok(json_response(
             200,
-            serde_json::json!({ "supported_devices": supported, "watching": watching, "events": events }),
+            serde_json::json!({ "supported_devices": supported, "watching": watching, "events": events, "push_available": push_available }),
         ))
     }
 
@@ -94,6 +100,7 @@ impl Hub {
         &self,
         app: &Arc<AppService>,
         busy: &Arc<Mutex<usize>>,
+        push: Option<&Push>,
     ) -> Result<(), ApiError> {
         let mut watchers = self.watchers.lock();
         watchers.retain(|watcher| !watcher.stop.load(Ordering::Acquire));
@@ -117,7 +124,10 @@ impl Hub {
                 connected: AtomicBool::new(false),
             });
             let worker = watcher.clone();
+            let all_watchers = self.watchers.clone();
             let events = self.events.clone();
+            let subscriptions = self.subscriptions.clone();
+            let push = push.cloned();
             let app = app.clone();
             if let Err(error) = thread::Builder::new().spawn(move || {
                 let _permit = permit;
@@ -125,17 +135,29 @@ impl Hub {
                     AlarmWatch::Connected => worker.connected.store(true, Ordering::Release),
                     AlarmWatch::Disconnected => worker.connected.store(false, Ordering::Release),
                     AlarmWatch::Alarm(channel_id, kind) => {
-                        let mut events = events.lock();
-                        if worker.stop.load(Ordering::Acquire) {
-                            return;
+                        let event = Event { device_id: worker.id.clone(), channel_id, kind: kind.label(), received_at: Utc::now() };
+                        {
+                            let mut events = events.lock();
+                            if worker.stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if events.len() == MAX_EVENTS {
+                                events.pop_back();
+                            }
+                            events.push_front(event.clone());
                         }
-                        if events.len() == MAX_EVENTS {
-                            events.pop_back();
+                        if let Some(push) = &push
+                            && !worker.stop.load(Ordering::Acquire)
+                        {
+                            push.enqueue(&subscriptions, &event);
                         }
-                        events.push_front(Event { device_id: worker.id.clone(), channel_id, kind: kind.label(), received_at: Utc::now() });
                     }
                 });
+                let watchers = all_watchers.lock();
                 worker.stop.store(true, Ordering::Release);
+                if !watchers.iter().any(|watcher| !watcher.stop.load(Ordering::Acquire)) {
+                    subscriptions.lock().clear();
+                }
                 if let Err(error) = result {
                     tracing::debug!(device_id = %worker.id, error = %vms_security::redact_text(&error.to_string()), "alarm watcher stopped");
                 }
@@ -152,9 +174,48 @@ impl Hub {
     }
 
     pub(crate) fn stop(&self) {
-        for watcher in self.watchers.lock().drain(..) {
+        let mut watchers = self.watchers.lock();
+        self.subscriptions.lock().clear();
+        for watcher in watchers.drain(..) {
             watcher.stop.store(true, Ordering::Release);
         }
+    }
+
+    pub(crate) fn authorize_push(&self, app: &AppService) -> Result<(), ApiError> {
+        if supported(app)?.is_empty() {
+            return Err(ApiError::new(
+                403,
+                "No supported recorder is available to watch.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn subscribe(
+        &self,
+        app: &AppService,
+        input: SubscriptionInput,
+    ) -> Result<(), ApiError> {
+        self.authorize_push(app)?;
+        let watchers = self.watchers.lock();
+        if !watchers
+            .iter()
+            .any(|watcher| !watcher.stop.load(Ordering::Acquire))
+        {
+            return Err(ApiError::new(
+                409,
+                "Start watching for alarms before enabling push notifications.",
+            ));
+        }
+        push::subscribe(&self.subscriptions, input)
+    }
+
+    pub(crate) fn unsubscribe(&self, endpoint: &str) {
+        push::unsubscribe(&self.subscriptions, endpoint);
+    }
+
+    pub(crate) fn subscribed(&self, endpoint: &str) -> bool {
+        push::subscribed(&self.subscriptions, endpoint)
     }
 }
 

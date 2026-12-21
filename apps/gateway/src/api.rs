@@ -126,7 +126,8 @@ impl Gateway {
         if !path.starts_with("/api/") {
             return Err(ApiError::new(404, "Not found."));
         }
-        if method != Method::Get && !same_origin(request) {
+        if (method != Method::Get || path == "/api/push/vapid-public-key") && !same_origin(request)
+        {
             return Err(ApiError::new(403, "Cross-origin requests are not allowed."));
         }
         match (&method, path) {
@@ -228,16 +229,51 @@ impl Gateway {
         match (&method, path) {
             (Method::Get, "/api/catalog") => catalog(app),
             (Method::Get, "/api/exports") => self.exports.list(app),
-            (Method::Get, "/api/alarms") => session.alarms.status(app),
+            (Method::Get, "/api/alarms") => session.alarms.status(app, self.push.is_some()),
+            (Method::Get, "/api/push/vapid-public-key") => {
+                let push = self.push.as_ref().ok_or_else(|| {
+                    ApiError::new(503, "Web Push is unavailable on this gateway.")
+                })?;
+                session.alarms.authorize_push(app)?;
+                Ok(json_response(200, json!({ "public_key": push.public_key })))
+            }
+            (
+                Method::Post,
+                "/api/push/subscribe" | "/api/push/unsubscribe" | "/api/push/status",
+            ) if self.push.is_none() => Err(ApiError::new(
+                503,
+                "Web Push is unavailable on this gateway.",
+            )),
+            (Method::Post, "/api/push/subscribe") => {
+                session.alarms.subscribe(app, json_body(request)?)?;
+                Ok(Response::empty(204).boxed())
+            }
+            (Method::Post, "/api/push/unsubscribe" | "/api/push/status") => {
+                #[derive(Deserialize)]
+                struct Endpoint {
+                    endpoint: String,
+                }
+                let input: Endpoint = json_body(request)?;
+                if path == "/api/push/status" {
+                    return Ok(json_response(
+                        200,
+                        json!({ "subscribed": session.alarms.subscribed(&input.endpoint) }),
+                    ));
+                }
+                session.alarms.unsubscribe(&input.endpoint);
+                Ok(Response::empty(204).boxed())
+            }
             (Method::Get, "/api/talk/status") => Ok(self.talk.status(&session)),
             (Method::Post, "/api/alarms/watch") => {
                 let input: AlarmInput = json_body(request)?;
                 if input.enabled {
-                    session.alarms.start(app, &self.alarm_workers)?;
+                    session
+                        .alarms
+                        .start(app, &self.alarm_workers, self.push.as_ref())?;
                 } else {
                     session.alarms.stop();
                 }
-                session.alarms.status(app)
+                session.alarms.status(app, self.push.is_some())
             }
             (Method::Get, "/api/sites") => Ok(json_response(200, app.sites()?)),
             (Method::Post, "/api/sites") => {
