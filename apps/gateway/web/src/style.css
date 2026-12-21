@@ -304,8 +304,8 @@ dd { margin: 0; } dt { color: var(--muted); }
   .focus-stage .playback-shell { flex: none; }
   .focus-stage .focus-video { flex: none; height: 45dvh; min-height: 200px; }
   .video-toolbar, .playback-controls { justify-content: flex-start; padding: 8px; }
-  .focus-stage button, .focus-stage .button, .camera-tools button, .camera-tools .button, .camera-tools input:not([type="checkbox"]), .camera-tools select, .export-actions button, .export-actions .button, .quick-ranges button, .span-item button { min-height: 44px; }
-  .focus-stage button, .focus-stage .button, .camera-tools button, .camera-tools .button, .export-actions button, .export-actions .button, .quick-ranges button, .span-item button { min-width: 44px; }
+  .focus-stage button, .focus-stage .button, .camera-tools button, .camera-tools .button, .camera-tools input:not([type="checkbox"]), .camera-tools select, .export-actions button, .export-actions .button, .quick-ranges button, .span-item button, .section-head button, .section-head .button { min-height: 44px; }
+  .focus-stage button, .focus-stage .button, .camera-tools button, .camera-tools .button, .export-actions button, .export-actions .button, .quick-ranges button, .span-item button, .section-head button, .section-head .button { min-width: 44px; }
   .topbar.has-focus .grid-selector, .topbar.has-focus .view-tab[aria-pressed="false"], .topbar.has-focus .wall-site { display: none; }
   .topbar .view-tab { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .camera-tools { padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); }
