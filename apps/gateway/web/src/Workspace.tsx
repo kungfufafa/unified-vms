@@ -90,15 +90,23 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
   }, [refreshLayouts]);
   useEffect(() => {
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
+    const { signal } = controller;
+    const timeout = window.setTimeout(() => {
+      controller.abort();
+      setCatalogError('The request timed out.');
+      setCatalogLoading(false);
+    }, 15_000);
     setCatalogLoading(true);
     setCatalogError('');
     void fetchLocations(signal).then(locations => {
       if (!signal.aborted) setCatalog(catalog => ({ ...catalog, ...locations }));
     }).catch(err => {
-      if (!controller.signal.aborted) setCatalogError(message(err));
-    }).finally(() => { if (!controller.signal.aborted) setCatalogLoading(false); });
-    return () => controller.abort();
+      if (!signal.aborted) setCatalogError(message(err));
+    }).finally(() => {
+      window.clearTimeout(timeout);
+      if (!signal.aborted) setCatalogLoading(false);
+    });
+    return () => { window.clearTimeout(timeout); controller.abort(); };
   }, [catalogRequest, fetchLocations]);
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
