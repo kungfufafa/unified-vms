@@ -199,6 +199,7 @@ fn main() {
     use_bundled_gstreamer(&dir);
     // Before any other thread starts, so every thread reports through the same client.
     let _sentry = telemetry::init();
+    let diagnostics = vms_diagnostics::Journal::default();
     {
         use tracing_subscriber::prelude::*;
         // The HTTP client logs raw request bytes, Digest answers included, at debug and
@@ -212,6 +213,7 @@ fn main() {
             );
         tracing_subscriber::registry()
             .with(tracing_subscriber::fmt::layer().with_filter(filter))
+            .with(diagnostics.layer())
             .with(telemetry::layers())
             .init();
     }
@@ -236,11 +238,15 @@ fn main() {
                 Ok(n) if n > 0 => tracing::warn!(count = n, "marked interrupted exports as failed"),
                 _ => {}
             }
-            Arc::new(AppService::new(db, vms_security::platform_store(&dir))).into()
+            Arc::new(
+                AppService::new(db, vms_security::platform_store(&dir))
+                    .with_diagnostics(diagnostics),
+            )
+            .into()
         }
         Err(_) => fatal("UVMS_GATEWAY_URL is not valid text".into()),
     };
-    tracing::info!(data_dir = %dir.display(), backend = app.secret_backend(), "starting Unified VMS");
+    tracing::info!(name: "desktop.started", data_dir = %dir.display(), backend = app.secret_backend(), "starting Unified VMS");
     drop(startup);
 
     Application::new()

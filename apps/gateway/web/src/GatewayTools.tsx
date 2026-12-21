@@ -1,7 +1,40 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { api, brands, message, type Brand } from './api';
+import { api, brands, message, request, type Brand } from './api';
 import { Modal } from './Catalog';
 import { Icon } from './Chrome';
+
+export function Diagnostics() {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  async function download() {
+    setBusy(true);
+    setError('');
+    try {
+      const response = await request('/diagnostics/export', { method: 'POST' });
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'unified-vms-diagnostics.json';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    } catch (err) {
+      setError(message(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <section className="panel">
+    <header className="section-head">
+      <div><h2>Diagnostics</h2><p className="muted">Sanitized logs, system information, and device counts for support.</p></div>
+      <button disabled={busy} onClick={() => void download()}><Icon name="download" />{busy ? 'Preparing…' : 'Download diagnostics'}</button>
+    </header>
+    {error && <p className="error" role="alert">{error}</p>}
+  </section>;
+}
 
 const categories = { all: 'All', sign_in: 'Sign-ins', device: 'Devices', video: 'Video', users: 'Users' } as const;
 type AuditRow = { seq: number; at: string; username: string | null; action: string; target: string; outcome: string; detail: string; hash: string };
