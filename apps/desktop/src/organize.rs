@@ -868,9 +868,6 @@ impl Root {
             })));
         }
 
-        if self.app.remote().is_some() {
-            return out;
-        }
         out = out.child(section("Saved layouts")).child(
             div()
                 .flex()
