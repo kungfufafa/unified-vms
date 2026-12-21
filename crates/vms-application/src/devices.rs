@@ -97,20 +97,28 @@ impl AppService {
         draft: &Device,
         existing: Option<&DeviceId>,
     ) -> VmsResult<Option<String>> {
-        let pin = self.device_certificate(draft, existing)?;
-        let ctx = DeviceContext::new(draft, None, &self.http);
-        let (presented, platform_trusted) = self.http.inspect_certificate(&ctx.base_url())?;
-        match pin {
-            Some(expected) if expected != presented => Err(VmsError::CertificateMismatch {
-                expected,
-                presented,
-            }),
-            Some(_) => Ok(Some(presented)),
-            None if platform_trusted => Ok(None),
-            None => Err(VmsError::CertificateUntrusted {
-                fingerprint: presented,
-            }),
-        }
+        self.audit_certificate_attempt(
+            draft,
+            existing,
+            "device.certificate.inspect",
+            |host, port| {
+                let pin = self.db.lock().device_certificate_pin(host, port)?;
+                let ctx = DeviceContext::new(draft, None, &self.http);
+                let (presented, platform_trusted) =
+                    self.http.inspect_certificate(&ctx.base_url())?;
+                match pin {
+                    Some(expected) if expected != presented => Err(VmsError::CertificateMismatch {
+                        expected,
+                        presented,
+                    }),
+                    Some(_) => Ok(Some(presented)),
+                    None if platform_trusted => Ok(None),
+                    None => Err(VmsError::CertificateUntrusted {
+                        fingerprint: presented,
+                    }),
+                }
+            },
+        )
     }
 
     pub fn trust_device_certificate(
@@ -119,40 +127,65 @@ impl AppService {
         existing: Option<&DeviceId>,
         fingerprint: &str,
     ) -> VmsResult<()> {
-        let (user, host, port) = self.certificate_target(draft, existing)?;
-        if fingerprint.len() != 64
-            || !fingerprint
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(VmsError::Validation(
-                "Invalid SHA-256 certificate fingerprint".into(),
-            ));
-        }
-        let ctx = DeviceContext::new(draft, None, &self.http);
-        let (presented, platform_trusted) = self.http.inspect_certificate(&ctx.base_url())?;
-        if presented != fingerprint {
-            return Err(VmsError::CertificateMismatch {
-                expected: fingerprint.to_owned(),
-                presented,
-            });
-        }
-        if platform_trusted {
-            return Err(VmsError::Validation(
-                "This HTTPS certificate is already trusted by the system".into(),
-            ));
-        }
-        let result = self
-            .db
-            .lock()
-            .trust_device_certificate(&host, port, fingerprint);
-        self.audit(
-            Some(&user),
-            "device.certificate.trust",
-            &format!("{host}:{port}"),
-            outcome(&result),
-            fingerprint,
-        );
+        self.audit_certificate_attempt(draft, existing, "device.certificate.trust", |host, port| {
+            if fingerprint.len() != 64
+                || !fingerprint
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(VmsError::Validation(
+                    "Invalid SHA-256 certificate fingerprint".into(),
+                ));
+            }
+            let ctx = DeviceContext::new(draft, None, &self.http);
+            let (presented, platform_trusted) = self.http.inspect_certificate(&ctx.base_url())?;
+            if presented != fingerprint {
+                return Err(VmsError::CertificateMismatch {
+                    expected: fingerprint.to_owned(),
+                    presented,
+                });
+            }
+            if platform_trusted {
+                return Err(VmsError::Validation(
+                    "This HTTPS certificate is already trusted by the system".into(),
+                ));
+            }
+            self.db
+                .lock()
+                .trust_device_certificate(host, port, fingerprint)
+        })
+    }
+
+    fn audit_certificate_attempt<T>(
+        &self,
+        draft: &Device,
+        existing: Option<&DeviceId>,
+        action: &str,
+        run: impl FnOnce(&str, u16) -> VmsResult<T>,
+    ) -> VmsResult<T> {
+        let (user, target, result) = match self.certificate_target(draft, existing) {
+            Ok((user, host, port)) => {
+                let result = run(&host, port);
+                (Some(user), format!("{host}:{port}"), result)
+            }
+            Err(error) => (
+                self.current_user(),
+                existing.map_or_else(|| "device draft".into(), ToString::to_string),
+                Err(error),
+            ),
+        };
+        let status = match &result {
+            Err(VmsError::CertificateUntrusted { .. })
+                if action == "device.certificate.inspect" =>
+            {
+                AuditOutcome::Success
+            }
+            Err(VmsError::PermissionDenied { .. } | VmsError::Unauthenticated) => {
+                AuditOutcome::Denied
+            }
+            _ => outcome(&result),
+        };
+        self.audit(user.as_ref(), action, &target, status, result_code(&result));
         result
     }
 
@@ -1606,6 +1639,30 @@ mod tests {
         svc.create_user(&op, PW, &grants(&op)).unwrap();
         svc.logout();
         svc.login("op", PW).unwrap();
+    }
+
+    #[test]
+    fn certificate_attempts_audit_validation_failures_and_denials() {
+        let svc = service();
+        let site = saved_site(&svc, "Jakarta HQ");
+        let mut draft = recorder(&site);
+        assert!(svc.inspect_device_certificate(&draft, None).is_err());
+        draft.https = true;
+        assert!(
+            svc.trust_device_certificate(&draft, None, "not a fingerprint")
+                .is_err()
+        );
+        sign_in_as_operator(&svc, |_| vec![]);
+        assert!(svc.trust_device_certificate(&draft, None, "").is_err());
+        assert_eq!(audited(&svc, "device.certificate.inspect")[0].0, "failed");
+        let rows = audited(&svc, "device.certificate.trust");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "failed");
+        assert_eq!(rows[1].0, "denied");
+        assert!(
+            rows.iter()
+                .all(|(_, detail)| !detail.contains("not a fingerprint"))
+        );
     }
 
     #[test]

@@ -345,9 +345,7 @@ impl Gateway {
                         Err(error) => Err(error.into()),
                     },
                     CertificateOperation::Trust => {
-                        let pin = input.fingerprint.as_deref().ok_or_else(|| {
-                            ApiError::invalid("A SHA-256 fingerprint is required.")
-                        })?;
+                        let pin = input.fingerprint.as_deref().unwrap_or_default();
                         app.trust_device_certificate(&input.device, existing, pin)?;
                         Ok(json_response(200, json!({})))
                     }
