@@ -89,6 +89,8 @@ struct BufferState {
     fragments: VecDeque<Fmp4Fragment>,
     next_seq: u64,
     ended: bool,
+    /// The pipeline feeding `generation` is shutting down.
+    closed: bool,
 }
 
 struct Shared {
@@ -101,6 +103,24 @@ struct Shared {
 }
 
 impl Shared {
+    fn new(end_on_eos: bool) -> Self {
+        Self {
+            state: Mutex::new(SessionState::Idle),
+            stats: Mutex::new(Fmp4Stats::default()),
+            buffer: Mutex::new(BufferState {
+                generation: 0,
+                init: None,
+                fragments: VecDeque::with_capacity(MAX_BUFFERED_FRAGMENTS),
+                next_seq: 0,
+                ended: false,
+                closed: false,
+            }),
+            ready: Condvar::new(),
+            stop: AtomicBool::new(false),
+            end_on_eos,
+        }
+    }
+
     fn set_state(&self, s: SessionState) {
         let mut cur = self.state.lock();
         if *cur != s {
@@ -122,6 +142,7 @@ impl Shared {
         buf.fragments.clear();
         buf.next_seq = 0;
         buf.ended = false;
+        buf.closed = false;
         let generation = buf.generation;
         drop(buf);
         self.ready.notify_all();
@@ -131,6 +152,22 @@ impl Shared {
     fn mark_ended(&self) {
         self.buffer.lock().ended = true;
         self.ready.notify_all();
+    }
+
+    /// The pipeline feeding `generation` is shutting down: its producer stops waiting for room.
+    fn close(&self, generation: u64) {
+        let mut buf = self.buffer.lock();
+        if buf.generation == generation {
+            buf.closed = true;
+        }
+        drop(buf);
+        self.ready.notify_all();
+    }
+
+    /// Whether the playback reader has let the queue fill, so the producer waits on the reader
+    /// rather than on the camera.
+    fn held_by_reader(&self) -> bool {
+        self.end_on_eos && self.buffer.lock().fragments.len() >= MAX_BUFFERED_FRAGMENTS
     }
 
     fn push_init(&self, generation: u64, bytes: Vec<u8>, codec: String) {
@@ -158,6 +195,21 @@ impl Shared {
         drop(stats);
 
         let mut buf = self.buffer.lock();
+        if self.end_on_eos {
+            // The playback reader must get every fragment: wait for it to make room instead of
+            // evicting. Once the pipeline shuts down or the session stops nothing more joins the
+            // queue, so a fragment dropped then never leaves a gap.
+            while buf.generation == generation
+                && !buf.closed
+                && !self.stopped()
+                && buf.fragments.len() >= MAX_BUFFERED_FRAGMENTS
+            {
+                self.ready.wait_for(&mut buf, Duration::from_millis(100));
+            }
+            if buf.closed || self.stopped() {
+                return;
+            }
+        }
         if buf.generation != generation {
             return;
         }
@@ -185,20 +237,7 @@ pub struct Fmp4Session {
 
 impl Fmp4Session {
     pub fn start(source: MediaSource, cfg: Fmp4Config) -> Self {
-        let shared = Arc::new(Shared {
-            state: Mutex::new(SessionState::Idle),
-            stats: Mutex::new(Fmp4Stats::default()),
-            buffer: Mutex::new(BufferState {
-                generation: 0,
-                init: None,
-                fragments: VecDeque::with_capacity(MAX_BUFFERED_FRAGMENTS),
-                next_seq: 0,
-                ended: false,
-            }),
-            ready: Condvar::new(),
-            stop: AtomicBool::new(false),
-            end_on_eos: cfg.end_on_eos,
-        });
+        let shared = Arc::new(Shared::new(cfg.end_on_eos));
         let worker = Arc::clone(&shared);
         let thread = thread::Builder::new()
             .name("vms-fmp4".into())
@@ -254,7 +293,9 @@ impl Fmp4Session {
     /// Waits for the next fragment after `after_seq` in `generation`.
     /// For live sessions (`end_on_eos == false`), `after_seq == 0` starts at the latest
     /// buffered fragment so viewers join at the live edge; for playback (`end_on_eos == true`),
-    /// `after_seq == 0` starts from the oldest buffered fragment so nothing is skipped.
+    /// `after_seq == 0` starts from the oldest buffered fragment so nothing is skipped. Playback
+    /// has a single reader, so asking for the fragment after `after_seq` frees the room of those
+    /// up to it for the producer.
     pub fn next_fragment(
         &self,
         generation: u64,
@@ -264,6 +305,13 @@ impl Fmp4Session {
     ) -> FragmentWait {
         let deadline = Instant::now() + timeout;
         let mut buf = self.shared.buffer.lock();
+        if self.shared.end_on_eos && buf.generation == generation {
+            let queued = buf.fragments.len();
+            buf.fragments.retain(|fragment| fragment.seq > after_seq);
+            if buf.fragments.len() < queued {
+                self.shared.ready.notify_all();
+            }
+        }
         loop {
             if buf.generation != generation {
                 return FragmentWait::Reset;
@@ -327,11 +375,18 @@ enum Outcome {
     },
 }
 
-struct PipelineGuard(gst::Pipeline);
+struct PipelineGuard {
+    pipeline: gst::Pipeline,
+    shared: Arc<Shared>,
+    generation: u64,
+}
 
 impl Drop for PipelineGuard {
     fn drop(&mut self) {
-        let _ = self.0.set_state(gst::State::Null);
+        // A producer waiting on the playback reader holds the streaming thread, which Null waits
+        // for: release it first.
+        self.shared.close(self.generation);
+        let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
 
@@ -576,7 +631,11 @@ fn run_once(shared: &Arc<Shared>, source: &MediaSource, cfg: &Fmp4Config) -> Out
             .build(),
     );
 
-    let _guard = PipelineGuard(pipeline.clone());
+    let _guard = PipelineGuard {
+        pipeline: pipeline.clone(),
+        shared: Arc::clone(shared),
+        generation,
+    };
     if let Err(err) = pipeline.set_state(gst::State::Playing) {
         return failed(FailureKind::Unknown, err.to_string(), false);
     }
@@ -630,6 +689,10 @@ fn run_once(shared: &Arc<Shared>, source: &MediaSource, cfg: &Fmp4Config) -> Out
                 "timed out waiting for H.264 stream",
                 false,
             );
+        }
+        if shared.held_by_reader() {
+            // A slow playback reader, not the camera, is holding the stream back.
+            *last_activity.lock() = Instant::now();
         }
         if had && last_activity.lock().elapsed() > cfg.stall_timeout {
             shared.set_state(SessionState::Stalled);
@@ -1029,28 +1092,15 @@ fn extract_avc_codec(moov: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
 
     use super::*;
 
     /// A session with no pipeline: the test drives `Shared` as the media worker would.
     fn bare_session(end_on_eos: bool) -> Fmp4Session {
-        let shared = Arc::new(Shared {
-            state: Mutex::new(SessionState::Idle),
-            stats: Mutex::new(Fmp4Stats::default()),
-            buffer: Mutex::new(BufferState {
-                generation: 0,
-                init: None,
-                fragments: VecDeque::new(),
-                next_seq: 0,
-                ended: false,
-            }),
-            ready: Condvar::new(),
-            stop: AtomicBool::new(false),
-            end_on_eos,
-        });
         Fmp4Session {
-            shared,
+            shared: Arc::new(Shared::new(end_on_eos)),
             thread: None,
         }
     }
@@ -1093,6 +1143,132 @@ mod tests {
         assert_eq!(payloads, (1..=20).collect::<Vec<u8>>());
         assert_eq!(pushed_before_reader, MAX_BUFFERED_FRAGMENTS);
         producer.join().unwrap();
+    }
+
+    /// Runs `work` on its own thread; the receiver hears when it finishes.
+    fn spawn_done(work: impl FnOnce() + Send + 'static) -> mpsc::Receiver<()> {
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            work();
+            let _ = done.send(());
+        });
+        finished
+    }
+
+    #[test]
+    fn live_viewers_join_at_the_edge_without_holding_the_camera() {
+        let session = bare_session(false);
+        let shared = Arc::clone(&session.shared);
+        let generation = shared.begin_generation();
+        let camera = Arc::clone(&shared);
+        let finished = spawn_done(move || {
+            for payload in 1..=20u8 {
+                camera.push_fragment(generation, vec![payload]);
+            }
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "nobody watching must not hold a live camera back"
+        );
+
+        let FragmentWait::Fragment(edge) =
+            session.next_fragment(generation, 0, Duration::ZERO, || true)
+        else {
+            panic!("a live viewer joins at the newest fragment");
+        };
+        assert_eq!(edge.bytes[0], 20);
+        shared.push_fragment(generation, vec![21]);
+        let FragmentWait::Fragment(next) =
+            session.next_fragment(generation, edge.seq, Duration::ZERO, || true)
+        else {
+            panic!("the viewer follows the live edge");
+        };
+        assert_eq!(next.bytes[0], 21);
+    }
+
+    #[test]
+    fn slow_playback_reader_gets_everything_while_the_producer_stays_a_queue_ahead() {
+        let session = bare_session(true);
+        let shared = Arc::clone(&session.shared);
+        let generation = shared.begin_generation();
+        let pushed = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&pushed);
+        let producer = thread::spawn(move || {
+            for payload in 1..=40u8 {
+                shared.push_fragment(generation, vec![payload]);
+                counter.fetch_add(1, Ordering::AcqRel);
+            }
+            shared.mark_ended();
+        });
+
+        let mut payloads = Vec::new();
+        let mut last_seq = 0;
+        while let FragmentWait::Fragment(fragment) =
+            session.next_fragment(generation, last_seq, Duration::from_secs(5), || true)
+        {
+            last_seq = fragment.seq;
+            payloads.push(fragment.bytes[0]);
+            thread::sleep(Duration::from_millis(5));
+            assert!(pushed.load(Ordering::Acquire) <= payloads.len() + MAX_BUFFERED_FRAGMENTS);
+        }
+
+        assert_eq!(payloads, (1..=40).collect::<Vec<u8>>());
+        producer.join().unwrap();
+    }
+
+    /// Fills a playback queue with payloads 1 to 16, then starts pushing payload 17, which must
+    /// wait for the reader.
+    fn held_producer(session: &Fmp4Session) -> (u64, mpsc::Receiver<()>) {
+        let shared = Arc::clone(&session.shared);
+        let generation = shared.begin_generation();
+        for payload in 1..=MAX_BUFFERED_FRAGMENTS as u8 {
+            shared.push_fragment(generation, vec![payload]);
+        }
+        let finished = spawn_done(move || {
+            shared.push_fragment(generation, vec![MAX_BUFFERED_FRAGMENTS as u8 + 1]);
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a full playback queue holds the producer"
+        );
+        (generation, finished)
+    }
+
+    #[test]
+    fn dropping_a_playback_session_releases_a_waiting_producer() {
+        let session = bare_session(true);
+        let (_, finished) = held_producer(&session);
+        drop(session);
+        assert!(finished.recv_timeout(Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn pipeline_shutdown_releases_a_waiting_producer_without_a_gap() {
+        let session = bare_session(true);
+        let (generation, finished) = held_producer(&session);
+        session.shared.close(generation);
+        assert!(finished.recv_timeout(Duration::from_secs(2)).is_ok());
+
+        // Reading frees room, yet a late fragment from the closing pipeline must not follow
+        // the one it dropped.
+        let first = session.next_fragment(generation, 1, Duration::ZERO, || true);
+        assert!(matches!(first, FragmentWait::Fragment(_)));
+        session.shared.push_fragment(generation, vec![0xfe]);
+        session.shared.mark_ended();
+        assert_eq!(
+            read_to_end(&session, generation),
+            (2..=MAX_BUFFERED_FRAGMENTS as u8).collect::<Vec<u8>>()
+        );
+    }
+
+    #[test]
+    fn a_new_generation_releases_a_waiting_producer() {
+        let session = bare_session(true);
+        let (_, finished) = held_producer(&session);
+        let next = session.shared.begin_generation();
+        assert!(finished.recv_timeout(Duration::from_secs(2)).is_ok());
+        session.shared.mark_ended();
+        assert!(read_to_end(&session, next).is_empty());
     }
 
     fn mk_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
