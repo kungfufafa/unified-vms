@@ -92,6 +92,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
   const openCamera = (id: string) => { setFocus(id); setView('live'); setJump(false); if (window.innerWidth < 768) setDrawer(false); };
   const selectView = (next: View) => { setView(next); setAccount(false); setJump(false); if (window.innerWidth < 768) setDrawer(false); };
   const resetWall = () => { setActive(undefined); setEditing(false); setSelectedTile(0); setPage(0); setFocus(null); setView('live'); };
+  const resetFilteredWall = () => { if (!active) resetWall(); };
   const saved = async () => {
     await refresh();
     setModal(current => {
@@ -209,7 +210,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
           <div className="drawer-tabs"><span className="active">Sites</span><button title="Manage sites and devices" onClick={() => selectView('manage')}>Manage</button></div>
         </header>
         <div className="sources">
-          {channels.length > 0 && <div className="source-filters"><select aria-label="Filter by site" value={siteId} onChange={event => { setSite(event.target.value); resetWall(); }}><option value="">All sites</option>{sites.map(site => <option key={site.id} value={site.id}>{site.name}</option>)}</select><select aria-label="Filter by brand" value={brand} onChange={event => { setBrand(event.target.value as Brand | 'all'); resetWall(); }}><option value="all">All brands</option>{Object.entries(brands).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></div>}
+          {channels.length > 0 && <div className="source-filters"><select aria-label="Filter by site" value={siteId} onChange={event => { setSite(event.target.value); resetFilteredWall(); }}><option value="">All sites</option>{sites.map(site => <option key={site.id} value={site.id}>{site.name}</option>)}</select><select aria-label="Filter by brand" value={brand} onChange={event => { setBrand(event.target.value as Brand | 'all'); resetFilteredWall(); }}><option value="all">All brands</option>{Object.entries(brands).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></div>}
           {sites.filter(site => !siteId || site.id === siteId).map(site => <details open key={site.id} className="source-site"><summary><Icon name="chevron-down" /><span>{site.name}</span><span className="meta">{devices.filter(device => device.site_id === site.id).length}</span></summary>{devices.filter(device => device.site_id === site.id && (brand === 'all' || device.brand === brand)).map(device => {
             const deviceChannels = filtered.filter(channel => channel.device_id === device.id);
             if (query && !deviceChannels.length) return null;
@@ -241,7 +242,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
               <button disabled={layoutBusy} onClick={() => void openLayout(active.id)}>Cancel edit</button>
               <button className="primary" disabled={layoutBusy} onClick={() => void saveLayout(true)}>Update layout</button>
             </> : <button disabled={layoutBusy} onClick={() => setEditing(true)}>Edit layout</button>)}
-          </div>}<Wall key={`${layout}:${current}:${quality}:${retry}:${brand}:${siteId}:${active?.id ?? 'free'}`} channels={wallChannels} columns={layout} quality={quality} onFocus={openCamera}
+          </div>}<Wall key={`${layout}:${quality}:${retry}:${active?.id ?? `${current}:${brand}:${siteId}`}`} channels={wallChannels} columns={layout} quality={quality} onFocus={openCamera}
             selected={selectedTile} onSelect={editing && !layoutBusy ? setSelectedTile : undefined} />{!active && pageCount > 1 && <div className="wall-pagination pagination"><button className="icon-button" aria-label="Previous page" disabled={current === 0} onClick={() => setPage(current - 1)}><Icon name="chevron-left" /></button><span>{current + 1} / {pageCount}</span><button className="icon-button" aria-label="Next page" disabled={current + 1 >= pageCount} onClick={() => setPage(current + 1)}><Icon name="chevron-right" /></button></div>}</>
           : <div className="wall-message"><h2>No cameras match this view</h2><p className="muted">Change the filters or add a device to start monitoring.</p><button onClick={() => { setSearch(''); setBrand('all'); setSite(''); }}>Clear filters</button></div>)}
         {view === 'audit' && canViewAudit && <AuditTrail />}
