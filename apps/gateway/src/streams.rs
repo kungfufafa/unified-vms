@@ -869,14 +869,18 @@ impl Read for Fmp4PlaybackReader {
             let Some(fmp4) = self.stream.session.as_ref() else {
                 return Ok(0);
             };
-            match fmp4.next_fragment(self.generation, self.last_seq, FRAME_WAIT, || {
+            let allowed = || {
                 Instant::now() < self.end
                     && self.session.fresh()
                     && self
                         .session
                         .app
                         .can_on_channel(&self.id, Action::ViewRecording)
-            }) {
+            };
+            if !allowed() {
+                return Ok(0);
+            }
+            match fmp4.next_fragment(self.generation, self.last_seq, FRAME_WAIT, allowed) {
                 FragmentWait::Fragment(fragment) => {
                     self.last_seq = fragment.seq;
                     self.chunk = Cursor::new(fragment.bytes);
