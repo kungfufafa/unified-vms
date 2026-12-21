@@ -1,0 +1,9 @@
+---
+tunnel: 00000000-0000-0000-0000-000000000000
+credentials-file: /absolute/path/to/tunnel-credentials.json
+
+ingress:
+  - hostname: vms.example.com
+    # Leave httpHostHeader unset so the gateway receives the original Host.
+    service: http://127.0.0.1:8080
+  - service: http_status:404

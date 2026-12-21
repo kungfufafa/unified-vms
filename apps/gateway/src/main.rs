@@ -1,15 +1,27 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
-use std::{env, path::PathBuf, sync::Arc};
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    io::Cursor,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use unified_vms_gateway::Gateway;
 use vms_application::AppService;
 use vms_storage::Database;
+use zeroize::{Zeroize, Zeroizing};
 
-fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+type StartupError = Box<dyn std::error::Error + Send + Sync>;
+
+fn main() -> Result<(), StartupError> {
     let mut listen = env::var("VMS_GATEWAY_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let mut data_dir = vms_security::default_data_dir();
     let mut ephemeral = false;
     let mut secure_cookies = false;
+    let mut tls_cert = None;
+    let mut tls_key = None;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -19,24 +31,26 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     .and_then(|value| value.into_string().ok())
                     .ok_or("--listen requires an address")?;
             }
-            Some("--data-dir") => {
-                data_dir = args
-                    .next()
-                    .filter(|path| !path.is_empty())
-                    .map(PathBuf::from)
-                    .ok_or("--data-dir requires a path")?;
-            }
+            Some("--data-dir") => data_dir = path_arg(&mut args, "--data-dir")?,
             Some("--ephemeral-secrets") => ephemeral = true,
             Some("--secure-cookies") => secure_cookies = true,
+            Some("--tls-cert") => tls_cert = Some(path_arg(&mut args, "--tls-cert")?),
+            Some("--tls-key") => tls_key = Some(path_arg(&mut args, "--tls-key")?),
             Some("--help" | "-h") => {
                 println!(
-                    "Usage: unified-vms-gateway [--listen ADDR] [--data-dir PATH] [--ephemeral-secrets] [--secure-cookies]"
+                    "Usage: unified-vms-gateway [--listen ADDR] [--data-dir PATH] [--ephemeral-secrets] [--secure-cookies] [--tls-cert PEM --tls-key PEM]"
                 );
                 return Ok(());
             }
             _ => return Err(format!("unknown argument: {}", arg.to_string_lossy()).into()),
         }
     }
+    let tls = match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => Some(read_tls_config(&cert, &key)?),
+        (None, None) => None,
+        _ => return Err("--tls-cert and --tls-key must be supplied together".into()),
+    };
+    secure_cookies |= tls.is_some();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
@@ -47,8 +61,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     } else {
         vms_security::platform_store(&data_dir)
     };
-    let server = tiny_http::Server::http(&listen)?;
-    tracing::info!(address = %server.server_addr(), "gateway listening");
+    let (server, scheme) = match tls {
+        Some(config) => (tiny_http::Server::https(&listen, config)?, "https"),
+        None => (tiny_http::Server::http(&listen)?, "http"),
+    };
+    tracing::info!(address = %server.server_addr(), scheme, "gateway listening");
     Gateway::new(
         AppService::new(db, secrets.clone()),
         secure_cookies,
@@ -57,4 +74,59 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )
     .serve(server)?;
     Ok(())
+}
+
+fn path_arg(
+    args: &mut impl Iterator<Item = OsString>,
+    flag: &str,
+) -> Result<PathBuf, StartupError> {
+    args.next()
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("{flag} requires a path").into())
+}
+
+fn read_tls_config(cert: &Path, key: &Path) -> Result<tiny_http::SslConfig, StartupError> {
+    let certificate = fs::read(cert)
+        .map_err(|error| format!("could not read --tls-cert {}: {error}", cert.display()))?;
+    let mut private_key = Zeroizing::new(
+        fs::read(key)
+            .map_err(|error| format!("could not read --tls-key {}: {error}", key.display()))?,
+    );
+    if !has_supported_key(&private_key) {
+        return Err("--tls-key must contain an unencrypted PKCS#8 or RSA PEM private key".into());
+    }
+    Ok(tiny_http::SslConfig {
+        certificate,
+        private_key: std::mem::take(&mut *private_key),
+    })
+}
+
+fn has_supported_key(key: &[u8]) -> bool {
+    // tiny_http 0.12's rustls backend panics on unexpected private-key PEM.
+    let keys = match rustls_pemfile::pkcs8_private_keys(&mut Cursor::new(key)) {
+        Ok(keys) if keys.is_empty() => rustls_pemfile::rsa_private_keys(&mut Cursor::new(key)),
+        result => result,
+    };
+    keys.is_ok_and(|mut keys| {
+        let has_key = !keys.is_empty();
+        keys.zeroize();
+        has_key
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_supported_key;
+
+    #[test]
+    fn rejects_unusable_pem_before_tiny_http_parses_it() {
+        assert!(!has_supported_key(b""));
+        assert!(!has_supported_key(
+            b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nAA==\n-----END ENCRYPTED PRIVATE KEY-----"
+        ));
+        assert!(!has_supported_key(
+            b"-----BEGIN PRIVATE KEY-----\n!invalid!\n-----END PRIVATE KEY-----"
+        ));
+    }
 }
