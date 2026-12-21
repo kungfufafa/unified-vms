@@ -35,6 +35,7 @@ const USER_AGENT: &str = concat!("Unified VMS/", env!("CARGO_PKG_VERSION"));
 pub(crate) struct RtspCheck {
     /// The device asked for credentials and accepted them.
     pub credentials_accepted: bool,
+    pub has_video: bool,
     /// Encoding names from the stream description, for example `H264` or `PCMA`.
     pub codecs: Vec<String>,
 }
@@ -377,6 +378,11 @@ fn outcome(reply: &Reply, path: &str, accepted: bool) -> VmsResult<RtspCheck> {
     match status {
         200..=299 => Ok(RtspCheck {
             credentials_accepted: accepted,
+            has_video: String::from_utf8_lossy(&reply.body).lines().any(|line| {
+                line.strip_prefix("m=")
+                    .and_then(|media| media.split_ascii_whitespace().next())
+                    == Some("video")
+            }),
             codecs: sdp_codecs(&reply.body),
         }),
         400 | 404 | 451 | 454 => Err(VmsError::device(

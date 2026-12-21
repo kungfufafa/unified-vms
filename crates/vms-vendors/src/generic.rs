@@ -20,7 +20,14 @@ impl VendorAdapter for GenericRtspAdapter {
         let mut channel = ProbedChannel::new(1, "Channel 1");
         let mut live = probe::LiveCheck::skipped();
         let checked = if let Some(main) = main {
-            live.main_answered(ctx, main, ctx.rtsp_session().describe(main)?);
+            let check = ctx.rtsp_session().describe(main)?;
+            if !check.has_video {
+                return Err(VmsError::device(
+                    DeviceProblem::StreamNotFound,
+                    format!("no video track at {}", redact_text(main)),
+                ));
+            }
+            live.main_answered(ctx, main, check);
             channel = ProbedChannel::new(1, &ctx.device.name).with_live_path(main);
             if let Some(sub) = sub {
                 if sub != main {
@@ -156,5 +163,19 @@ mod tests {
         let main = probe_camera(camera.port, Some(&credential), None).unwrap();
         assert_eq!(main.rtsp, RtspStatus::Verified);
         assert!(main.verified_stream.unwrap().ends_with("/main"));
+    }
+
+    #[test]
+    fn an_audio_only_main_path_is_not_verified_as_video() {
+        let camera = FakeDevice::rtsp(|req| {
+            if req.method == "OPTIONS" {
+                Reply::ok("")
+            } else {
+                Reply::ok("v=0\r\nm=audio 0 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\n")
+            }
+        });
+        let err = probe_camera(camera.port, None, None).unwrap_err();
+        assert_eq!(err.device_problem(), DeviceProblem::StreamNotFound);
+        assert!(err.to_string().contains("no video track at /main"));
     }
 }
