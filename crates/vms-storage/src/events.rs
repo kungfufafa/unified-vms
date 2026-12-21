@@ -16,6 +16,11 @@ const VISIBLE: &str = "(:global OR EXISTS (
         OR (g.scope_kind = 'site' AND g.scope_id = d.site_id AND g.scope_id = e.site_id)
     )
 ))";
+const HISTORY_FILTERS: &str = "(:from IS NULL OR e.first_at >= :from)
+    AND (:to IS NULL OR e.first_at < :to)
+    AND (:site IS NULL OR e.site_id = :site)
+    AND (:channel IS NULL OR e.channel_id = :channel)
+    AND (:kind IS NULL OR e.kind = :kind)";
 
 fn stamp(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Nanos, true)
@@ -132,15 +137,25 @@ impl Database {
         if user.disabled {
             return Err(VmsError::Unauthenticated);
         }
+        let unacknowledged = self.conn().prepare_cached(&format!(
+            "SELECT COUNT(*) FROM events e WHERE {HISTORY_FILTERS} AND e.ack_at IS NULL AND {VISIBLE}"
+        )).map_err(db_err)?.query_row(
+            named_params! {
+                ":from": filter.from.map(stamp),
+                ":to": filter.to.map(stamp),
+                ":site": filter.site_id.as_ref().map(SiteId::as_str),
+                ":channel": filter.channel_id.as_ref().map(ChannelId::as_str),
+                ":kind": filter.kind.map(AlarmKind::as_str),
+                ":global": user.role.implicit_global(),
+                ":user": user.id.as_str(),
+            },
+            |row| row.get(0),
+        ).map_err(db_err)?;
         let mut query = self
             .conn()
             .prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM events e
-             WHERE (:from IS NULL OR e.first_at >= :from)
-               AND (:to IS NULL OR e.first_at < :to)
-               AND (:site IS NULL OR e.site_id = :site)
-               AND (:channel IS NULL OR e.channel_id = :channel)
-               AND (:kind IS NULL OR e.kind = :kind)
+             WHERE {HISTORY_FILTERS}
                AND (:ack IS NULL OR (e.ack_at IS NOT NULL) = :ack)
                AND (:cursor IS NULL OR (e.first_at, e.id) < (:cursor, :id))
                AND {VISIBLE}
@@ -177,7 +192,11 @@ impl Database {
         } else {
             None
         };
-        Ok(AlarmPage { events, next })
+        Ok(AlarmPage {
+            events,
+            next,
+            unacknowledged,
+        })
     }
 
     pub fn acknowledge_alarm_in(&self, id: &AlarmId, user: &User) -> VmsResult<StoredAlarm> {

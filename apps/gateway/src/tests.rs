@@ -748,6 +748,8 @@ fn check_alarm_watch_edit(change: &str) {
             let status = body(f.get("/api/alarms", cookie), 200);
             if status["events"][0]["channel_id"] == channel.id.as_str() {
                 assert_eq!(status["supported_devices"][0]["connected"], true);
+                assert_eq!(status["supported_devices"][0]["state"], "connected");
+                assert_eq!(status["supported_devices"][0]["error"], Value::Null);
                 assert_eq!(status["events"][0]["notify"], false);
                 break;
             }
@@ -760,6 +762,51 @@ fn check_alarm_watch_edit(change: &str) {
         assert!(original.try_recv().unwrap().is_none());
         finish.send(()).unwrap();
         response.join().unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let status = body(f.get("/api/alarms", cookie), 200);
+            if status["supported_devices"][0]["state"] == "reconnecting" {
+                assert_eq!(status["watching"], true);
+                assert_eq!(status["supported_devices"][0]["connected"], false);
+                assert!(
+                    status["supported_devices"][0]["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("trying to reconnect")
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "disconnect was not surfaced"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        original
+            .recv_timeout(Duration::from_secs(7))
+            .unwrap()
+            .unwrap()
+            .respond(tiny_http::Response::empty(403))
+            .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let status = body(f.get("/api/alarms", cookie), 200);
+            if status["supported_devices"][0]["state"] == "failed" {
+                assert_eq!(status["watching"], false);
+                assert_eq!(status["supported_devices"][0]["connected"], false);
+                assert!(
+                    status["supported_devices"][0]["error"]
+                        .as_str()
+                        .is_some_and(|e| !e.is_empty())
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "fatal watcher error was not surfaced"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         return;
     }
     authenticated
@@ -828,10 +875,9 @@ fn alarm_history_scopes_filters_pages_and_audits_acknowledgments() {
         200,
     );
     let hidden_id = &hidden["events"][0]["id"];
-    assert_eq!(
-        body(f.post("/api/alarms/history", private_filter, operator), 200)["events"],
-        json!([])
-    );
+    let not_visible = body(f.post("/api/alarms/history", private_filter, operator), 200);
+    assert_eq!(not_visible["events"], json!([]));
+    assert_eq!(not_visible["unacknowledged"], 0);
     assert_eq!(
         f.post("/api/alarms/acknowledge", json!({"id":hidden_id}), operator)
             .status(),
@@ -848,6 +894,7 @@ fn alarm_history_scopes_filters_pages_and_audits_acknowledgments() {
         200,
     );
     assert_eq!(first["events"].as_array().unwrap().len(), 1);
+    assert_eq!(first["unacknowledged"], 2);
     let second = body(
         f.post(
             "/api/alarms/history",
@@ -860,6 +907,7 @@ fn alarm_history_scopes_filters_pages_and_audits_acknowledgments() {
     assert_eq!(alarm["first_at"], json!(at));
     assert_eq!(alarm["last_at"], json!(at + chrono::Duration::seconds(30)));
     assert_eq!(second["next"], Value::Null);
+    assert_eq!(second["unacknowledged"], 2);
     let ack = json!({"id":alarm["id"]});
     let updated = body(
         f.post("/api/alarms/acknowledge", ack.clone(), operator),
@@ -870,17 +918,16 @@ fn alarm_history_scopes_filters_pages_and_audits_acknowledgments() {
         body(f.post("/api/alarms/acknowledge", ack, admin), 200),
         updated
     );
-    assert_eq!(
-        body(
-            f.post(
-                "/api/alarms/history",
-                json!({"filter":{"acknowledged":true}}),
-                operator
-            ),
-            200
-        )["events"],
-        json!([updated])
+    let acknowledged_page = body(
+        f.post(
+            "/api/alarms/history",
+            json!({"filter":{"acknowledged":true}}),
+            operator,
+        ),
+        200,
     );
+    assert_eq!(acknowledged_page["events"], json!([updated]));
+    assert_eq!(acknowledged_page["unacknowledged"], 2);
     assert_eq!(
         db.audit_events(100)
             .unwrap()

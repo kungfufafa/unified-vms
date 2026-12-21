@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use tiny_http::ResponseBox;
 use vms_application::{AlarmWatch, AppService, alarms_supported};
-use vms_domain::{Action, ChannelId, DeviceId, Vendor};
+use vms_domain::{Action, ChannelId, DeviceId, DeviceProblem, Vendor, VmsError};
 
 use crate::api::{ApiError, json_response};
 use crate::push::{self, Push, SubscriptionInput, Subscriptions};
@@ -26,7 +26,15 @@ pub(crate) struct Hub {
 struct Watcher {
     id: DeviceId,
     stop: AtomicBool,
-    connected: AtomicBool,
+    state: Mutex<WatchState>,
+}
+
+#[derive(Clone, Copy)]
+enum WatchState {
+    Connecting,
+    Connected,
+    Reconnecting,
+    Failed(&'static str),
 }
 
 #[derive(Clone, Serialize)]
@@ -44,6 +52,8 @@ struct SupportedDevice {
     name: String,
     brand: Vendor,
     connected: bool,
+    state: &'static str,
+    error: Option<&'static str>,
 }
 
 fn supported(app: &AppService) -> Result<Vec<SupportedDevice>, ApiError> {
@@ -60,10 +70,35 @@ fn supported(app: &AppService) -> Result<Vec<SupportedDevice>, ApiError> {
                 name: device.name,
                 brand: device.vendor,
                 connected: false,
+                state: "idle",
+                error: None,
             });
         }
     }
     Ok(devices)
+}
+
+fn failure_reason(error: &VmsError) -> &'static str {
+    match error.device_problem() {
+        DeviceProblem::Unreachable | DeviceProblem::NameNotFound | DeviceProblem::Refused => {
+            "Could not reach the recorder. Check its power, network and configured address."
+        }
+        DeviceProblem::CredentialsRejected { .. }
+        | DeviceProblem::PasswordMissing
+        | DeviceProblem::AccessDenied => {
+            "Recorder credentials or permissions prevented alarm watching. Check the recorder settings."
+        }
+        DeviceProblem::Locked { .. } => {
+            "The recorder account is locked. Wait for it to unlock before retrying."
+        }
+        DeviceProblem::Tls | DeviceProblem::HttpsRequired => {
+            "Could not establish HTTPS to the recorder. Check its connection settings."
+        }
+        DeviceProblem::SecretStoreUnavailable => {
+            "The gateway could not read the recorder password."
+        }
+        _ => "The alarm stream could not continue. Check the recorder and gateway logs.",
+    }
 }
 
 impl Hub {
@@ -76,11 +111,22 @@ impl Hub {
         let watching = {
             let watchers = self.watchers.lock();
             for device in &mut supported {
-                device.connected = watchers.iter().any(|watcher| {
-                    watcher.id == device.id
-                        && !watcher.stop.load(Ordering::Acquire)
-                        && watcher.connected.load(Ordering::Acquire)
-                });
+                if let Some(watcher) = watchers.iter().find(|watcher| watcher.id == device.id) {
+                    let (state, error) = match *watcher.state.lock() {
+                        WatchState::Connecting => ("connecting", None),
+                        WatchState::Connected => ("connected", None),
+                        WatchState::Reconnecting => (
+                            "reconnecting",
+                            Some(
+                                "The alarm stream disconnected. The gateway is trying to reconnect.",
+                            ),
+                        ),
+                        WatchState::Failed(reason) => ("failed", Some(reason)),
+                    };
+                    device.connected = state == "connected";
+                    device.state = state;
+                    device.error = error;
+                }
             }
             watchers
                 .iter()
@@ -122,7 +168,7 @@ impl Hub {
             let watcher = Arc::new(Watcher {
                 id: device.id,
                 stop: AtomicBool::new(false),
-                connected: AtomicBool::new(false),
+                state: Mutex::new(WatchState::Connecting),
             });
             let worker = watcher.clone();
             let all_watchers = self.watchers.clone();
@@ -133,8 +179,8 @@ impl Hub {
             if let Err(error) = thread::Builder::new().spawn(move || {
                 let _permit = permit;
                 let result = app.watch_alarms(&worker.id, &worker.stop, |event| match event {
-                    AlarmWatch::Connected => worker.connected.store(true, Ordering::Release),
-                    AlarmWatch::Disconnected => worker.connected.store(false, Ordering::Release),
+                    AlarmWatch::Connected => *worker.state.lock() = WatchState::Connected,
+                    AlarmWatch::Disconnected => *worker.state.lock() = WatchState::Reconnecting,
                     AlarmWatch::Alarm(channel_id, kind, received_at, notify) => {
                         let event = Event { device_id: worker.id.clone(), channel_id, kind: kind.label(), received_at, notify };
                         {
@@ -156,12 +202,13 @@ impl Hub {
                     }
                 });
                 let watchers = all_watchers.lock();
+                if let Err(error) = &result {
+                    *worker.state.lock() = WatchState::Failed(failure_reason(error));
+                    tracing::warn!(device_id = %worker.id, error = %vms_security::redact_text(&error.to_string()), "alarm watcher stopped");
+                }
                 worker.stop.store(true, Ordering::Release);
                 if !watchers.iter().any(|watcher| !watcher.stop.load(Ordering::Acquire)) {
                     subscriptions.lock().clear();
-                }
-                if let Err(error) = result {
-                    tracing::debug!(device_id = %worker.id, error = %vms_security::redact_text(&error.to_string()), "alarm watcher stopped");
                 }
             }) {
                 for watcher in watchers.drain(..) {

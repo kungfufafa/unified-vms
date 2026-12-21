@@ -126,6 +126,7 @@ pub struct AlarmCursor {
 pub struct AlarmPage {
     pub events: Vec<StoredAlarm>,
     pub next: Option<AlarmCursor>,
+    pub unacknowledged: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
