@@ -4601,6 +4601,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-io-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33fafba39597d6dc1fb709123dfa8289d39406734be322956a69f0931c73bb15"
+dependencies = [
+ "libc",
+ "objc2-core-foundation",
+]
+
+[[package]]
 name = "objc2-io-surface"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6828,6 +6838,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sysinfo"
+version = "0.37.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16607d5caffd1c07ce073528f9ed972d88db15dd44023fa57142963be3feb11f"
+dependencies = [
+ "libc",
+ "memchr",
+ "ntapi",
+ "objc2-core-foundation",
+ "objc2-io-kit",
+ "windows 0.61.3",
+]
+
+[[package]]
 name = "system-configuration"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7532,6 +7556,7 @@ dependencies = [
  "ureq",
  "url",
  "vms-application",
+ "vms-diagnostics",
  "vms-domain",
  "vms-media",
  "vms-security",
@@ -7560,6 +7585,7 @@ dependencies = [
  "ureq",
  "uuid",
  "vms-application",
+ "vms-diagnostics",
  "vms-domain",
  "vms-media",
  "vms-security",
@@ -7774,6 +7800,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tracing",
+ "vms-diagnostics",
  "vms-domain",
  "vms-media",
  "vms-recording",
@@ -7784,8 +7811,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "vms-bench"
+version = "0.1.7"
+dependencies = [
+ "anyhow",
+ "gstreamer",
+ "gstreamer-app",
+ "serde",
+ "serde_json",
+ "sysinfo 0.37.2",
+]
+
+[[package]]
 name = "vms-diagnostics"
 version = "0.1.7"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+ "vms-domain",
+]
 
 [[package]]
 name = "vms-domain"
@@ -9122,7 +9170,7 @@ dependencies = [
  "rand 0.8.8",
  "screencapturekit",
  "screencapturekit-sys",
- "sysinfo",
+ "sysinfo 0.31.4",
  "tao-core-video-sys",
  "windows 0.61.3",
  "windows-capture",

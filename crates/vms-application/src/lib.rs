@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
+use vms_diagnostics::{Journal, Service};
 use vms_domain::*;
 use vms_security::{
     SecretStore, hash_password, redact_text, validate_password_policy, verify_password,
@@ -93,6 +94,7 @@ pub const MAX_EXPORT: chrono::Duration = chrono::Duration::hours(1);
 
 pub struct AppService {
     db: Arc<Mutex<Database>>,
+    diagnostics: Journal,
     secrets: Arc<dyn SecretStore>,
     http: Arc<HttpClient>,
     session: RwLock<Option<Session>>,
@@ -124,6 +126,7 @@ impl AppService {
         );
         Self {
             db,
+            diagnostics: Journal::default(),
             secrets,
             http: Arc::new(http),
             session: RwLock::new(None),
@@ -133,10 +136,16 @@ impl AppService {
         }
     }
 
+    pub fn with_diagnostics(mut self, diagnostics: Journal) -> Self {
+        self.diagnostics = diagnostics;
+        self
+    }
+
     /// Share the catalog and device resources, but start with no signed-in user.
     pub fn isolated_session(&self) -> Self {
         Self {
             db: Arc::clone(&self.db),
+            diagnostics: self.diagnostics.clone(),
             secrets: Arc::clone(&self.secrets),
             http: Arc::clone(&self.http),
             session: RwLock::new(None),
@@ -580,6 +589,28 @@ impl AppService {
     pub fn audit_events(&self, limit: usize) -> VmsResult<Vec<AuditEvent>> {
         self.authorize(Action::ViewAudit, &AccessTarget::global())?;
         self.db.lock().audit_events(limit)
+    }
+
+    pub fn export_diagnostics(&self, service: Service) -> VmsResult<Vec<u8>> {
+        let user = self.authorize(Action::ManageDevice, &AccessTarget::global())?;
+        let devices = self.db.lock().devices(None);
+        let result = devices.and_then(|devices| {
+            self.diagnostics
+                .bundle(service, devices.into_iter().map(|d| (d.vendor, d.kind)))
+                .map_err(|_| VmsError::Internal("Could not build diagnostics bundle.".into()))
+        });
+        self.audit(
+            Some(&user),
+            "diagnostics.export",
+            "system",
+            if result.is_ok() {
+                AuditOutcome::Success
+            } else {
+                AuditOutcome::Failed
+            },
+            "",
+        );
+        result
     }
 
     /// Recomputes every SHA-256 chain link in the audit log, returning the count of verified

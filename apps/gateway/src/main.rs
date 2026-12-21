@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use tracing_subscriber::prelude::*;
 use unified_vms_gateway::Gateway;
 use vms_application::AppService;
 use vms_storage::Database;
@@ -58,7 +59,11 @@ fn main() -> Result<(), StartupError> {
             tracing_subscriber::EnvFilter::from_default_env(),
             tracing_subscriber::EnvFilter::add_directive,
         );
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    let diagnostics = vms_diagnostics::Journal::default();
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(filter))
+        .with(diagnostics.layer())
+        .init();
     vms_media::init()?;
     let db = Database::open(data_dir.join("vms.sqlite3"))?;
     let secrets: Arc<dyn vms_security::SecretStore> = if ephemeral {
@@ -70,9 +75,9 @@ fn main() -> Result<(), StartupError> {
         Some(config) => (tiny_http::Server::https(&listen, config)?, "https"),
         None => (tiny_http::Server::http(&listen)?, "http"),
     };
-    tracing::info!(address = %server.server_addr(), scheme, "gateway listening");
+    tracing::info!(name: "gateway.started", address = %server.server_addr(), scheme, "gateway listening");
     Gateway::new(
-        AppService::new(db, secrets.clone()),
+        AppService::new(db, secrets.clone()).with_diagnostics(diagnostics),
         secure_cookies,
         &data_dir,
         secrets.as_ref(),

@@ -218,6 +218,21 @@ impl Gateway {
         Ok(events)
     }
 
+    pub fn export_diagnostics(&self) -> VmsResult<Vec<u8>> {
+        self.request_method(
+            &Method::POST,
+            "/api/diagnostics/export",
+            Some(&self.cookie()?),
+            None,
+            Some(Action::ManageDevice),
+        )?
+        .body_mut()
+        .with_config()
+        .limit(vms_diagnostics::MAX_BUNDLE_BYTES as u64)
+        .read_to_vec()
+        .map_err(|_| VmsError::Network("Could not download the diagnostics bundle.".into()))
+    }
+
     pub fn verify_audit_chain(&self) -> VmsResult<usize> {
         #[derive(Deserialize)]
         struct Verification {
@@ -880,6 +895,13 @@ mod tests {
         assert_eq!(catalog.devices[0].channels[0].actions, [Action::ViewLive]);
         let desktop = Backend::Remote(client.clone());
         assert!(!desktop.can_connect_devices());
+        assert!(matches!(
+            desktop.export_diagnostics(),
+            Err(VmsError::PermissionDenied {
+                action: Action::ManageDevice,
+                ..
+            })
+        ));
         let range = TimeRange::new(
             Utc::now() - chrono::Duration::seconds(20),
             Utc::now() - chrono::Duration::seconds(17),
@@ -927,6 +949,9 @@ mod tests {
         assert!(desktop.can_connect_devices());
         assert!(!desktop.can(Action::ManageDevice));
         assert!(desktop.can(Action::ViewAudit));
+        let bundle: Value = serde_json::from_slice(&desktop.export_diagnostics().unwrap()).unwrap();
+        assert_eq!(bundle["system"]["service"], "gateway");
+        assert_eq!(bundle["devices"][0]["vendor"], "hikvision");
         client.request_snapshot(&channel.id, "test.jpg").unwrap();
         assert!(app.audit_events(100).unwrap().iter().any(|event| {
             event.action == "live.snapshot.request" && event.detail == "test.jpg"

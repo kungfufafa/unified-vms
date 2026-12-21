@@ -13,6 +13,7 @@ members = [
     "crates/vms-security",
     "crates/vms-diagnostics",
     "tools/vms-simulator",
+    "tools/vms-bench",
 ]
 default-members = [
     "crates/vms-domain",
@@ -24,6 +25,7 @@ default-members = [
     "crates/vms-security",
     "crates/vms-diagnostics",
     "tools/vms-simulator",
+    "tools/vms-bench",
     "apps/desktop",
     "apps/gateway",
 ]

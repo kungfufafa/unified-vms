@@ -134,6 +134,13 @@ impl Backend {
         }
     }
 
+    pub fn export_diagnostics(&self) -> VmsResult<Vec<u8>> {
+        match self {
+            Self::Local(app) => app.export_diagnostics(vms_diagnostics::Service::Desktop),
+            Self::Remote(gateway) => gateway.export_diagnostics(),
+        }
+    }
+
     pub fn can_import_users(&self) -> bool {
         match self {
             Self::Local(app) => app.can(Action::ManageUsers),
