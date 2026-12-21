@@ -825,7 +825,16 @@ fn recordings(ctx: &DeviceContext, svc: &Services, channel: &Channel) -> VmsResu
             let list = descendant(doc.root(), "ResultList")
                 .ok_or_else(|| protocol("missing recording results"))?;
             for n in children(list, "RecordingInformation") {
-                if descendant(n, "Source").and_then(|s| value(s, "SourceId")) != Some(source) {
+                let recorded_source = children(n, "Source").next().and_then(|s| {
+                    value(s, "VideoSourceToken")
+                        .or_else(|| {
+                            children(s, "Extension")
+                                .next()
+                                .and_then(|ext| value(ext, "VideoSourceToken"))
+                        })
+                        .or_else(|| value(s, "SourceId"))
+                });
+                if recorded_source != Some(source) {
                     continue;
                 }
                 let Some(token) = value(n, "RecordingToken") else {
@@ -943,7 +952,7 @@ mod tests {
                 ("CreatePullPointSubscriptionRequest", "/events", "<SubscriptionReference><Address>/pull?subscription=1</Address></SubscriptionReference>"),
                 ("PullMessagesRequest", "/pull?subscription=1", "<NotificationMessage><Topic>v:RuleEngine/CellMotionDetector/Motion</Topic><Message PropertyOperation='Changed'><Source><SimpleItem Name='VideoSourceToken' Value='video'/></Source><Data><SimpleItem Name='IsMotion' Value='true'/></Data></Message></NotificationMessage>"),
                 ("FindRecordings", "/search", "<FindRecordingsResponse><SearchToken>search</SearchToken></FindRecordingsResponse>"),
-                ("GetRecordingSearchResults", "/search", "<ResultList><SearchState>Completed</SearchState><RecordingInformation><RecordingToken>recording</RecordingToken><Source><SourceId>video</SourceId></Source><EarliestRecording>2025-01-02T03:00:00Z</EarliestRecording><LatestRecording>2025-01-02T04:00:00Z</LatestRecording></RecordingInformation></ResultList>"),
+                ("GetRecordingSearchResults", "/search", "<ResultList><SearchState>Completed</SearchState><RecordingInformation><RecordingToken>recording</RecordingToken><Source><SourceId>urn:device:video</SourceId><VideoSourceToken>video</VideoSourceToken></Source><EarliestRecording>2025-01-02T03:00:00Z</EarliestRecording><LatestRecording>2025-01-02T04:00:00Z</LatestRecording></RecordingInformation></ResultList>"),
                 ("EndSearch", "/search", "<EndSearchResponse/>"),
                 ("GetReplayUri", "/replay", "<GetReplayUriResponse><Uri>rtsp://127.0.0.1:8554/replay</Uri></GetReplayUriResponse>"),
             ]
@@ -953,7 +962,10 @@ mod tests {
                 assert_eq!(req.target, path);
                 let envelope = format!("<Envelope><Body>{response}</Body></Envelope>");
                 let envelope = if replaced_source.load(Ordering::Relaxed) {
-                    envelope.replace("<SourceId>video</SourceId>", "<SourceId>retired</SourceId>")
+                    envelope.replace(
+                        "<VideoSourceToken>video</VideoSourceToken>",
+                        "<VideoSourceToken>retired</VideoSourceToken>",
+                    )
                 } else {
                     envelope
                 };
