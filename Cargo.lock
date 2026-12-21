@@ -7478,6 +7478,7 @@ dependencies = [
  "parking_lot",
  "rand 0.8.8",
  "ring 0.17.14",
+ "rusqlite",
  "rustls-pemfile 0.2.1",
  "sentry",
  "serde",

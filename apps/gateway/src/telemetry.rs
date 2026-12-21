@@ -1,10 +1,15 @@
 use std::env;
 use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use sentry::integrations::panic::PanicIntegration;
 use sentry::protocol::{
     Context, Event, Exception, Frame, Level, Mechanism, SpanStatus, Stacktrace,
 };
+use sentry::transports::UreqHttpTransportOptions;
+use sentry::{Transport, TransportFactory, TransportOptions};
 use serde::Serialize;
 use tiny_http::{Request, ResponseBox};
 
@@ -14,6 +19,7 @@ const ENVIRONMENT: &str = if cfg!(debug_assertions) {
     "production"
 };
 const SAMPLE_RATE: f32 = 0.1;
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const HTTP_ERROR: &str = "Gateway HTTP server error";
 const DISCONNECTS: &str = "Repeated gateway live stream disconnects";
 const GROUPS: [&str; 6] = [
@@ -127,6 +133,66 @@ pub fn init() -> Option<sentry::ClientInitGuard> {
     Some(sentry::init(client_options(dsn)))
 }
 
+pub fn shutdown(guard: Option<sentry::ClientInitGuard>) {
+    let Some(guard) = guard else { return };
+    let (sender, receiver) = mpsc::channel();
+    let (finished, completion) = mpsc::channel();
+    let worker = thread::Builder::new()
+        .name("sentry-shutdown".into())
+        .spawn(move || {
+            if let Ok(guard) = receiver.recv() {
+                drop(guard);
+                let _ = finished.send(());
+            }
+        });
+    if let Err(error) = worker {
+        // Dropping the guard here could block the main thread during transport teardown.
+        std::mem::forget(guard);
+        eprintln!("Warning: failed to start Sentry shutdown worker: {error}");
+        return;
+    }
+    if let Err(error) = sender.send(guard) {
+        std::mem::forget(error.0);
+    }
+    if completion.recv_timeout(SHUTDOWN_TIMEOUT).is_err() {
+        eprintln!("Warning: gateway exited before Sentry finished draining.");
+    }
+}
+
+struct GatewayTransport;
+
+impl TransportFactory for GatewayTransport {
+    fn create_transport_with_options(&self, options: TransportOptions) -> Arc<dyn Transport> {
+        let proxy = if options.dsn.scheme() == sentry::types::Scheme::Https {
+            options
+                .https_proxy
+                .as_deref()
+                .or(options.http_proxy.as_deref())
+        } else {
+            options.http_proxy.as_deref()
+        };
+        let agent = ureq::Agent::config_builder()
+            .proxy(proxy.and_then(|proxy| ureq::Proxy::new(proxy).ok()))
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::Rustls)
+                    .disable_verification(options.accept_invalid_certs)
+                    .build(),
+            )
+            .timeout_connect(Some(SHUTDOWN_TIMEOUT))
+            .timeout_recv_response(Some(SHUTDOWN_TIMEOUT))
+            .timeout_recv_body(Some(SHUTDOWN_TIMEOUT))
+            .timeout_global(Some(SHUTDOWN_TIMEOUT))
+            .build()
+            .new_agent();
+        Arc::new(
+            UreqHttpTransportOptions::from(options)
+                .with_agent(agent)
+                .build(),
+        )
+    }
+}
+
 fn client_options(dsn: sentry::types::Dsn) -> sentry::ClientOptions {
     let mut options = sentry::ClientOptions::new()
         .traces_sample_rate(SAMPLE_RATE)
@@ -136,7 +202,8 @@ fn client_options(dsn: sentry::types::Dsn) -> sentry::ClientOptions {
     options.environment = Some(ENVIRONMENT.into());
     options.server_name = Some("gateway".into());
     options.default_integrations = false;
-    options.shutdown_timeout = std::time::Duration::from_secs(2);
+    options.transport = Some(Arc::new(GatewayTransport));
+    options.shutdown_timeout = SHUTDOWN_TIMEOUT;
     options.before_send = Some(Arc::new(|event| Some(scrub_event(event))));
     options.add_integration(PanicIntegration::new())
 }

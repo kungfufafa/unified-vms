@@ -13,7 +13,7 @@ mod telemetry;
 mod tests;
 mod web;
 
-pub use telemetry::init as init_telemetry;
+pub use telemetry::{init as init_telemetry, shutdown as shutdown_telemetry};
 
 use std::io;
 use std::path::Path;

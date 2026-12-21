@@ -39,6 +39,7 @@ signal-hook = { version = "0.3", default-features = false }
 ctrlc = "3.5"
 
 [dev-dependencies]
+rusqlite.workspace = true
 vms-simulator = { path = "../../tools/vms-simulator" }
 
 [lints]
