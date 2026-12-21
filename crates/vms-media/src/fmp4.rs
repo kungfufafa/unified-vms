@@ -17,7 +17,7 @@ use gstreamer_app as gst_app;
 use parking_lot::{Condvar, Mutex};
 use vms_domain::{FailureKind, ReconnectPolicy, SessionState};
 
-use crate::{Denied, MediaSource, Refused, RtspAttempt, classify_error, configure_rtspsrc};
+use crate::{Denied, MediaSource, Refused, RtspAttempt, classify_error, configure_rtsp_playback};
 
 const MAX_BUFFERED_FRAGMENTS: usize = 16;
 const DEFAULT_AVC_CODEC: &str = "avc1.42e01e";
@@ -424,13 +424,7 @@ fn refused_outcome(refused: Refused, had_data: bool) -> Outcome {
 }
 
 fn run_once(shared: &Arc<Shared>, source: &MediaSource, cfg: &Fmp4Config) -> Outcome {
-    let MediaSource::Rtsp {
-        uri,
-        username,
-        password,
-        prefer_tcp,
-    } = source
-    else {
+    let Some(rtsp) = source.rtsp() else {
         return failed(
             FailureKind::Codec,
             "H.264 passthrough requires an RTSP source",
@@ -454,14 +448,15 @@ fn run_once(shared: &Arc<Shared>, source: &MediaSource, cfg: &Fmp4Config) -> Out
         Ok(el) => el,
         Err(err) => return failed(FailureKind::Codec, err, false),
     };
-    src.set_property("location", uri.as_str());
-    configure_rtspsrc(
+    src.set_property("location", rtsp.uri);
+    configure_rtsp_playback(
         &src,
-        username.as_deref(),
-        password.as_ref().map(|p| p.expose()),
-        *prefer_tcp,
+        rtsp.username.map(String::as_str),
+        rtsp.password.map(|p| p.expose()),
+        rtsp.prefer_tcp,
         cfg.latency_ms,
         attempt.guard(),
+        rtsp.onvif_range,
     );
 
     let mux = match make("mp4mux") {

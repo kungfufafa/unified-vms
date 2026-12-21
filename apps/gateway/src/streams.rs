@@ -504,17 +504,10 @@ impl Pool {
     ) -> Result<ResponseBox> {
         let range = cap_playback_range(range);
         let viewer = self.claim_playback(false)?;
-        let d = session.app.playback_stream(&id, range)?;
-        let source = if d.uri.starts_with("https://") {
+        let source = vms_application::media_source(session.app.playback_stream(&id, range)?);
+        if source.rtsp().is_none() {
             return Err(unsupported_fmp4());
-        } else {
-            MediaSource::Rtsp {
-                uri: d.uri,
-                username: d.username,
-                password: d.password,
-                prefer_tcp: d.prefer_tcp,
-            }
-        };
+        }
         let stream = Fmp4Stream {
             session: Some(Fmp4Session::start(
                 source,
