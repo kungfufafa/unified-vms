@@ -326,6 +326,23 @@ impl Gateway {
                 let devices: Vec<_> = app.devices(None)?.iter().map(device_view).collect();
                 Ok(json_response(200, devices))
             }
+            (Method::Get, "/api/devices/certificate/orphans") => {
+                let pins: Vec<_> = app.orphan_certificate_pins()?.into_iter()
+                    .map(|(host, port, fingerprint)| json!({ "host": host, "port": port, "fingerprint": fingerprint }))
+                    .collect();
+                Ok(json_response(200, pins))
+            }
+            (Method::Post, "/api/devices/certificate/orphans") => {
+                #[derive(Deserialize)]
+                struct Pin {
+                    host: String,
+                    port: u16,
+                    fingerprint: String,
+                }
+                let pin: Pin = json_body(request)?;
+                app.retire_orphan_certificate_pin(&pin.host, pin.port, &pin.fingerprint)?;
+                Ok(json_response(200, json!({})))
+            }
             (Method::Post, "/api/devices/certificate") => {
                 let input: CertificateInput = json_body(request)?;
                 let existing = input.existing.as_ref();

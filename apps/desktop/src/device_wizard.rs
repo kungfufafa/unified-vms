@@ -2834,7 +2834,12 @@ impl Root {
         }
         let busy = w.running() || w.saving.is_some();
         let inspect = || button("certificate-inspect", "Inspect HTTPS certificate");
-        let reset = || button("certificate-reset", "Reset certificate pin");
+        let reset = || {
+            button(
+                "certificate-reset",
+                "Reset pin for all devices at this address and port",
+            )
+        };
         let panel = match &w.certificate {
             Some(Certificate::Offered(pin)) => panel
                 .child(notice(NoticeKind::Warn, "Untrusted HTTPS certificate", format!("SHA-256: {pin}")))

@@ -205,6 +205,32 @@ impl AppService {
         );
         result
     }
+
+    pub fn orphan_certificate_pins(&self) -> VmsResult<Vec<(String, u16, String)>> {
+        self.authorize(Action::ManageDevice, &AccessTarget::global())?;
+        self.db.lock().orphan_certificate_pins()
+    }
+
+    pub fn retire_orphan_certificate_pin(
+        &self,
+        host: &str,
+        port: u16,
+        fingerprint: &str,
+    ) -> VmsResult<()> {
+        let user = self.authorize(Action::ManageDevice, &AccessTarget::global())?;
+        let result = self
+            .db
+            .lock()
+            .retire_orphan_certificate_pin(host, port, fingerprint);
+        self.audit(
+            Some(&user),
+            "device.certificate.retire",
+            &format!("{host}:{port}"),
+            outcome(&result),
+            result_code(&result),
+        );
+        result
+    }
     /// Tests a connection to a device without saving it: probes `draft` the way adding it
     /// would and returns what was found, or the error whose [`VmsError::device_problem`]
     /// says what stopped it.

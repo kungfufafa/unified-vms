@@ -32,6 +32,43 @@ fn device_certificate_pin_persists_and_must_be_reset_before_replacement() {
     );
 }
 
+#[test]
+fn endpoint_pin_survives_shared_use_and_can_only_be_retired_when_orphaned() {
+    let db = Database::open_in_memory().unwrap();
+    let (site, mut first, _) = seed(&db);
+    first.https = true;
+    first.http_port = 443;
+    first.host = "Camera".into();
+    db.upsert_device(&first).unwrap();
+    let mut second = Device::new(site.id, "ONVIF", Vendor::Onvif, "camera");
+    second.https = true;
+    second.http_port = 443;
+    db.upsert_device(&second).unwrap();
+    let pin = "a".repeat(64);
+    db.trust_device_certificate("camera", 443, &pin).unwrap();
+    db.trust_device_certificate("cancelled", 443, &pin).unwrap();
+    assert_eq!(
+        db.orphan_certificate_pins().unwrap(),
+        [("cancelled".into(), 443, pin.clone())]
+    );
+    assert!(
+        db.retire_orphan_certificate_pin("camera", 443, &pin)
+            .is_err()
+    );
+    assert!(
+        db.retire_orphan_certificate_pin("cancelled", 443, &"b".repeat(64))
+            .is_err()
+    );
+    db.retire_orphan_certificate_pin("cancelled", 443, &pin)
+        .unwrap();
+    db.delete_device(&second.id).unwrap();
+    assert_eq!(db.device_certificate_pin("camera", 443).unwrap(), Some(pin));
+    first.http_port = 8443;
+    db.upsert_device(&first).unwrap();
+    assert!(db.device_certificate_pin("camera", 443).unwrap().is_none());
+    assert!(db.orphan_certificate_pins().unwrap().is_empty());
+}
+
 fn seed(db: &Database) -> (Site, Device, Vec<Channel>) {
     let site = Site::new("Kantor Pusat", "Asia/Jakarta").unwrap();
     db.upsert_site(&site).unwrap();
@@ -470,7 +507,7 @@ fn migration_v3_preserves_layouts_and_supports_16_cells() {
     }
 
     let mut db = Database::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 6);
+    assert_eq!(db.schema_version().unwrap(), 7);
     let kept = db.layout(&old_layout.id).unwrap();
     assert_eq!(kept.grid, GridSize::Four);
     assert_eq!(kept.slots()[0], Some(ch.id.clone()));

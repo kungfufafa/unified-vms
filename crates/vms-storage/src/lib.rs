@@ -42,6 +42,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0004_site_coordinates.sql"),
     include_str!("../migrations/0005_device_certificate_pins.sql"),
     include_str!("../migrations/0006_onvif_source_identity.sql"),
+    include_str!("../migrations/0007_device_certificate_pin_lifecycle.sql"),
 ];
 
 /// Owns one SQLite connection. Wrap in a mutex to share across threads.
@@ -146,6 +147,42 @@ impl Database {
             )
             .map(|_| ())
             .map_err(db_err)
+    }
+
+    pub fn orphan_certificate_pins(&self) -> VmsResult<Vec<(String, u16, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT host, port, sha256 FROM orphan_device_certificate_pins ORDER BY host, port",
+            )
+            .map_err(db_err)?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(db_err)?
+            .collect::<Result<_, _>>()
+            .map_err(db_err)
+    }
+
+    pub fn retire_orphan_certificate_pin(
+        &self,
+        host: &str,
+        port: u16,
+        sha256: &str,
+    ) -> VmsResult<()> {
+        let removed = self
+            .conn
+            .execute(
+                "DELETE FROM device_certificate_pins WHERE host = ?1 AND port = ?2 AND sha256 = ?3
+             AND EXISTS (SELECT 1 FROM orphan_device_certificate_pins
+                         WHERE host = ?1 AND port = ?2)",
+                params![host, port, sha256],
+            )
+            .map_err(db_err)?;
+        if removed == 0 {
+            return Err(VmsError::Validation(
+                "Certificate pin is no longer an orphan with this fingerprint".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> VmsResult<()> {
