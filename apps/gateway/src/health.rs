@@ -58,7 +58,38 @@ pub(crate) struct Health {
     events: Mutex<VecDeque<alarms::Event>>,
 }
 
-type Endpoint = (DeviceId, vms_domain::Vendor, String, u16, u16);
+type Endpoint = (vms_domain::Vendor, String, u16, u16);
+
+struct TrackedDevice {
+    endpoint: Endpoint,
+    state: State,
+}
+
+impl TrackedDevice {
+    fn observe(
+        devices: &mut HashMap<DeviceId, Self>,
+        device: &Device,
+        reachable: bool,
+        now: Instant,
+        settings: DeviceHealthSettings,
+    ) -> Option<Transition> {
+        let endpoint = (
+            device.vendor,
+            device.host.clone(),
+            device.rtsp_port,
+            device.http_port,
+        );
+        let tracked = devices.entry(device.id.clone()).or_insert_with(|| Self {
+            endpoint: endpoint.clone(),
+            state: State::default(),
+        });
+        if tracked.endpoint != endpoint {
+            tracked.endpoint = endpoint;
+            tracked.state.unreachable_since = None;
+        }
+        tracked.state.observe(reachable, now, settings)
+    }
+}
 
 impl Health {
     pub(crate) fn events(&self) -> Vec<alarms::Event> {
@@ -71,7 +102,7 @@ impl Health {
         thread::Builder::new()
             .name("gateway-device-health".into())
             .spawn(move || {
-                let mut states: HashMap<Endpoint, State> = HashMap::new();
+                let mut states = HashMap::new();
                 let mut previous = None;
                 let mut next = Instant::now();
                 loop {
@@ -116,28 +147,17 @@ impl Health {
         &self,
         devices: Vec<Device>,
         settings: DeviceHealthSettings,
-        states: &mut HashMap<Endpoint, State>,
+        states: &mut HashMap<DeviceId, TrackedDevice>,
         gateway: &Gateway,
         stop: &mpsc::Receiver<()>,
     ) -> bool {
         let devices: HashMap<_, _> = devices
             .into_iter()
             .filter(|d| !d.vendor.uses_serial())
-            .map(|device| {
-                (
-                    (
-                        device.id.clone(),
-                        device.vendor,
-                        device.host.clone(),
-                        device.rtsp_port,
-                        device.http_port,
-                    ),
-                    device,
-                )
-            })
+            .map(|device| (device.id.clone(), device))
             .collect();
-        states.retain(|key, _| devices.contains_key(key));
-        let devices: Vec<_> = devices.iter().collect();
+        states.retain(|id, _| devices.contains_key(id));
+        let devices: Vec<_> = devices.values().collect();
         for batch in devices.chunks(PARALLEL_PROBES) {
             if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                 return false;
@@ -145,7 +165,7 @@ impl Health {
             let results = thread::scope(|scope| {
                 let probes = batch
                     .iter()
-                    .map(|(_, device)| {
+                    .map(|device| {
                         thread::Builder::new()
                             .spawn_scoped(scope, || vms_vendors::device_reachable(device))
                     })
@@ -161,13 +181,10 @@ impl Health {
             if gateway.app.monitor_health_settings().ok() != Some(settings) {
                 return true;
             }
-            for ((key, device), reachable) in batch.iter().zip(results) {
+            for (device, reachable) in batch.iter().zip(results) {
                 if let Some(reachable) = reachable
-                    && let Some(transition) = states.entry((*key).clone()).or_default().observe(
-                        reachable,
-                        Instant::now(),
-                        settings,
-                    )
+                    && let Some(transition) =
+                        TrackedDevice::observe(states, device, reachable, Instant::now(), settings)
                 {
                     let kind = match transition {
                         Transition::Offline => "Device offline",
@@ -218,5 +235,42 @@ mod tests {
         assert_eq!(observe(30, false), Some(Transition::Offline));
         assert_eq!(observe(31, true), Some(Transition::Recovered));
         assert_eq!(observe(32, true), None);
+    }
+
+    #[test]
+    fn address_edit_resets_pending_failures_but_keeps_published_outage() {
+        let mut device = Device::new(
+            vms_domain::SiteId::new(),
+            "Lobby camera",
+            vms_domain::Vendor::GenericRtsp,
+            "127.0.0.1",
+        );
+        let mut states = HashMap::new();
+        let start = Instant::now();
+        let settings = DeviceHealthSettings {
+            offline_after_seconds: 5,
+            check_interval_seconds: 1,
+            cooldown_seconds: 20,
+            ..DeviceHealthSettings::default()
+        };
+        let mut observe = |device: &Device, second, reachable| {
+            TrackedDevice::observe(
+                &mut states,
+                device,
+                reachable,
+                start + Duration::from_secs(second),
+                settings,
+            )
+        };
+
+        assert_eq!(observe(&device, 0, false), None);
+        device.rtsp_port += 1;
+        assert_eq!(observe(&device, 5, false), None);
+        assert_eq!(observe(&device, 10, false), Some(Transition::Offline));
+        device.rtsp_port += 1;
+        assert_eq!(observe(&device, 12, true), Some(Transition::Recovered));
+        assert_eq!(observe(&device, 13, true), None);
+        assert_eq!(observe(&device, 14, false), None);
+        assert_eq!(observe(&device, 19, false), None);
     }
 }
