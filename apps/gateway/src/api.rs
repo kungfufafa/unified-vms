@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, ResponseBox, StatusCode};
 use vms_application::{AppService, CredentialChange, DeviceCredential};
 use vms_domain::*;
-use vms_vendors::{ProbeResult, ProbedChannel};
+use vms_vendors::ProbeResult;
 
 use crate::{Gateway, auth, web};
 
@@ -34,6 +34,10 @@ impl From<VmsError> for ApiError {
             VmsError::Unauthenticated => 401,
             VmsError::PermissionDenied { .. } => 403,
             VmsError::NotFound { .. } | VmsError::RecordingGap { .. } => 404,
+            VmsError::Device {
+                problem: DeviceProblem::StreamNotFound,
+                ..
+            } => 404,
             VmsError::Validation(_) | VmsError::UnsupportedCapability { .. } => 400,
             VmsError::ResourceLimit(_) => 503,
             VmsError::Timeout(_) => 504,
@@ -299,22 +303,34 @@ impl Gateway {
                 Ok(json_response(201, user_record(app, user)?))
             }
             (Method::Get, "/api/devices") => {
-                let devices: Vec<_> = app.devices(None)?.iter().map(device_view).collect();
+                let devices = app
+                    .devices(None)?
+                    .iter()
+                    .map(|device| {
+                        let channels = if device.vendor == Vendor::GenericRtsp
+                            && app.can_on_site(&device.site_id, Action::ManageDevice)
+                        {
+                            app.channels(&device.id)?
+                        } else {
+                            Vec::new()
+                        };
+                        Ok(device_view(device, &channels))
+                    })
+                    .collect::<VmsResult<Vec<_>>>()?;
                 Ok(json_response(200, devices))
             }
             (Method::Post, "/api/devices" | "/api/devices/test") => {
                 let input: DeviceInput = json_body(request)?;
                 let new_site = input.new_site.clone();
                 let (mut device, credential, paths) = input.build()?;
-                let mut probe = app.test_device(&device, credential.as_ref(), None)?;
-                if let Some((main, sub)) = paths {
-                    let channel = ProbedChannel::new(1, &device.name).with_live_path(main);
-                    probe.channels = vec![if let Some(sub) = sub {
-                        channel.with_sub_path(sub)
-                    } else {
-                        channel
-                    }];
-                }
+                let probe = app.test_device_with_rtsp_paths(
+                    &device,
+                    credential.as_ref(),
+                    None,
+                    paths
+                        .as_ref()
+                        .map(|(main, sub)| (main.as_str(), sub.as_deref())),
+                )?;
                 if path == "/api/devices/test" {
                     return Ok(json_response(200, probe_view(&probe)));
                 }
@@ -323,7 +339,7 @@ impl Gateway {
                 device.credential_ref = None;
                 Ok(json_response(
                     201,
-                    json!({ "device": device_view(&device), "record": device, "channels": channels }),
+                    json!({ "device": device_view(&device, &channels), "record": device, "channels": channels }),
                 ))
             }
             (Method::Get, "/api/channels") => {
@@ -577,6 +593,8 @@ impl Gateway {
             CredentialChange::Keep
         };
         let credential_changed = !matches!(credential, CredentialChange::Keep);
+        let paths = (input.live_path.as_deref(), input.sub_path.as_deref());
+        let paths = (paths.0.is_some() || paths.1.is_some()).then_some(paths);
         let updated = Device {
             site_id: input.site_id,
             name: input.name,
@@ -587,9 +605,10 @@ impl Gateway {
             ..old.clone()
         };
         let old_channels = app.channels(id)?;
-        let mut channels = app.update_device_preserving_capabilities(&updated, credential)?;
+        let mut channels = app.update_device_with_rtsp_paths(&updated, credential, paths)?;
         let stored = find()?.ok_or_else(|| VmsError::not_found("device", id))?;
         if credential_changed
+            || paths.is_some() && old_channels != channels
             || old.site_id != stored.site_id
             || old.host != stored.host
             || old.http_port != stored.http_port
@@ -614,7 +633,7 @@ impl Gateway {
         }
         Ok(json_response(
             200,
-            json!({ "device": device_view(&stored), "channels": channels }),
+            json!({ "device": device_view(&stored, &channels), "channels": channels }),
         ))
     }
 }
@@ -786,6 +805,8 @@ struct DeviceUpdateInput {
     password: Option<String>,
     #[serde(default)]
     clear_credential: bool,
+    live_path: Option<String>,
+    sub_path: Option<String>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -899,14 +920,21 @@ fn can_search_recordings(status: CapabilityStatus, vendor: Vendor) -> bool {
     }
 }
 
-fn device_view(device: &Device) -> Value {
-    json!({
+fn device_view(device: &Device, channels: &[Channel]) -> Value {
+    let mut view = json!({
         "id": device.id, "site_id": device.site_id, "name": device.name,
         "brand": brand(device.vendor), "vendor": device.vendor, "kind": device.kind,
         "mode": if device.vendor.uses_serial() { "serial" } else { "local" },
         "host": device.host, "http_port": device.http_port, "rtsp_port": device.rtsp_port,
         "https": device.https, "model": device.model,
-    })
+    });
+    if device.vendor == Vendor::GenericRtsp
+        && let Some(channel) = channels.iter().find(|channel| channel.index == 1)
+    {
+        view["live_path"] = json!(channel.live_path_override);
+        view["sub_path"] = json!(channel.sub_path_override);
+    }
+    view
 }
 
 fn probe_view(probe: &ProbeResult) -> Value {

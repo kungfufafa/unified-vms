@@ -118,8 +118,8 @@ export function DeviceForm({ device, sites, close, saved, initialBrand, initialA
           required={!device && !generic} placeholder={device ? 'Leave blank to keep current password' : undefined} /></label>
       {device && <label className="check"><input type="checkbox" checked={clearCredential}
         onChange={event => setClearCredential(event.target.checked)} /> Clear saved credentials</label>}
-      {generic && !device && <div className="form-row"><label>Main RTSP path<input name="live_path" placeholder="/live/main" required /></label>
-        <label>Sub RTSP path (optional)<input name="sub_path" placeholder="/live/sub" /></label></div>}
+      {generic && <div className="form-row"><label>Main RTSP path<input name="live_path" defaultValue={device?.live_path ?? ''} placeholder="/live/main" required /></label>
+        <label>Sub RTSP path (optional)<input name="sub_path" defaultValue={device?.sub_path ?? ''} placeholder="/live/sub" /></label></div>}
       </fieldset>
       {!device && <p className="muted">{cloud ? 'Use a vendor-issued access token.' : brand === 'imou' ? 'For compatible Imou LAN streams, choose RTSP.' : generic ? 'Use a path starting with /, without a hostname or credentials.' : serial ? 'The device must be online with P2P enabled.' : 'The gateway must be able to reach the device on your network.'}</p>}
       {feedback.text && <p className={feedback.error ? 'error' : 'muted'} role={feedback.error ? 'alert' : 'status'}>{feedback.text}</p>}

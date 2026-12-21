@@ -463,11 +463,15 @@ fn play(
         while let Some(msg) = bus.pop() {
             match msg.view() {
                 gst::MessageView::Error(err) => {
-                    let text = format!(
-                        "{} ({})",
-                        err.error(),
-                        err.debug().map(|d| d.to_string()).unwrap_or_default()
-                    );
+                    let debug = err.debug().unwrap_or_default();
+                    // rtspsrc can post this while processing a 404 without an auth challenge.
+                    // Its next error carries the actual RTSP status, including a genuine 401.
+                    if debug.contains("gst_rtspsrc_setup_auth")
+                        && debug.contains("No supported authentication protocol was found")
+                    {
+                        continue;
+                    }
+                    let text = format!("{} ({})", err.error(), debug);
                     let kind = classify_error(&text);
                     let detail = if matches!(source, MediaSource::Uri(uri) if uri.starts_with("https://"))
                     {

@@ -75,6 +75,17 @@ impl AppService {
         credential: Option<&DeviceCredential>,
         existing: Option<&DeviceId>,
     ) -> VmsResult<ProbeResult> {
+        self.test_device_with_rtsp_paths(draft, credential, existing, None)
+    }
+
+    /// Tests a device, using the supplied main and optional sub paths for a Generic RTSP draft.
+    pub fn test_device_with_rtsp_paths(
+        &self,
+        draft: &Device,
+        credential: Option<&DeviceCredential>,
+        existing: Option<&DeviceId>,
+        paths: Option<(&str, Option<&str>)>,
+    ) -> VmsResult<ProbeResult> {
         let (user, saved) = match existing {
             Some(id) => {
                 let found = self.db.lock().device(id);
@@ -100,7 +111,7 @@ impl AppService {
                 _ => {}
             }
         }
-        let result = self.probe_draft(&draft, credential, saved.as_ref());
+        let result = self.probe_draft(&draft, credential, saved.as_ref(), paths);
         if result.is_ok() {
             lift_rejections(&draft);
         }
@@ -128,6 +139,7 @@ impl AppService {
         draft: &Device,
         credential: Option<&DeviceCredential>,
         saved: Option<&Device>,
+        paths: Option<(&str, Option<&str>)>,
     ) -> VmsResult<ProbeResult> {
         let stored;
         let credential = match (credential, saved) {
@@ -138,10 +150,24 @@ impl AppService {
             }
             (None, None) => None,
         };
-        let channels = match saved {
-            Some(saved) => self.db.lock().channels(&saved.id)?,
-            None => Vec::new(),
+        let channels = match (draft.vendor, paths, saved) {
+            (Vendor::GenericRtsp, Some((main, sub)), _) => {
+                let mut channel = Channel::new(draft.id.clone(), 1, &draft.name)?;
+                channel.live_path_override = Some(main.into());
+                channel.sub_path_override = sub.map(str::to_owned);
+                channel.validate()?;
+                vec![channel]
+            }
+            (_, _, Some(saved)) => self.db.lock().channels(&saved.id)?,
+            _ => Vec::new(),
         };
+        if draft.vendor == Vendor::GenericRtsp
+            && !channels
+                .iter()
+                .any(|channel| channel.index == 1 && channel.live_path_override.is_some())
+        {
+            return Err(VmsError::Validation("A main RTSP path is required.".into()));
+        }
         let ctx = DeviceContext::new(draft, credential, &self.http).with_channels(&channels);
         let result = adapter_for(draft.vendor).probe(&ctx);
         if let Some(credential) = credential {
@@ -587,7 +613,7 @@ impl AppService {
         credential: CredentialChange,
         probe: Option<&ProbeResult>,
     ) -> VmsResult<Vec<Channel>> {
-        self.update_device_inner(device, credential, probe, true)
+        self.update_device_inner(device, credential, probe, true, None)
     }
 
     /// Edits a device without probing or invalidating its saved capabilities.
@@ -596,7 +622,18 @@ impl AppService {
         device: &Device,
         credential: CredentialChange,
     ) -> VmsResult<Vec<Channel>> {
-        self.update_device_inner(device, credential, None, false)
+        self.update_device_with_rtsp_paths(device, credential, None)
+    }
+
+    /// Edits a device and any supplied Generic RTSP paths without probing or invalidating
+    /// saved capabilities. An omitted path stays unchanged; an empty sub path clears it.
+    pub fn update_device_with_rtsp_paths(
+        &self,
+        device: &Device,
+        credential: CredentialChange,
+        paths: Option<(Option<&str>, Option<&str>)>,
+    ) -> VmsResult<Vec<Channel>> {
+        self.update_device_inner(device, credential, None, false, paths)
     }
 
     fn update_device_inner(
@@ -605,6 +642,7 @@ impl AppService {
         credential: CredentialChange,
         probe: Option<&ProbeResult>,
         clear_capabilities_on_move: bool,
+        paths: Option<(Option<&str>, Option<&str>)>,
     ) -> VmsResult<Vec<Channel>> {
         let _passwords = self.device_passwords.lock();
         let found = self.db.lock().device(&device.id);
@@ -633,6 +671,16 @@ impl AppService {
         };
         normalize_ports(&mut updated);
         updated.validate()?;
+        if let Some((main, sub)) = paths {
+            if stored.vendor != Vendor::GenericRtsp {
+                return Err(VmsError::Validation(
+                    "RTSP paths can only be edited for Generic RTSP devices.".into(),
+                ));
+            }
+            for path in main.into_iter().chain(sub.filter(|path| !path.is_empty())) {
+                validate_rtsp_path(path)?;
+            }
+        }
         let moved = !same_address(&updated, &stored);
         if moved && stored.credential_ref.is_some() && matches!(credential, CredentialChange::Keep)
         {
@@ -678,7 +726,22 @@ impl AppService {
                     if moved && clear_capabilities_on_move {
                         db.replace_capabilities_in(&row.id, &CapabilitySet::default())?;
                     }
-                    db.channels(&row.id)
+                    let mut channels = db.channels(&row.id)?;
+                    if let Some((main, sub)) = paths {
+                        let channel = channels
+                            .iter_mut()
+                            .find(|channel| channel.index == 1)
+                            .ok_or_else(|| VmsError::not_found("channel", 1))?;
+                        if let Some(main) = main {
+                            channel.live_path_override = Some(main.into());
+                        }
+                        if let Some(sub) = sub {
+                            channel.sub_path_override = (!sub.is_empty()).then(|| sub.into());
+                        }
+                        channel.validate()?;
+                        db.upsert_channel(channel)?;
+                    }
+                    Ok(channels)
                 }
             }
         });
@@ -1179,6 +1242,18 @@ mod tests {
         }
 
         fn start_with_refusal(paths: &[&'static str], refused: Option<&'static str>) -> Self {
+            Self::start_with_auth(paths, refused, true)
+        }
+
+        fn start_open(paths: &[&'static str]) -> Self {
+            Self::start_with_auth(paths, None, false)
+        }
+
+        fn start_with_auth(
+            paths: &[&'static str],
+            refused: Option<&'static str>,
+            auth: bool,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let paths = Arc::new(Mutex::new(paths.to_vec()));
@@ -1186,7 +1261,7 @@ mod tests {
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
                     let has = has.clone();
-                    std::thread::spawn(move || answer_rtsp(stream, &has, refused));
+                    std::thread::spawn(move || answer_rtsp(stream, &has, refused, auth));
                 }
             });
             Self { port, paths }
@@ -1199,7 +1274,12 @@ mod tests {
     }
 
     /// Answers RTSP requests on one connection until it closes.
-    fn answer_rtsp(stream: TcpStream, has: &Mutex<Vec<&'static str>>, refused: Option<&str>) {
+    fn answer_rtsp(
+        stream: TcpStream,
+        has: &Mutex<Vec<&'static str>>,
+        refused: Option<&str>,
+        auth: bool,
+    ) {
         const SDP: &str = "v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n";
         let mut writer = stream.try_clone().unwrap();
         let mut reader = BufReader::new(stream);
@@ -1233,7 +1313,8 @@ mod tests {
                 .unwrap_or_default();
             let reply = if method == "OPTIONS" {
                 format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n")
-            } else if header("authorization").is_none() || refused == Some(path.as_str()) {
+            } else if (auth && header("authorization").is_none()) || refused == Some(path.as_str())
+            {
                 format!(
                     "RTSP/1.0 401 Unauthorized\r\nCSeq: {cseq}\r\n\
                      WWW-Authenticate: Digest realm=\"cam\", nonce=\"5e7a1c\"\r\n\r\n"
@@ -1504,9 +1585,14 @@ mod tests {
     fn a_connection_test_saves_nothing_but_its_audit_row() {
         let (store, svc) = store_and_service();
         let site = saved_site(&svc, "Jakarta HQ");
-        let generic = Device::new(site.id.clone(), "Cam", Vendor::GenericRtsp, "10.0.0.9");
-        let probe = svc.test_device(&generic, None, None).unwrap();
+        let video = VideoPort::start_open(&["/live"]);
+        let mut generic = Device::new(site.id.clone(), "Cam", Vendor::GenericRtsp, "127.0.0.1");
+        generic.rtsp_port = video.port;
+        let probe = svc
+            .test_device_with_rtsp_paths(&generic, None, None, Some(("/live", None)))
+            .unwrap();
         assert_eq!(probe.channels.len(), 1);
+        assert_eq!(probe.rtsp, RtspStatus::Verified);
 
         let draft = recorder(&site);
         let err = svc.test_device(&draft, Some(&cred()), None).unwrap_err();
@@ -1525,7 +1611,7 @@ mod tests {
             [
                 (
                     "success".into(),
-                    "vendor=generic_rtsp host=10.0.0.9 result=ok".into()
+                    "vendor=generic_rtsp host=127.0.0.1 result=ok".into()
                 ),
                 (
                     "failed".into(),
@@ -1591,18 +1677,20 @@ mod tests {
         let svc = service();
         let site = saved_site(&svc, "Jakarta HQ");
         let mut cam = Device::new(site.id.clone(), "Cam", Vendor::GenericRtsp, "10.0.0.9");
-        let probe = svc.test_device(&cam, None, None).unwrap();
+        let probe = ProbeResult::new(DeviceKind::Unknown, Utc::now())
+            .with_channel(ProbedChannel::new(1, "Cam").with_live_path("/live"));
         svc.add_device(None, &mut cam, None, &probe).unwrap();
         let mut moved = cam.clone();
-        moved.host = "10.0.0.10".into();
-        moved.rtsp_port = 8554;
+        let video = VideoPort::start_open(&["/live"]);
+        moved.host = "127.0.0.1".into();
+        moved.rtsp_port = video.port;
         svc.test_device(&moved, None, Some(&cam.id)).unwrap();
         svc.update_device(&moved, CredentialChange::Keep, None)
             .unwrap();
         let stored = svc.db.lock().device(&cam.id).unwrap();
         assert_eq!(
             (stored.host.as_str(), stored.rtsp_port),
-            ("10.0.0.10", 8554)
+            ("127.0.0.1", video.port)
         );
         assert_eq!(stored.credential_ref, None);
     }
