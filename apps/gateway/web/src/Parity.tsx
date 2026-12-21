@@ -67,6 +67,7 @@ function RecordingTools({
   const [spans, setSpans] = useState<Span[] | null>(null);
   const [clip, setClip] = useState<Clip | null>(null);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState<'search' | 'export' | null>(null);
   const controller = useRef<AbortController | null>(null);
   useEffect(() => () => controller.current?.abort(), []);
@@ -81,7 +82,7 @@ function RecordingTools({
     setError('');
   }
 
-  async function runExport(startIso: string, endIso: string) {
+  async function runExport(startIso: string, endIso: string, note = '') {
     const durationMs = new Date(endIso).getTime() - new Date(startIso).getTime();
     if (!(durationMs > 0)) { setError('The end time must follow the start time.'); return; }
     if (durationMs > 3_600_000) { setError('Choose a clip of one hour or less.'); return; }
@@ -89,6 +90,7 @@ function RecordingTools({
     const task = new AbortController();
     controller.current = task;
     setError('');
+    setNotice(note);
     setBusy('export');
     setClip(null);
     try {
@@ -136,8 +138,10 @@ function RecordingTools({
 
   function exportSpan(span: PlaybackRange) {
     const startMs = new Date(span.start).getTime();
-    const endMs = Math.min(new Date(span.end).getTime(), startMs + 3_600_000);
-    void runExport(new Date(startMs).toISOString(), new Date(endMs).toISOString());
+    const spanEndMs = new Date(span.end).getTime();
+    const endMs = Math.min(spanEndMs, startMs + 3_600_000);
+    const note = spanEndMs > endMs ? 'Exports are limited to one hour, so this clip covers the first hour of the recording.' : '';
+    void runExport(new Date(startMs).toISOString(), new Date(endMs).toISOString(), note);
   }
 
   return <section className="panel">
@@ -167,6 +171,7 @@ function RecordingTools({
         <a className="button primary" href={downloadPath(clip.download_url)} download={clip.filename}>Download MP4 · {size(clip.bytes)}</a>
         {canShareFiles() && <button type="button" onClick={() => void shareClip(clip.download_url, clip.filename)}>Share</button>}
       </div>
+      {notice && <p className="meta">{notice}</p>}
       <small className="meta">SHA-256: {clip.sha256.slice(0, 16)}…</small>
     </div>}
     {spans && (spans.length ? <ul className="items span-list">{spans.map(({ range: span, kind }, index) => {

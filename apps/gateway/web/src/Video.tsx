@@ -292,6 +292,7 @@ export function PlaybackVideo({
   const [buffered, setBuffered] = useState(0);
 
   const query = new URLSearchParams({ start: range.start, end: range.end }).toString();
+  const firstHourOnly = new Date(range.end).getTime() - new Date(range.start).getTime() > 3_600_000;
 
   useEffect(() => {
     setTransport(mode !== 'mjpeg' && supportsFmp4() ? 'fmp4' : 'mjpeg');
@@ -316,7 +317,7 @@ export function PlaybackVideo({
         if (!controller.signal.aborted) setLabel('Playing');
       },
       onEnded: () => {
-        if (!controller.signal.aborted) setLabel('End of clip');
+        if (!controller.signal.aborted) setLabel(firstHourOnly ? 'End of first hour' : 'End of clip');
       },
       onFallback: () => {
         if (!controller.signal.aborted) setTransport('mjpeg');
@@ -406,6 +407,8 @@ export function PlaybackVideo({
       void document.exitFullscreen().catch(() => undefined);
     } else if (target.requestFullscreen) {
       void target.requestFullscreen().catch(() => undefined);
+    } else {
+      (video.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null)?.webkitEnterFullscreen?.();
     }
   };
 
@@ -436,6 +439,7 @@ export function PlaybackVideo({
         </div>
         <span className="meta playback-time">{formatDuration(elapsed)} / {formatDuration(buffered)}</span>
       </>}
+      {firstHourOnly && <span className="meta">First hour only</span>}
       <button type="button" onClick={toggleFullscreen}>Fullscreen</button>
     </div>
   </div>;
