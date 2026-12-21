@@ -1,10 +1,11 @@
 //! System Settings Hub (`Page::Settings`, `07.3`) and Top-Right Account Popover Menu (`03.8`).
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use vms_domain::VmsError;
+use vms_domain::{DeviceHealthSettings, VmsError};
 
-use crate::root::{Page, Root, SECRETS_TITLE, secrets_help};
+use crate::root::{Page, Root, SECRETS_TITLE, input, secrets_help};
 use crate::setup_transfer::{start_folder, write_atomically};
+use crate::text_input::TextInput;
 use crate::theme::*;
 use crate::update_ui::UpdateStatus;
 
@@ -19,6 +20,22 @@ const VENDOR_INTEGRATIONS: [(&str, bool); 9] = [
     ("Generic RTSP", true),
     ("ONVIF Profile S / G", true),
 ];
+
+const HEALTH_FIELDS: [&str; 3] = [
+    "Offline threshold (seconds)",
+    "Check interval (seconds)",
+    "Alert cooldown (seconds)",
+];
+
+#[derive(Default)]
+pub struct HealthForm {
+    values: Option<[Entity<TextInput>; 3]>,
+    enabled: bool,
+    busy: bool,
+    saved: bool,
+    error: Option<String>,
+    generation: u64,
+}
 
 impl Root {
     /// Clean 2-column System Settings workspace reached via the left-rail Settings gear or Account menu.
@@ -402,6 +419,14 @@ impl Root {
                     .when(standalone, |d| d.child(keyring_card))
                     .child(appearance_card),
             )
+            .when(!standalone && admin, |d| {
+                d.child(scard(
+                    crate::assets::ICON_BELL,
+                    "Device health alerts",
+                    "Automatically alert when a local camera or recorder goes offline or recovers.",
+                    self.render_health_form(cx),
+                ))
+            })
             .when(export_diagnostics, |d| {
                 d.child(scard(
                     crate::assets::ICON_DOWNLOAD,
@@ -465,6 +490,185 @@ impl Root {
                         }),
                 ))
             })
+    }
+
+    fn render_health_form(&self, cx: &mut Context<Self>) -> Div {
+        let form = &self.health_form;
+        let mut body = div().flex().flex_col().gap(px(10.));
+        if let Some(values) = &form.values {
+            body = body
+                .child(
+                    checkbox(
+                        "health-enabled",
+                        "Enable device health alerts",
+                        form.enabled,
+                    )
+                    .when(!form.busy, |b| {
+                        b.on_click(cx.listener(|this, _, _, cx| {
+                            this.health_form.enabled = !this.health_form.enabled;
+                            this.health_form.saved = false;
+                            cx.notify();
+                        }))
+                    }),
+                )
+                .children(
+                    HEALTH_FIELDS
+                        .into_iter()
+                        .zip(values)
+                        .map(|(label, value)| field(label, value.clone())),
+                )
+                .child(
+                    div().flex().justify_end().child(
+                        button("health-save", "Save settings")
+                            .when(form.busy, |b| b.opacity(0.5).cursor_default())
+                            .when(!form.busy, |b| {
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_health_settings(cx);
+                                }))
+                            }),
+                    ),
+                );
+        } else if form.busy {
+            body = body.child(hint("Loading settings…"));
+        } else if form.error.is_some() {
+            body = body.child(
+                button("health-retry", "Retry")
+                    .on_click(cx.listener(|this, _, _, cx| this.load_health_settings(cx))),
+            );
+        }
+        body.when_some(form.error.as_deref(), |d, error| {
+            d.child(field_error(error.to_owned()))
+        })
+        .when(form.saved, |d| {
+            d.child(hint("Device health settings saved."))
+        })
+    }
+
+    pub fn load_health_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(gateway) = self
+            .app
+            .remote()
+            .cloned()
+            .filter(|_| self.perms.manage_device)
+        else {
+            self.health_form = HealthForm::default();
+            return;
+        };
+        let generation = self.next_gen();
+        self.health_form = HealthForm {
+            busy: true,
+            generation,
+            ..HealthForm::default()
+        };
+        let session = self.session_gen;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { gateway.device_health_settings() })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                if root.session_gen != session || root.health_form.generation != generation {
+                    return;
+                }
+                root.health_form.busy = false;
+                match result {
+                    Ok(settings) => {
+                        root.health_form.enabled = settings.enabled;
+                        root.health_form.values = Some(
+                            [
+                                settings.offline_after_seconds,
+                                settings.check_interval_seconds,
+                                settings.cooldown_seconds,
+                            ]
+                            .map(|value| {
+                                let field = input(cx, "", false, &value.to_string());
+                                cx.observe(&field, |root, _, cx| {
+                                    if root.health_form.saved {
+                                        root.health_form.saved = false;
+                                        cx.notify();
+                                    }
+                                })
+                                .detach();
+                                field
+                            }),
+                        );
+                    }
+                    Err(error) => root.health_form.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn save_health_settings(&mut self, cx: &mut Context<Self>) {
+        let form = &mut self.health_form;
+        let (Some(gateway), Some(values)) = (self.app.remote().cloned(), form.values.as_ref())
+        else {
+            return;
+        };
+        if form.busy || !self.perms.manage_device {
+            return;
+        }
+        let [
+            Ok(offline_after_seconds),
+            Ok(check_interval_seconds),
+            Ok(cooldown_seconds),
+        ] = values
+            .each_ref()
+            .map(|input| input.read(cx).text().trim().parse())
+        else {
+            form.error = Some("Enter whole seconds for each timing setting.".into());
+            cx.notify();
+            return;
+        };
+        let settings = DeviceHealthSettings {
+            enabled: form.enabled,
+            offline_after_seconds,
+            check_interval_seconds,
+            cooldown_seconds,
+        };
+        if let Err(error) = settings.validate() {
+            form.error = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        form.busy = true;
+        form.error = None;
+        form.saved = false;
+        let (generation, session) = (form.generation, self.session_gen);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { gateway.save_device_health_settings(settings) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                if root.session_gen != session || root.health_form.generation != generation {
+                    return;
+                }
+                root.health_form.busy = false;
+                match result {
+                    Ok(()) => {
+                        root.health_form.saved =
+                            root.health_form.values.as_ref().is_some_and(|values| {
+                                let expected = [
+                                    settings.offline_after_seconds,
+                                    settings.check_interval_seconds,
+                                    settings.cooldown_seconds,
+                                ];
+                                values.iter().zip(expected).all(|(input, expected)| {
+                                    input.read(cx).text().trim().parse::<u32>() == Ok(expected)
+                                })
+                            })
+                    }
+                    Err(error) => root.health_form.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn save_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -118,6 +118,14 @@ HTTPS Sentry DSN (no password, query, or fragment). The gateway serves only the 
 and public metadata to the UI at runtime; it never serves `SENTRY_DSN`. Set `VMS_TELEMETRY=0`
 or `DO_NOT_TRACK=1` on the gateway to disable both.
 
+The gateway automatically checks local cameras and recorders for TCP reachability on their
+configured video or management ports. Serial-only cloud/P2P devices are not checked. Continuous
+outages and their recoveries appear in Events & Live Alarms for users with live access. Enable
+Push notifications there to receive them while the gateway session is active; recorder alarm
+watching is not required. Administrators can change the 5-minute offline threshold, 30-second
+check interval, and 5-minute cooldown in System Settings → Device health alerts. Cooldown
+suppresses repeat outage notifications without delaying recovery for an already reported outage.
+
 Before submitting a change, run `cargo fmt --all --check` and use the [CI workflow](.github/workflows/ci.yml)
 for your platform's lint and test commands. The [verification guide](docs/VERIFICATION.md) covers
 the simulator, automated test evidence, and the hardware checklist.

@@ -198,6 +198,10 @@ input[type="checkbox"] { min-height: unset; width: 14px; height: 14px; accent-co
 .alarm-status { color: var(--warn); } .alarm-status.watching { color: var(--ok); }
 .alarm-rows li > button { width: 100%; justify-content: flex-start; flex-wrap: wrap; text-align: left; padding: 6px 8px; white-space: normal; }
 .alarm-rows li > button > span:last-child { margin-left: auto; }
+.device-health-fields { display: grid; gap: 10px; }
+.device-health-fields > label { display: grid; gap: 6px; }
+.device-health-fields > .device-health-toggle { display: flex; align-items: center; }
+.device-health-fields > .actions { justify-content: flex-end; }
 .alarm-toasts { position: fixed; top: 56px; right: 8px; z-index: 5; width: min(340px, calc(100vw - 16px)); display: grid; gap: 8px; }
 .alarm-toast { padding: 8px; background: var(--raised); border-color: var(--danger); box-shadow: 0 4px 16px #0006; }
 .alarm-toast header { gap: 8px; flex-wrap: wrap; }
