@@ -1,8 +1,9 @@
 use tiny_http::{Response, ResponseBox};
 
 use crate::api::{content, with_header};
+use crate::telemetry::BrowserConfig;
 
-pub(crate) fn asset(path: &str) -> Option<ResponseBox> {
+pub(crate) fn asset(path: &str, telemetry: Option<&BrowserConfig>) -> Option<ResponseBox> {
     // Serve the very same artwork as GPUI. Keep it same-origin under the existing CSP.
     if let Some((bytes, mime)) = brand_asset(path) {
         return Some(content(Response::from_data(bytes), mime).boxed());
@@ -14,6 +15,10 @@ pub(crate) fn asset(path: &str) -> Option<ResponseBox> {
         ),
         "/app.js" => (
             include_str!("../assets/app.js"),
+            "application/javascript; charset=utf-8",
+        ),
+        "/telemetry.js" => (
+            include_str!("../assets/telemetry.js"),
             "application/javascript; charset=utf-8",
         ),
         "/app.css" => (include_str!("../assets/app.css"), "text/css; charset=utf-8"),
@@ -33,8 +38,14 @@ pub(crate) fn asset(path: &str) -> Option<ResponseBox> {
         _ => return None,
     };
     let response = content(Response::from_string(data), mime);
-    Some(with_header(response, "Content-Security-Policy",
-        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data: https://tile.openstreetmap.org; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'").boxed())
+    let mut policy = String::from(
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data: https://tile.openstreetmap.org; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    );
+    if let ("/", Some(telemetry)) = (path, telemetry) {
+        policy.push_str("; connect-src 'self' ");
+        policy.push_str(&telemetry.envelope_url);
+    }
+    Some(with_header(response, "Content-Security-Policy", &policy).boxed())
 }
 
 fn brand_asset(path: &str) -> Option<(&'static [u8], &'static str)> {

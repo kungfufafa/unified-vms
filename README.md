@@ -109,7 +109,14 @@ video and clip export (`vms-media`, `vms-recording`), and data and credentials
 
 The gateway embeds its React frontend, so Rust builds don't need Node.js. If you edit
 [`apps/gateway/web`](apps/gateway/web), run `npm ci && npm run build` there and include the regenerated
-`index.html`, `app.js`, `app.css`, and `sw.js` in [`apps/gateway/assets`](apps/gateway/assets).
+`index.html`, `app.js`, `telemetry.js`, `app.css`, and `sw.js` in [`apps/gateway/assets`](apps/gateway/assets).
+
+Gateway Sentry reporting is off by default. Set `SENTRY_DSN` in the gateway process environment
+to report panics, HTTP 5xx errors, repeated live stream reconnects, and sampled request traces.
+To enable browser error reporting and sampled API traces, set `SENTRY_BROWSER_DSN` to a public
+HTTPS Sentry DSN (no password, query, or fragment). The gateway serves only the browser DSN
+and public metadata to the UI at runtime; it never serves `SENTRY_DSN`. Set `VMS_TELEMETRY=0`
+or `DO_NOT_TRACK=1` on the gateway to disable both.
 
 Before submitting a change, run `cargo fmt --all --check` and use the [CI workflow](.github/workflows/ci.yml)
 for your platform's lint and test commands. The [verification guide](docs/VERIFICATION.md) covers

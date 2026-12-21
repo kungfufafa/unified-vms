@@ -12,7 +12,7 @@ export default defineConfig({
     cssCodeSplit: false,
     license: { fileName: 'licenses.txt' },
     rollupOptions: {
-      output: { entryFileNames: 'app.js', assetFileNames: 'app.[ext]' },
+      output: { entryFileNames: 'app.js', chunkFileNames: 'telemetry.js', assetFileNames: 'app.[ext]' },
     },
   },
 });
