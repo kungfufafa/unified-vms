@@ -2,6 +2,7 @@
 //! shows, and what applying it did.
 
 use crate::{Database, NewAuditEvent};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use vms_domain::{
@@ -175,7 +176,7 @@ impl<Id, U> Decision<Id, U> {
 }
 
 /// Why a row of the file is left out.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SkipReason {
     /// Another device already uses this address (host, letter case ignored, and web port):
     /// a local device with another id, or a device listed earlier in the file. `name` is
@@ -303,7 +304,7 @@ impl DeviceChange {
 
 /// Where a device is reached. A saved password stays with a device only while it is
 /// reached the same way ([`DeviceAddress::same_as`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceAddress {
     /// The brand, which decides how the device is spoken to.
     pub vendor: Vendor,
@@ -352,7 +353,7 @@ impl DeviceAddress {
 }
 
 /// A device's saved password after the import. The file's `credential_ref` is never used.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PasswordPlan {
     /// No saved password (the device needs its password entered again), or the device is
     /// skipped.
@@ -411,7 +412,7 @@ pub struct IdMap {
 
 /// References the import leaves out because what they point at isn't imported. Only
 /// imported rows count; references of skipped rows go with them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DroppedRefs {
     /// Cameras placed in an area that isn't imported; they get no area.
     pub channel_areas: usize,
@@ -429,7 +430,7 @@ pub struct DroppedRefs {
 }
 
 /// How many rows of one kind an import adds, updates and leaves out.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Counts {
     /// Rows added.
     pub created: usize,
@@ -440,7 +441,7 @@ pub struct Counts {
 }
 
 /// What an import did.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportStats {
     /// Sites; merged sites count as updated.
     pub sites: Counts,

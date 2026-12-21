@@ -58,6 +58,7 @@ pub(crate) struct Sessions(RwLock<HashMap<String, Arc<SessionInfo>>>);
 pub(crate) struct SessionInfo {
     pub(crate) app: Arc<AppService>,
     pub(crate) alarms: crate::alarms::Hub,
+    pub(crate) setup: Mutex<Option<crate::parity::SetupTicket>>,
     user_id: UserId,
     expires: Instant,
     revoked: AtomicBool,
@@ -72,6 +73,9 @@ impl SessionInfo {
         self.revoked.store(true, Ordering::Release);
         self.alarms.stop();
         self.app.logout();
+        if let Some(mut setup) = self.setup.try_lock() {
+            setup.take();
+        }
     }
 }
 
@@ -85,6 +89,7 @@ impl Sessions {
             Arc::new(SessionInfo {
                 app: Arc::new(app),
                 alarms: crate::alarms::Hub::default(),
+                setup: Mutex::default(),
                 user_id,
                 expires: Instant::now() + TTL,
                 revoked: AtomicBool::new(false),
@@ -120,7 +125,16 @@ impl Sessions {
     }
 
     pub(crate) fn reap(&self) {
-        self.0.write().retain(|_, session| session.fresh());
+        self.0.write().retain(|_, session| {
+            if let Some(mut setup) = session.setup.try_lock()
+                && setup
+                    .as_ref()
+                    .is_some_and(crate::parity::SetupTicket::expired)
+            {
+                setup.take();
+            }
+            session.fresh()
+        });
     }
 }
 

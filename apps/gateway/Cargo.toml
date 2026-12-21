@@ -23,6 +23,8 @@ tracing-subscriber.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
 hex.workspace = true
+base64 = "0.22"
+zeroize.workspace = true
 image = { workspace = true, features = ["jpeg", "png"] }
 
 [dev-dependencies]

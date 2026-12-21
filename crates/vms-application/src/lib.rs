@@ -1277,6 +1277,15 @@ impl AppService {
         if existing.as_ref().is_some_and(|e| e.owner != layout.owner) {
             return Err(denied());
         }
+        if let Some(existing) = &existing
+            && existing.owner.is_none()
+            && existing.site_id != layout.site_id
+        {
+            self.authorize(
+                Action::ManageDevice,
+                &Self::scope_target(existing.site_id.as_ref()),
+            )?;
+        }
         match &layout.owner {
             None => self.authorize(
                 Action::ManageDevice,
@@ -1314,6 +1323,7 @@ impl AppService {
     }
 
     pub fn save_layout(&self, layout: &SavedLayout) -> VmsResult<()> {
+        layout.validate()?;
         if layout.name.eq_ignore_ascii_case(LAST_VIEW) {
             return Err(VmsError::Validation(format!(
                 "\"{LAST_VIEW}\" is reserved for the auto-saved view"

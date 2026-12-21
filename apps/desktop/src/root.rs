@@ -636,7 +636,7 @@ impl Root {
     /// Checks this computer's password vault off the UI thread. Runs after an administrator signs
     /// in or explicitly re-checks in Settings.
     pub fn check_secrets(&mut self, verbose: bool, cx: &mut Context<Self>) {
-        if !self.perms.manage_device {
+        if !self.app.can_connect_devices() {
             return;
         }
         let app = self.app.clone();
@@ -707,7 +707,7 @@ impl Root {
     pub fn switch_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if (page == Page::Users && !self.perms.manage_users)
             || (page == Page::Audit && !self.perms.view_audit)
-            || (page == Page::Fleet && !self.perms.manage_device)
+            || (page == Page::Fleet && !self.app.can_connect_devices())
         {
             return;
         }

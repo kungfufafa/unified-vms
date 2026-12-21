@@ -273,7 +273,7 @@ impl Root {
                 PaletteTarget::Shortcuts,
             ),
         ];
-        if self.perms.manage_device {
+        if self.app.can_connect_devices() {
             actions_list.push((
                 crate::assets::ICON_DEVICE,
                 "Fleet & devices hub",

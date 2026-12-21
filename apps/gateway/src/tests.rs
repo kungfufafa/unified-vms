@@ -16,6 +16,140 @@ use super::*;
 
 const ACCOUNT: &str = "Admin-Password1";
 
+#[test]
+fn parity_audit_filters_csv_and_verification_require_view_audit() {
+    let f = Fixture::new();
+    let owner = f.bootstrap();
+    let admin = session(&owner);
+    let op = json!({ "username":"op", "display_name":"Operator", "password":ACCOUNT, "role":"operator", "grants":[] });
+    assert_eq!(f.post("/api/users", op, admin).status(), 201);
+    assert_eq!(f.login("op", "wrong").status(), 401);
+    let login = f.login("op", ACCOUNT);
+    let op = session(&login);
+    let query = "?category=sign_in&failed_only=true&q=%20OP%20";
+    let rows = body(f.get(&format!("/api/audit{query}"), admin), 200);
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["action"], "auth.login");
+    assert_eq!(rows[0]["outcome"], "failed");
+    let mut csv = f.get(&format!("/api/audit/csv{query}"), admin);
+    assert_eq!(csv.status(), 200);
+    assert_eq!(csv.headers()["Content-Type"], "text/csv; charset=utf-8");
+    assert!(
+        csv.body_mut()
+            .read_to_string()
+            .unwrap()
+            .contains(",auth.login,")
+    );
+    assert!(
+        body(f.post("/api/audit/verify", Value::Null, admin), 200)["verified"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(f.get("/api/audit", "").status(), 401);
+    assert_eq!(f.get("/api/audit", op).status(), 403);
+    assert_eq!(f.get("/api/audit/csv", op).status(), 403);
+    assert_eq!(f.post("/api/audit/verify", Value::Null, op).status(), 403);
+}
+
+#[test]
+fn parity_layouts_can_be_opened_edited_and_removed_by_their_owner() {
+    let f = Fixture::new();
+    let owner = f.bootstrap();
+    let admin = session(&owner);
+    let op = json!({ "username":"op", "display_name":"Operator", "password":ACCOUNT, "role":"operator", "grants":[] });
+    let account = body(f.post("/api/users", op, admin), 201);
+    let login = f.login("op", ACCOUNT);
+    let op = session(&login);
+    let mut layout = json!({ "name":"Lobby", "grid":"One", "slots":[null] });
+    let shared = body(f.post("/api/layouts", layout.clone(), admin), 201);
+    let shared_path = format!("/api/layouts/{}", shared["id"].as_str().unwrap());
+    assert_eq!(f.post("/api/layouts", layout.clone(), op).status(), 403);
+    assert_eq!(f.put(&shared_path, shared.clone(), op).status(), 403);
+    assert_eq!(f.delete(&shared_path, op).status(), 403);
+    layout["owner"] = account["id"].clone();
+    assert_eq!(f.post("/api/layouts", layout.clone(), admin).status(), 403);
+    let mut saved = body(f.post("/api/layouts", layout, op), 201);
+    let path = format!("/api/layouts/{}", saved["id"].as_str().unwrap());
+    assert_eq!(body(f.get(&path, op), 200), saved);
+    assert_eq!(body(f.get("/api/layouts", admin), 200), json!([shared]));
+    assert_eq!(f.get(&path, admin).status(), 404);
+    saved["name"] = json!("Updated");
+    assert_eq!(body(f.put(&path, saved.clone(), op), 200), saved);
+    assert_eq!(f.delete(&path, op).status(), 204);
+    assert_eq!(f.get(&path, op).status(), 404);
+}
+
+#[test]
+fn parity_setup_preview_is_session_bound_and_discovery_rejects_operators() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    const PASSPHRASE: &str = "Kopi susu gula aren 2026";
+    let source = Fixture::new();
+    assert_eq!(source.bootstrap().status(), 201);
+    source.app.login("admin", ACCOUNT).unwrap();
+    let site = Site::new("Imported annex", "UTC").unwrap();
+    source.app.save_site(&site).unwrap();
+    let exported = source
+        .app
+        .export_setup(Default::default(), ACCOUNT, PASSPHRASE)
+        .unwrap();
+    let setup = json!({ "file": STANDARD.encode(exported.bytes), "passphrase": PASSPHRASE });
+
+    let f = Fixture::new();
+    let owner = f.bootstrap();
+    let admin = session(&owner);
+    let op = json!({ "username":"op", "display_name":"Operator", "password":ACCOUNT, "role":"operator", "grants":[] });
+    assert_eq!(f.post("/api/users", op, admin).status(), 201);
+    let login = f.login("op", ACCOUNT);
+    let op = session(&login);
+    assert_eq!(f.post("/api/setup/open", setup.clone(), op).status(), 403);
+    assert_eq!(f.post("/api/setup/import", Value::Null, op).status(), 403);
+    assert_eq!(
+        f.post("/api/devices/discover", Value::Null, "").status(),
+        401
+    );
+    assert_eq!(
+        f.post("/api/devices/discover", Value::Null, op).status(),
+        403
+    );
+    assert!(body(f.post("/api/devices/discover", Value::Null, admin), 200).is_array());
+
+    let opened = body(f.post("/api/setup/open", setup, admin), 200);
+    assert_eq!(opened["summary"]["counts"]["sites"], 1);
+    assert_eq!(opened["preview"]["stats"]["sites"]["created"], 1);
+    assert_eq!(body(f.get("/api/sites", admin), 200), json!([]));
+    let apply = json!({ "ticket": opened["ticket"], "merge_sites_by_name": true });
+    let another_session = f.login("admin", ACCOUNT);
+    assert_eq!(
+        f.post(
+            "/api/setup/import",
+            apply.clone(),
+            session(&another_session)
+        )
+        .status(),
+        409
+    );
+    assert_eq!(
+        body(f.post("/api/setup/import", apply.clone(), admin), 200)["stats"]["sites"]["created"],
+        1
+    );
+    assert_eq!(f.post("/api/setup/import", apply, admin).status(), 409);
+    assert_eq!(
+        body(f.get("/api/sites", admin), 200)[0]["name"],
+        "Imported annex"
+    );
+    let camera = f.add_channel(Vendor::GenericRtsp);
+    assert_eq!(
+        f.post(
+            &format!("/api/devices/{}/probe", camera.device_id),
+            Value::Null,
+            op
+        )
+        .status(),
+        403
+    );
+}
+
 struct Fixture {
     address: String,
     app: AppService,
@@ -170,7 +304,10 @@ fn catalog_edits_and_removals_are_scoped_and_validate_existing_records() {
     assert!(anonymous.get("permissions").is_none());
     let bootstrap = f.bootstrap();
     let admin = session(&bootstrap).to_string();
-    let all = json!({ "manage_users": true, "manage_devices": true });
+    let all = json!({
+        "manage_users": true, "manage_devices": true, "view_audit": true,
+        "manage_shared_layouts": true, "import_setup": true, "discover_devices": true
+    });
     assert_eq!(body(bootstrap, 201)["permissions"], all);
     assert_eq!(body(f.get("/api/health", &admin), 200)["permissions"], all);
 
@@ -249,7 +386,10 @@ fn catalog_edits_and_removals_are_scoped_and_validate_existing_records() {
     let op = session(&login).to_string();
     assert_eq!(
         body(login, 200)["permissions"],
-        json!({ "manage_users": false, "manage_devices": false })
+        json!({
+            "manage_users": false, "manage_devices": false, "view_audit": false,
+            "manage_shared_layouts": false, "import_setup": false, "discover_devices": false
+        })
     );
     assert_eq!(f.put(&site_path, rename.clone(), &op).status(), 403);
     assert_eq!(f.delete(&site_path, &op).status(), 403);

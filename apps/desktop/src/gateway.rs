@@ -2,14 +2,21 @@ use std::net::IpAddr;
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use ureq::http::{Response, Uri};
+use ureq::http::{Method, Response, Uri};
 use ureq::tls::{RootCerts, TlsConfig};
-use vms_application::{SecretString, Session};
+use vms_application::{
+    DeviceCredential, ImportOptions, ImportReport, ProbeResult, SecretString, Session,
+    SetupPreview, SetupSummary,
+};
 use vms_domain::*;
 use vms_media::MediaSource;
+use vms_storage::AuditEvent;
+use vms_vendors::discovery::Discovered;
+use vms_vendors::{ProbedChannel, RtspStatus};
 
 #[derive(Clone, Deserialize, PartialEq)]
 pub struct Catalog {
@@ -58,6 +65,60 @@ pub struct Gateway {
     http: ureq::Agent,
     session: RwLock<Option<(SecretString, Catalog)>>,
     pub alarm_watch: Mutex<()>,
+}
+
+#[derive(Deserialize)]
+pub struct SetupTicket {
+    pub ticket: String,
+    pub summary: SetupSummary,
+    pub preview: SetupPreview,
+}
+
+#[derive(Deserialize)]
+struct Probe {
+    kind: DeviceKind,
+    name: Option<String>,
+    model: Option<String>,
+    firmware: Option<String>,
+    serial: Option<String>,
+    device_time: Option<DateTime<Utc>>,
+    probed_at: DateTime<Utc>,
+    channels: Vec<ProbeChannel>,
+    capabilities: Vec<CapabilityRecord>,
+    warnings: Vec<String>,
+    rtsp: String,
+}
+
+#[derive(Deserialize)]
+struct ProbeChannel {
+    index: u32,
+    name: String,
+}
+
+impl From<Probe> for ProbeResult {
+    fn from(value: Probe) -> Self {
+        let mut result = Self::new(value.kind, value.probed_at);
+        result.name = value.name;
+        result.model = value.model;
+        result.firmware = value.firmware;
+        result.serial = value.serial;
+        result.device_time = value.device_time;
+        result.channels = value
+            .channels
+            .into_iter()
+            .map(|ch| ProbedChannel::new(ch.index, ch.name))
+            .collect();
+        result.capabilities = CapabilitySet::new(value.capabilities);
+        result.warnings = value.warnings;
+        result.rtsp = match value.rtsp.as_str() {
+            "Verified" => RtspStatus::Verified,
+            "CredentialsRejected" => RtspStatus::CredentialsRejected,
+            "UnsupportedAuth" => RtspStatus::UnsupportedAuth,
+            "Unreachable" => RtspStatus::Unreachable,
+            _ => RtspStatus::NotChecked,
+        };
+        result
+    }
 }
 
 impl Gateway {
@@ -140,6 +201,171 @@ impl Gateway {
                     .any(|entry| &entry.channel.id == id && entry.actions.contains(&action))
             })
         })
+    }
+
+    pub fn can(&self, action: Action) -> bool {
+        self.session.read().ok().is_some_and(|state| {
+            state
+                .as_ref()
+                .is_some_and(|(_, catalog)| catalog.actions.contains(&action))
+        })
+    }
+
+    pub fn audit_events(&self, limit: usize) -> VmsResult<Vec<AuditEvent>> {
+        let mut events: Vec<AuditEvent> =
+            self.parity(&Method::GET, "/api/audit", None, Action::ViewAudit)?;
+        events.truncate(limit);
+        Ok(events)
+    }
+
+    pub fn verify_audit_chain(&self) -> VmsResult<usize> {
+        #[derive(Deserialize)]
+        struct Verification {
+            verified: usize,
+        }
+        let result: Verification =
+            self.parity(&Method::POST, "/api/audit/verify", None, Action::ViewAudit)?;
+        Ok(result.verified)
+    }
+
+    pub fn layouts(&self) -> VmsResult<Vec<SavedLayout>> {
+        self.parity(&Method::GET, "/api/layouts", None, Action::ManageDevice)
+    }
+
+    pub fn save_layout(&self, layout: &SavedLayout, create: bool) -> VmsResult<()> {
+        let (method, path) = if create {
+            (Method::POST, "/api/layouts".into())
+        } else {
+            (Method::PUT, format!("/api/layouts/{}", layout.id))
+        };
+        let _: SavedLayout =
+            self.parity(&method, &path, Some(json!(layout)), Action::ManageDevice)?;
+        Ok(())
+    }
+
+    pub fn delete_layout(&self, id: &LayoutId) -> VmsResult<()> {
+        self.parity_request(
+            &Method::DELETE,
+            &format!("/api/layouts/{id}"),
+            None,
+            Action::ManageDevice,
+        )?;
+        Ok(())
+    }
+
+    pub fn open_setup(&self, file: &[u8], passphrase: &str) -> VmsResult<SetupTicket> {
+        self.parity(
+            &Method::POST,
+            "/api/setup/open",
+            Some(json!({
+                "file": STANDARD.encode(file), "passphrase": passphrase,
+            })),
+            Action::ManageDevice,
+        )
+    }
+
+    pub fn import_setup(
+        &self,
+        opened: &SetupTicket,
+        opts: &ImportOptions,
+    ) -> VmsResult<ImportReport> {
+        let report = self.parity(
+            &Method::POST,
+            "/api/setup/import",
+            Some(json!({
+                "ticket": opened.ticket, "import_users": opts.import_users,
+                "merge_sites_by_name": opts.merge_sites_by_name,
+                "replace_saved_passwords": opts.replace_saved_passwords,
+            })),
+            Action::ManageDevice,
+        )?;
+        let _ = self.refresh();
+        Ok(report)
+    }
+
+    pub fn secrets_ok(&self) -> VmsResult<()> {
+        self.parity_request(
+            &Method::POST,
+            "/api/setup/status",
+            None,
+            Action::ManageDevice,
+        )?;
+        Ok(())
+    }
+
+    pub fn discover_devices(&self) -> VmsResult<Vec<Discovered>> {
+        self.parity(
+            &Method::POST,
+            "/api/devices/discover",
+            None,
+            Action::ManageDevice,
+        )
+    }
+
+    pub fn probe_device(&self, id: &DeviceId) -> VmsResult<ProbeResult> {
+        let probe: Probe = self.parity(
+            &Method::POST,
+            &format!("/api/devices/{id}/probe"),
+            None,
+            Action::ManageDevice,
+        )?;
+        Ok(probe.into())
+    }
+
+    pub fn test_device(
+        &self,
+        device: &Device,
+        credential: Option<&DeviceCredential>,
+    ) -> VmsResult<ProbeResult> {
+        let probe: Probe = self.parity(
+            &Method::POST,
+            "/api/devices/test",
+            Some(device_input(device, credential, None)),
+            Action::ManageDevice,
+        )?;
+        Ok(probe.into())
+    }
+
+    pub fn add_device(
+        &self,
+        site: Option<&Site>,
+        device: &mut Device,
+        credential: Option<&DeviceCredential>,
+    ) -> VmsResult<Vec<Channel>> {
+        #[derive(Deserialize)]
+        struct Added {
+            record: Device,
+            channels: Vec<Channel>,
+        }
+        let result: Added = self.parity(
+            &Method::POST,
+            "/api/devices",
+            Some(device_input(device, credential, site)),
+            Action::ManageDevice,
+        )?;
+        *device = result.record;
+        let _ = self.refresh();
+        Ok(result.channels)
+    }
+
+    fn parity<T: DeserializeOwned>(
+        &self,
+        method: &Method,
+        path: &str,
+        data: Option<Value>,
+        action: Action,
+    ) -> VmsResult<T> {
+        decode(self.parity_request(method, path, data, action))
+    }
+
+    fn parity_request(
+        &self,
+        method: &Method,
+        path: &str,
+        data: Option<Value>,
+        action: Action,
+    ) -> VmsResult<Response<ureq::Body>> {
+        self.request_method(method, path, Some(&self.cookie()?), data, Some(action))
     }
 
     pub fn login(&self, username: &str, password: &str) -> VmsResult<Session> {
@@ -226,15 +452,43 @@ impl Gateway {
         data: Option<Value>,
         action: Option<Action>,
     ) -> VmsResult<Response<ureq::Body>> {
+        let method = if data.is_some() {
+            Method::POST
+        } else {
+            Method::GET
+        };
+        self.request_method(&method, path, cookie, data, action)
+    }
+
+    fn request_method(
+        &self,
+        method: &Method,
+        path: &str,
+        cookie: Option<&SecretString>,
+        data: Option<Value>,
+        action: Option<Action>,
+    ) -> VmsResult<Response<ureq::Body>> {
         let url = format!("{}{path}", self.origin);
         let auth = cookie.map(SecretString::expose).unwrap_or_default();
         let response = match data {
+            Some(data) if *method == Method::PUT => self
+                .http
+                .put(url)
+                .header("Cookie", auth)
+                .header("Content-Type", "application/json")
+                .send(data.to_string()),
             Some(data) => self
                 .http
                 .post(url)
                 .header("Cookie", auth)
                 .header("Content-Type", "application/json")
                 .send(data.to_string()),
+            None if *method == Method::POST => {
+                self.http.post(url).header("Cookie", auth).send_empty()
+            }
+            None if *method == Method::DELETE => {
+                self.http.delete(url).header("Cookie", auth).call()
+            }
             None => self.http.get(url).header("Cookie", auth).call(),
         };
         let mut response =
@@ -258,7 +512,7 @@ impl Gateway {
         {
             return Err(VmsError::PermissionDenied {
                 action,
-                target: "gateway channel".into(),
+                target: "gateway".into(),
             });
         }
         #[derive(Deserialize)]
@@ -372,6 +626,19 @@ pub fn range_path(id: &ChannelId, operation: &str, range: TimeRange) -> String {
             .end
             .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
     )
+}
+
+fn device_input(
+    device: &Device,
+    credential: Option<&DeviceCredential>,
+    site: Option<&Site>,
+) -> Value {
+    json!({
+        "site_id": device.site_id, "new_site": site, "name": device.name,
+        "brand": device.vendor, "mode": if device.vendor.uses_serial() { "serial" } else { "local" },
+        "host": device.host, "http_port": device.http_port, "rtsp_port": device.rtsp_port, "https": device.https,
+        "username": credential.map(|c| c.username.as_str()), "password": credential.map(|c| c.password.expose()),
+    })
 }
 
 fn decode<T: DeserializeOwned>(response: VmsResult<Response<ureq::Body>>) -> VmsResult<T> {
@@ -514,6 +781,7 @@ mod tests {
         assert!(catalog.devices[0].device.credential_ref.is_none());
         assert_eq!(catalog.devices[0].channels[0].actions, [Action::ViewLive]);
         let desktop = Backend::Remote(client.clone());
+        assert!(!desktop.can_connect_devices());
         let range = TimeRange::new(
             Utc::now() - chrono::Duration::seconds(20),
             Utc::now() - chrono::Duration::seconds(17),
@@ -558,6 +826,9 @@ mod tests {
         assert!(desktop.current_user().is_none());
 
         desktop.login("admin", ADMIN).unwrap();
+        assert!(desktop.can_connect_devices());
+        assert!(!desktop.can(Action::ManageDevice));
+        assert!(desktop.can(Action::ViewAudit));
         client.request_snapshot(&channel.id, "test.jpg").unwrap();
         assert!(app.audit_events(100).unwrap().iter().any(|event| {
             event.action == "live.snapshot.request" && event.detail == "test.jpg"

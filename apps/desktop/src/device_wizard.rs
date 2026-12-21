@@ -736,7 +736,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.app.can(Action::ManageDevice) {
+        if !self.app.can_connect_devices() {
             return;
         }
         let brand = vendor.unwrap_or(Vendor::Hikvision);
@@ -754,7 +754,7 @@ impl Root {
     /// "Import from SmartPSS": asks for the exported XML file and opens the wizard for its
     /// first device that isn't saved yet.
     fn choose_smartpss_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.picker_open || !self.app.can(Action::ManageDevice) {
+        if self.picker_open || !self.app.can_connect_devices() {
             return;
         }
         self.picker_open = true;

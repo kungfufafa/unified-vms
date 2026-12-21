@@ -10,7 +10,7 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
     // React's autoFocus runs before showModal; opening the dialog otherwise focuses Close.
     dialog?.querySelector<HTMLElement>('[autofocus], input:not([type="hidden"]), select')?.focus();
   }, []);
-  return <dialog ref={ref} aria-label={title} onCancel={onClose}>
+  return <dialog ref={ref} aria-label={title} onCancel={event => { event.preventDefault(); onClose(); }}>
     <header className="dialog-header"><h2>{title}</h2><button type="button" className="icon-button" aria-label={`Close ${title}`} onClick={onClose}><Icon name="x" /></button></header><div className="dialog-body">{children}</div>
   </dialog>;
 }
@@ -41,7 +41,7 @@ export function SiteForm({ site, close, saved, needsSite }: { site?: Site; close
   </Modal>;
 }
 
-export function DeviceForm({ device, sites, close, saved, initialBrand }: { device?: Device; sites: Site[]; close: () => void; saved: () => void; initialBrand?: Brand }) {
+export function DeviceForm({ device, sites, close, saved, initialBrand, initialAddress }: { device?: Device; sites: Site[]; close: () => void; saved: () => void; initialBrand?: Brand; initialAddress?: string }) {
   const [brand, setBrand] = useState<Brand>(device?.brand ?? initialBrand ?? 'hikvision');
   const [mode, setMode] = useState<Device['mode']>(device?.mode ?? (initialBrand === 'imou' ? 'serial' : 'local'));
   const [step, setStep] = useState<'brand' | 'connect' | 'review'>(device || initialBrand ? 'connect' : 'brand');
@@ -105,7 +105,7 @@ export function DeviceForm({ device, sites, close, saved, initialBrand }: { devi
         {brand !== 'imou' && <option value="local">Local IP</option>}
         {!generic && <option value="serial">Serial number / P2P</option>}
       </select></label>
-      <label>{serial ? 'Serial number' : 'Hostname or IP'}<input name="host" defaultValue={device?.host} required /></label>
+      <label>{serial ? 'Serial number' : 'Hostname or IP'}<input name="host" defaultValue={device?.host ?? initialAddress} required /></label>
       {!serial && <div className="form-row">
         {web && <label>Web port<input name="http_port" type="number" min="1" max="65535" defaultValue={device?.http_port} placeholder={https ? '443' : '80'} /></label>}
         <label>RTSP port<input name="rtsp_port" type="number" min="1" max="65535" defaultValue={device?.rtsp_port} placeholder="554" /></label>
@@ -133,8 +133,9 @@ export function DeviceForm({ device, sites, close, saved, initialBrand }: { devi
   </Modal>;
 }
 
-export function Management({ sites, devices, canManageDevices, addSite, addDevice, editSite, editDevice, onRemoveSite, onRemove }: {
+export function Management({ sites, devices, canManageDevices, addSite, addDevice, findDevices, importSetup, editSite, editDevice, onRemoveSite, onRemove }: {
   sites: Site[]; devices: Device[]; canManageDevices: boolean; addSite: () => void; addDevice: () => void;
+  findDevices?: () => void; importSetup?: () => void;
   editSite: (site: Site) => void; editDevice: (device: Device) => void;
   onRemoveSite: (id: string) => Promise<void>; onRemove: (id: string) => Promise<void>;
 }) {
@@ -165,7 +166,11 @@ export function Management({ sites, devices, canManageDevices, addSite, addDevic
           <button className="danger" onClick={() => confirm('site', site)}>Remove</button></div>}</li>)}</ul>
     </section>
     <section className="panel">
-      <header className="section-head"><h2>Devices</h2>{canManageDevices && <button className="primary" onClick={addDevice}>Add device</button>}</header>
+      <header className="section-head"><h2>Devices</h2><div className="actions">
+        {findDevices && <button onClick={findDevices}><Icon name="search" />Find devices</button>}
+        {importSetup && <button onClick={importSetup}>Setup file</button>}
+        {canManageDevices && <button className="primary" onClick={addDevice}>Add device</button>}
+      </div></header>
       {!devices.length && <p className="muted">No devices yet.</p>}
       <ul className="items">{devices.map(device => <li key={device.id}><div><strong>{device.name}</strong>
         <small>{[brands[device.brand], device.host, sites.find(site => site.id === device.site_id)?.name].filter(Boolean).join(' · ')}</small></div>

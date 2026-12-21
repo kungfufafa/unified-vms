@@ -4,6 +4,7 @@ mod alarms;
 mod api;
 mod auth;
 mod exports;
+mod parity;
 mod streams;
 mod talk;
 #[cfg(test)]

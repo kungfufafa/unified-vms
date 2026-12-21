@@ -101,7 +101,7 @@ pub struct ExportOptions {
 }
 
 /// How many rows of each kind a setup file holds.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupCounts {
     /// Sites.
     pub sites: usize,
@@ -122,7 +122,7 @@ pub struct SetupCounts {
 }
 
 /// A device, by id and name.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceRow {
     /// Its id, which is the same in the file and here.
     pub id: DeviceId,
@@ -158,7 +158,7 @@ impl fmt::Debug for ExportResult {
 }
 
 /// What a setup file says about itself, for the top of the preview.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupSummary {
     /// When it was exported.
     pub exported_at: DateTime<Utc>,
@@ -180,7 +180,7 @@ pub struct SetupSummary {
 /// What importing an opened file does here, worked out when it was opened with sites kept
 /// apart, saved passwords kept and the file's accounts included (which only matters when
 /// the import includes them). The import itself is checked against this preview.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupPreview {
     /// Rows created, updated and skipped per kind, grants the new accounts get, references
     /// left out, and devices whose saved password is dropped.
@@ -212,7 +212,7 @@ impl SetupPreview {
 }
 
 /// A site of the file whose name a site here already has.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteCollision {
     /// Its name in the file.
     pub file_name: String,
@@ -225,7 +225,7 @@ pub struct SiteCollision {
 }
 
 /// A device here that the file moves to another address. Shown as "{name}: {old} → {new}".
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddressChange {
     /// The device.
     pub id: DeviceId,
@@ -278,7 +278,7 @@ impl fmt::Display for Address<'_> {
 }
 
 /// An account of the file, as the preview lists it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountRow {
     /// Its username.
     pub username: String,
@@ -298,7 +298,7 @@ pub struct AccountRow {
 }
 
 /// What importing accounts does with an account of the file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AccountOutcome {
     /// It is created.
     New,
@@ -310,7 +310,7 @@ pub enum AccountOutcome {
 }
 
 /// The kinds of rows an import can leave out (sites always come in).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RowKind {
     /// An area of a site.
     Area,
@@ -327,7 +327,7 @@ pub enum RowKind {
 }
 
 /// A row of the file that the import leaves out.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedRow {
     /// What it is.
     pub kind: RowKind,
@@ -338,7 +338,7 @@ pub struct SkippedRow {
 }
 
 /// A site that ends up with another name than the file gives it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenamedSite {
     /// Its name in the file.
     pub file_name: String,
@@ -364,7 +364,7 @@ pub struct ImportOptions {
 }
 
 /// What an import did.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportReport {
     /// Rows created, updated and skipped per kind, grants given, references left out, and
     /// devices whose saved password was dropped because their address changed.
