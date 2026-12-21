@@ -450,17 +450,45 @@ impl AppService {
         let saved = db.channels(id)?;
         let verified = probe.rtsp == RtspStatus::Verified;
         let mut seen = HashSet::new();
+        let mut seen_sources = HashSet::new();
+        let mut free_indexes =
+            (1..=MAX_CHANNEL_INDEX).filter(|i| !saved.iter().any(|c| c.index == *i));
         for found in &probe.channels {
-            if !(1..=MAX_CHANNEL_INDEX).contains(&found.index) || !seen.insert(found.index) {
-                continue;
-            }
-            let channel = match saved.iter().find(|c| c.index == found.index) {
+            let current = if device.vendor == Vendor::Onvif {
+                let Some(source) = found
+                    .onvif_source_token
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if !seen_sources.insert(source) {
+                    continue;
+                }
+                saved
+                    .iter()
+                    .find(|c| c.onvif_source_token.as_deref() == Some(source))
+            } else {
+                if !(1..=MAX_CHANNEL_INDEX).contains(&found.index) || !seen.insert(found.index) {
+                    continue;
+                }
+                saved.iter().find(|c| c.index == found.index)
+            };
+            let channel = match current {
                 Some(current) => {
                     let refreshed = refreshed(current, found, verified);
                     if refreshed == *current {
                         continue;
                     }
                     refreshed
+                }
+                None if device.vendor == Vendor::Onvif => {
+                    let index = free_indexes.next().ok_or_else(|| {
+                        VmsError::Validation("No free channel indexes for ONVIF sources".into())
+                    })?;
+                    let mut channel = found.clone();
+                    channel.index = index;
+                    new_channel(id, &channel)?
                 }
                 None => new_channel(id, found)?,
             };
@@ -1109,8 +1137,10 @@ fn same_alarm_input(a: &Device, channels: &[Channel], b: &Device, current: &[Cha
         && a.credential_ref == b.credential_ref
         && channels
             .iter()
-            .map(|channel| (&channel.id, channel.index))
-            .eq(current.iter().map(|channel| (&channel.id, channel.index)))
+            .map(|channel| (&channel.id, channel.index, &channel.onvif_source_token))
+            .eq(current
+                .iter()
+                .map(|channel| (&channel.id, channel.index, &channel.onvif_source_token)))
 }
 
 /// After a connection check passed, live view, playback, export and recording searches may
@@ -1207,6 +1237,7 @@ fn path_after_probe(
 /// A camera of the device that isn't saved yet, with the probed name and stream paths.
 fn new_channel(device: &DeviceId, found: &ProbedChannel) -> VmsResult<Channel> {
     let mut channel = Channel::new(device.clone(), found.index, camera_name(found))?;
+    channel.onvif_source_token = found.onvif_source_token.clone();
     channel.live_path_override = valid_path(found.live_path.clone());
     channel.sub_path_override = valid_path(found.sub_path.clone());
     Ok(channel)
@@ -1938,6 +1969,38 @@ mod tests {
         let stored = svc.db.lock().device(&device.id).unwrap();
         assert_eq!(stored.credential_ref, Some(key));
         assert_eq!(audited(&svc, "device.add").len(), 1);
+    }
+
+    #[test]
+    fn onvif_reprobe_keeps_channel_ids_bound_to_their_sources() {
+        let (_, svc) = store_and_service();
+        let site = saved_site(&svc, "Jakarta HQ");
+        let mut device = Device::new(site.id, "Recorder", Vendor::Onvif, "192.0.2.1");
+        let make_probe = |tokens: &[&str]| {
+            let mut result = ProbeResult::new(DeviceKind::Nvr, Utc::now());
+            result.channels = tokens
+                .iter()
+                .zip(1..)
+                .map(|(token, index)| {
+                    let mut channel = ProbedChannel::new(index, *token);
+                    channel.onvif_source_token = Some((*token).to_string());
+                    channel
+                })
+                .collect();
+            result
+        };
+        let before = svc
+            .add_device(None, &mut device, None, &make_probe(&["back", "front"]))
+            .unwrap();
+        let db = svc.db.lock();
+        let after = db
+            .write(|db| {
+                AppService::apply_probe(db, &device.id, &device, &make_probe(&["front", "yard"]))
+            })
+            .unwrap();
+        assert_eq!(before, after[..2]);
+        assert_eq!(after[2].onvif_source_token.as_deref(), Some("yard"));
+        assert_ne!(after[2].id, before[0].id);
     }
 
     #[test]

@@ -2124,6 +2124,7 @@ fn channel(d: &ChannelDto) -> Option<Channel> {
         id: ChannelId::parse(&d.id).ok()?,
         device_id: DeviceId::parse(&d.device_id).ok()?,
         index: d.index,
+        onvif_source_token: None,
         name: d.name.trim().to_string(),
         area_id: optional_id(d.area_id.as_deref(), AreaId::parse)?,
         sort_order: d.sort_order,

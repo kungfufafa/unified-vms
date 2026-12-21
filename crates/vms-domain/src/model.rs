@@ -353,6 +353,8 @@ pub struct Channel {
     pub device_id: DeviceId,
     /// Vendor channel number (1-based for Dahua/Hikvision).
     pub index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onvif_source_token: Option<String>,
     /// Friendly operator-facing label, e.g. "Parkiran".
     pub name: String,
     pub area_id: Option<AreaId>,
@@ -369,6 +371,7 @@ impl Channel {
             id: ChannelId::new(),
             device_id,
             index,
+            onvif_source_token: None,
             name: name.into().trim().to_string(),
             area_id: None,
             sort_order: i64::from(index),

@@ -246,6 +246,7 @@ impl StreamDescriptor {
 #[non_exhaustive]
 pub struct ProbedChannel {
     pub index: u32,
+    pub onvif_source_token: Option<String>,
     pub name: String,
     /// RTSP path (with query) of the main stream when the brand's default isn't the one
     /// that works. Never holds credentials.
@@ -267,6 +268,7 @@ impl ProbedChannel {
     pub fn new(index: u32, name: impl Into<String>) -> Self {
         Self {
             index,
+            onvif_source_token: None,
             name: name.into(),
             live_path: None,
             sub_path: None,

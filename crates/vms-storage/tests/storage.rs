@@ -470,7 +470,7 @@ fn migration_v3_preserves_layouts_and_supports_16_cells() {
     }
 
     let mut db = Database::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 5);
+    assert_eq!(db.schema_version().unwrap(), 6);
     let kept = db.layout(&old_layout.id).unwrap();
     assert_eq!(kept.grid, GridSize::Four);
     assert_eq!(kept.slots()[0], Some(ch.id.clone()));

@@ -349,9 +349,14 @@ fn get_cameras(ctx: &DeviceContext, svc: &Services) -> VmsResult<Vec<Camera>> {
     cameras(&Soap::new(ctx).request(&svc.media, MEDIA, "GetProfiles", "")?)
 }
 
-fn camera(cameras: &[Camera], index: u32) -> VmsResult<&Camera> {
+fn camera<'a>(cameras: &'a [Camera], channel: &Channel) -> VmsResult<&'a Camera> {
+    let token = channel
+        .onvif_source_token
+        .as_deref()
+        .ok_or_else(|| protocol("channel is not bound to a video source; reprobe the device"))?;
     cameras
-        .get(index.wrapping_sub(1) as usize)
+        .iter()
+        .find(|camera| camera.source == token)
         .ok_or_else(|| protocol("video source not found"))
 }
 
@@ -389,7 +394,7 @@ fn ptz_request(ctx: &DeviceContext, channel: &Channel, op: &str, tail: &str) -> 
         .as_deref()
         .ok_or_else(|| VmsError::unsupported(CapabilityKind::Ptz, "no ONVIF PTZ service"))?;
     let cams = get_cameras(ctx, &svc)?;
-    let profile = camera(&cams, channel.index)?
+    let profile = camera(&cams, channel)?
         .profiles
         .iter()
         .find(|p| p.ptz)
@@ -439,7 +444,10 @@ impl VendorAdapter for OnvifAdapter {
         result.channels = cams
             .iter()
             .zip(1..)
-            .map(|(c, i)| ProbedChannel::new(i, &c.profiles[0].name))
+            .map(|(c, i)| ProbedChannel {
+                onvif_source_token: Some(c.source.clone()),
+                ..ProbedChannel::new(i, &c.profiles[0].name)
+            })
             .collect();
         result.capabilities = CapabilitySet::new(
             CapabilityKind::ALL
@@ -488,7 +496,7 @@ impl VendorAdapter for OnvifAdapter {
     ) -> VmsResult<StreamDescriptor> {
         let svc = services(ctx)?;
         let cams = get_cameras(ctx, &svc)?;
-        let profiles = &camera(&cams, channel.index)?.profiles;
+        let profiles = &camera(&cams, channel)?.profiles;
         let (profile, quality) = match (quality, profiles.len()) {
             (StreamQuality::Sub, n) if n > 1 => (&profiles[n - 1], StreamQuality::Sub),
             _ => (&profiles[0], StreamQuality::Main),
@@ -568,9 +576,10 @@ impl VendorAdapter for OnvifAdapter {
         let endpoint = svc.events.as_deref().ok_or_else(|| {
             VmsError::unsupported(CapabilityKind::Events, "no ONVIF events service")
         })?;
-        let sources = get_cameras(ctx, &svc)?
-            .into_iter()
-            .map(|c| c.source)
+        let sources = ctx
+            .channels
+            .iter()
+            .filter_map(|c| Some((c.onvif_source_token.clone()?, c.index)))
             .collect::<Vec<_>>();
         let soap = Soap::new(ctx);
         let body = soap.call(
@@ -743,7 +752,7 @@ fn write_parameter(node: Node<'_, '_>, xml: &str, out: &mut String, depth: usize
     Ok(())
 }
 
-fn alarms_from(body: &str, sources: &[String]) -> VmsResult<Vec<AlarmEvent>> {
+fn alarms_from(body: &str, sources: &[(String, u32)]) -> VmsResult<Vec<AlarmEvent>> {
     let doc = parse(body)?;
     Ok(doc
         .descendants()
@@ -777,16 +786,14 @@ fn alarms_from(body: &str, sources: &[String]) -> VmsResult<Vec<AlarmEvent>> {
             {
                 return None;
             }
-            let index = children(msg, "Source")
-                .next()
-                .and_then(|s| {
-                    children(s, "SimpleItem")
-                        .filter_map(|i| i.attribute("Value"))
-                        .find_map(|token| sources.iter().position(|s| s == token))
-                })
-                .or_else(|| (sources.len() == 1).then_some(0))?;
+            let index = children(msg, "Source").next().and_then(|s| {
+                children(s, "SimpleItem")
+                    .filter(|i| i.attribute("Name") == Some("VideoSourceToken"))
+                    .filter_map(|i| i.attribute("Value"))
+                    .find_map(|token| sources.iter().find(|(s, _)| s == token).map(|(_, i)| *i))
+            })?;
             Some(AlarmEvent {
-                channel: u32::try_from(index + 1).ok()?,
+                channel: index,
                 kind,
             })
         })
@@ -803,7 +810,7 @@ fn recordings(ctx: &DeviceContext, svc: &Services, channel: &Channel) -> VmsResu
         VmsError::unsupported(CapabilityKind::RecordingSearch, "no ONVIF Search service")
     })?;
     let cams = get_cameras(ctx, svc)?;
-    let source = &camera(&cams, channel.index)?.source;
+    let source = &camera(&cams, channel)?.source;
     let soap = Soap::new(ctx);
     let body = soap.request(
         endpoint,
@@ -889,6 +896,12 @@ mod tests {
         assert_eq!(cams[0].profiles[0].name, "Front & Yard");
         assert!(cams[0].profiles[0].ptz);
         assert_eq!(cams[0].profiles[1].token, "sub");
+        let mut channel = Channel::new(DeviceId::new(), 1, "Front").unwrap();
+        assert!(camera(&cams, &channel).is_err());
+        channel.onvif_source_token = Some("missing".into());
+        assert!(camera(&cams, &channel).is_err());
+        channel.onvif_source_token = Some("A".into());
+        assert_eq!(camera(&cams, &channel).unwrap().source, "A");
     }
 
     #[test]
@@ -991,7 +1004,9 @@ mod tests {
             Some("2025-01-02T05:04:03Z".parse().unwrap())
         );
         assert_eq!(probe.model.as_deref(), Some("Test camera"));
-        let channel = Channel::new(device.id.clone(), 1, &probe.channels[0].name).unwrap();
+        let mut channel = Channel::new(device.id.clone(), 1, &probe.channels[0].name).unwrap();
+        channel.onvif_source_token = probe.channels[0].onvif_source_token.clone();
+        let ctx = ctx.with_channels(std::slice::from_ref(&channel));
         let stream = OnvifAdapter
             .live_stream(&ctx, &channel, StreamQuality::Main)
             .unwrap();
