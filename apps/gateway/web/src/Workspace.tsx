@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, brands, message, type Brand, type Channel, type Device, type Permissions, type Quality, type Site, type User } from './api';
 import { DeviceForm, Management, Modal, SiteForm } from './Catalog';
 import { FocusVideo, Wall } from './Video';
@@ -10,6 +10,9 @@ import { AuditTrail, FindDevices, SetupImport } from './GatewayTools';
 type Layout = 1 | 2 | 3 | 4;
 const grids = { 1: 'One', 2: 'Four', 3: 'Nine', 4: 'Sixteen' } as const;
 type SavedLayout = { id: string; name: string; owner: string | null; site_id: string | null; grid: typeof grids[Layout]; slots: (string | null)[] };
+const sameLayout = (a: SavedLayout, b: SavedLayout) =>
+  a.id === b.id && a.name === b.name && a.owner === b.owner && a.site_id === b.site_id &&
+  a.grid === b.grid && a.slots.length === b.slots.length && a.slots.every((slot, index) => slot === b.slots[index]);
 type View = 'live' | 'alarms' | 'exports' | 'manage' | 'users' | 'audit' | 'settings';
 type Prefill = { initialBrand?: Brand; initialAddress?: string };
 type CatalogModal = ({ kind: 'site'; site?: Site; needsSite?: boolean } | { kind: 'device'; device?: Device }) & Prefill
@@ -34,6 +37,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
   const [layout, setLayout] = useState<Layout>(2);
   const [layouts, setLayouts] = useState<SavedLayout[]>([]);
   const [active, setActive] = useState<SavedLayout>();
+  const savedActive = useRef<SavedLayout>(undefined);
   const [editing, setEditing] = useState(false);
   const [selectedTile, setSelectedTile] = useState(0);
   const [layoutName, setLayoutName] = useState('');
@@ -91,7 +95,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
   const focus = channels.find(channel => channel.id === focusId);
   const openCamera = (id: string) => { setFocus(id); setView('live'); setJump(false); if (window.innerWidth < 768) setDrawer(false); };
   const selectView = (next: View) => { setView(next); setAccount(false); setJump(false); if (window.innerWidth < 768) setDrawer(false); };
-  const resetWall = () => { setActive(undefined); setEditing(false); setSelectedTile(0); setPage(0); setFocus(null); setView('live'); };
+  const resetWall = () => { savedActive.current = undefined; setActive(undefined); setEditing(false); setSelectedTile(0); setPage(0); setFocus(null); setView('live'); };
   const resetFilteredWall = () => { if (!active) resetWall(); };
   const saved = async () => {
     await refresh();
@@ -119,6 +123,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
   const canEditLayout = (saved: SavedLayout) => saved.owner === user.id || (!saved.owner && canManageShared);
   function showLayout(saved: SavedLayout) {
     const size = ([1, 2, 3, 4] as const).find(value => grids[value] === saved.grid) ?? 2;
+    savedActive.current = saved;
     setActive(saved); setLayout(size); setQuality(size === 1 ? 'main' : 'sub'); setSelectedTile(0);
     setEditing(false); setFocus(null);
   }
@@ -135,7 +140,8 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
     setLayoutBusy(true); setError('');
     try {
       if (update && active) {
-        setActive(await api<SavedLayout>(layoutPath(active.id), { method: 'PUT', data: active }));
+        const saved = await api<SavedLayout>(layoutPath(active.id), { method: 'PUT', data: active });
+        savedActive.current = saved; setActive(saved);
         setEditing(false);
       } else {
         await api('/layouts', { data: {
@@ -167,16 +173,22 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
     } else openCamera(channel.id);
   }
   const importSetup = permissions?.import_setup ? () => setModal({ kind: 'import' }) : undefined;
+  const dirtyLayout = active && savedActive.current && !sameLayout(active, savedActive.current) ? active.name : undefined;
   async function refreshAfterImport() {
-    const id = active?.id;
+    const previous = savedActive.current;
     setLayoutBusy(true);
-    setActive(undefined); setEditing(false);
+    const catalog = refresh().catch(err => setError(message(err)));
     try {
-      const [savedLayouts] = await Promise.all([refreshLayouts(), refresh()]);
-      const saved = savedLayouts.find(item => item.id === id);
-      if (saved) showLayout(saved);
+      const savedLayouts = await refreshLayouts();
+      if (previous && savedActive.current === previous) {
+        const saved = savedLayouts.find(item => item.id === previous.id);
+        if (!saved) {
+          savedActive.current = undefined; setActive(undefined); setEditing(false);
+        } else if (!sameLayout(previous, saved)) showLayout(saved);
+      }
+      setLayoutBusy(false);
     } catch (err) { setError(message(err)); }
-    finally { setLayoutBusy(false); }
+    await catalog;
   }
   const findDevices = permissions?.discover_devices ? () => setModal({ kind: 'find' }) : undefined;
   return <div className="workspace">
@@ -232,7 +244,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
         <footer className="drawer-footer">{canManageDevices && <button onClick={() => addDevice()}><Icon name="plus" />Add device</button>}<button className="icon-button" title="Manage sites" aria-label="Manage sites" onClick={() => selectView('manage')}><Icon name="settings-2" /></button></footer>
       </aside></>}
       <main className={view === 'live' ? 'content live-content' : 'content page-content'}>
-        {error && <div className="error banner" role="alert">{error}<button onClick={() => { setError(''); void Promise.all([refresh(), refreshLayouts()]).catch(err => setError(message(err))); }}>Retry</button></div>}
+        {error && <div className="error banner" role="alert">{error}<button onClick={() => { setError(''); void refreshAfterImport(); }}>Retry</button></div>}
         {view === 'live' && (loading ? <div className="wall-message muted">Loading cameras…</div> : focus ? <div className="focus" key={focus.id}>
           <div className="focus-stage"><FocusVideo key={`${quality}:${retry}`} channel={focus} quality={quality} /><div className="video-toolbar"><button onClick={() => setFocus(null)}><Icon name="arrow-left" />Back to wall</button><div className="segmented" aria-label="Video quality">{(['sub', 'main'] as const).map(value => <button key={value} aria-pressed={quality === value} onClick={() => setQuality(value)}>{value === 'sub' ? 'Sub' : 'Main'}</button>)}</div><button onClick={() => setRetry(value => value + 1)}><Icon name="refresh-cw" />Retry video</button></div></div><CameraTools channel={focus} quality={quality} />
         </div> : !active && !devices.length && canManageDevices ? <div className="onboarding-stage"><section className="onboarding"><header><h2>Connect your first recorder or camera</h2><p className="muted">Choose a brand below to connect your device.</p></header><div className="brand-grid">{nativeBrands.map(value => <BrandCard key={value} brand={value} onClick={() => addDevice(value)} />)}</div><div className="actions"><button className="primary" onClick={() => addDevice()}><Icon name="plus" />Add device</button><button onClick={() => addDevice('generic_rtsp')}><Icon name="video" />RTSP camera</button>{findDevices && <button onClick={findDevices}>Scan local network</button>}{importSetup && <button onClick={importSetup}>Import .uvms</button>}</div></section></div>
@@ -260,7 +272,7 @@ export function Workspace({ user, permissions, signOut, theme, toggleTheme, vers
     {canManageDevices && modal?.kind === 'site' && <SiteForm site={modal.site} close={() => setModal(null)} saved={() => void saved().catch(err => setError(message(err)))} needsSite={!!modal.needsSite} />}
     {canManageDevices && modal?.kind === 'device' && <DeviceForm device={modal.device} initialBrand={modal.initialBrand} initialAddress={modal.initialAddress} sites={sites} close={() => setModal(null)} saved={() => void saved().catch(err => setError(message(err)))} />}
     {findDevices && modal?.kind === 'find' && <FindDevices close={() => setModal(null)} known={devices.map(device => device.host)} choose={device => { if (device.vendor) addDevice(device.vendor, device.address); }} />}
-    {importSetup && modal?.kind === 'import' && <SetupImport close={() => setModal(null)} canImportUsers={canManageUsers} imported={() => void refreshAfterImport()} />}
+    {importSetup && modal?.kind === 'import' && <SetupImport close={() => setModal(null)} canImportUsers={canManageUsers} dirtyLayout={dirtyLayout} imported={() => void refreshAfterImport()} checked={() => void refresh().catch(err => setError(message(err)))} />}
     {shortcuts && <Modal title="Keyboard shortcuts" onClose={() => setShortcuts(false)}><dl className="shortcut-list"><dt>Quick jump</dt><dd>Ctrl / ⌘ + K</dd><dt>Keyboard shortcuts</dt><dd>?</dd><dt>Close overlay</dt><dd>Escape</dd></dl><button onClick={() => setShortcuts(false)}>Close</button></Modal>}
     {jump && <Modal title="Quick jump" onClose={() => { setJump(false); setJumpSearch(''); }}><input autoFocus aria-label="Search pages and cameras" placeholder="Jump to a camera or page…" value={jumpSearch} onChange={event => setJumpSearch(event.target.value)} /><div className="jump-results">{(Object.entries(views) as [View, [string, string, string]][]).filter(([value, [label]]) => (value !== 'users' || canManageUsers) && (value !== 'audit' || canViewAudit) && label.toLowerCase().includes(jumpSearch.toLowerCase())).map(([value, [label, icon]]) => <button key={value} onClick={() => selectView(value)}><Icon name={icon} />{label}</button>)}{channels.filter(channel => channel.name.toLowerCase().includes(jumpSearch.toLowerCase())).map(channel => <button key={channel.id} onClick={() => drawerCamera(channel)}><Icon name="camera" />{channel.name}</button>)}</div></Modal>}
   </div>;

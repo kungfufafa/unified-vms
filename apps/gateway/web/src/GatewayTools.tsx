@@ -130,7 +130,7 @@ const encodeFile = (file: File) => new Promise<string>((resolve, reject) => {
 });
 const address = (value: DeviceAddress) => `${value.https ? 'https' : 'http'}://${value.host}:${value.http_port} · video port ${value.rtsp_port}`;
 
-export function SetupImport({ close, canImportUsers, imported }: { close: () => void; canImportUsers: boolean; imported: () => void }) {
+export function SetupImport({ close, canImportUsers, dirtyLayout, imported, checked }: { close: () => void; canImportUsers: boolean; dirtyLayout?: string; imported: () => void; checked: () => void }) {
   const [file, setFile] = useState<File>();
   const [opened, setOpened] = useState<SetupTicket>();
   const [report, setReport] = useState<Report>();
@@ -185,7 +185,7 @@ export function SetupImport({ close, canImportUsers, imported }: { close: () => 
       } catch { if (controller.signal.aborted) return; }
       setChecks({ total: targets.length, done: ++done, connected });
     }
-    imported();
+    checked();
   }
   return <Modal title={report ? 'Setup imported' : 'Import a setup file'} onClose={() => { if (!busy) { discard(); close(); } }}>
     <div className="wizard-steps">{['Open file', 'Review changes', 'Result'].map((label, index) => <span key={label} className={index === (report ? 2 : opened ? 1 : 0) ? 'active' : ''}><span className="step-number">{index + 1}</span>{label}</span>)}</div>
@@ -203,6 +203,7 @@ export function SetupImport({ close, canImportUsers, imported }: { close: () => 
       <p className="muted"><code>sha256 {opened.summary.sha256_prefix}</code></p>
       {!opened.summary.includes_passwords && <p className="parity-notice">Device passwords not included. Enter each device’s password after import.</p>}
       <ImportCounts stats={opened.preview.stats} />
+      {dirtyLayout && <p className="parity-notice">If this import changes “{dirtyLayout}”, its unsaved layout edits will be discarded.</p>}
       {!!opened.preview.site_collisions.length && <section><h3>Sites with the same name</h3><ul>{opened.preview.site_collisions.map(site => <li key={site.new_name}>{site.file_name} → {merge ? site.local_name : site.new_name}</li>)}</ul>
         <label className="check"><input type="checkbox" checked={merge} onChange={event => setMerge(event.target.checked)} disabled={busy} />Merge sites by name</label></section>}
       {!!opened.preview.address_changes.length && <section><h3>Devices moving to another address</h3><ul>{opened.preview.address_changes.map(device => <li key={device.id}>{device.name}: {address(device.old)} → {address(device.new)}{device.password === 'DropLocal' ? ' · Saved password will be dropped' : ''}</li>)}</ul></section>}
