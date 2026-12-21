@@ -70,6 +70,7 @@ pub struct Fmp4Fragment {
     pub seq: u64,
     pub generation: u64,
     pub bytes: Arc<[u8]>,
+    /// When the pipeline delivered the fragment, before any wait for the playback reader.
     pub received_at: Instant,
 }
 
@@ -189,6 +190,7 @@ impl Shared {
     }
 
     fn push_fragment(&self, generation: u64, bytes: Vec<u8>) {
+        let received_at = Instant::now();
         let mut stats = self.stats.lock();
         stats.fragments += 1;
         stats.bytes += bytes.len() as u64;
@@ -222,7 +224,7 @@ impl Shared {
             seq,
             generation,
             bytes: bytes.into(),
-            received_at: Instant::now(),
+            received_at,
         });
         drop(buf);
         self.ready.notify_all();
@@ -1259,6 +1261,28 @@ mod tests {
             read_to_end(&session, generation),
             (2..=MAX_BUFFERED_FRAGMENTS as u8).collect::<Vec<u8>>()
         );
+    }
+
+    #[test]
+    fn a_fragment_held_back_by_the_reader_keeps_its_arrival_time() {
+        let session = bare_session(true);
+        let (generation, finished) = held_producer(&session);
+        thread::sleep(Duration::from_millis(300));
+        let stamp = |after_seq| match session.next_fragment(
+            generation,
+            after_seq,
+            Duration::from_secs(5),
+            || true,
+        ) {
+            FragmentWait::Fragment(fragment) => fragment.received_at,
+            _ => panic!("fragment {} is missing", after_seq + 1),
+        };
+
+        // Fragment 17 waited at least 500 ms for room behind fragment 16.
+        let queued = stamp(MAX_BUFFERED_FRAGMENTS as u64 - 1);
+        assert!(finished.recv_timeout(Duration::from_secs(2)).is_ok());
+        let held = stamp(MAX_BUFFERED_FRAGMENTS as u64);
+        assert!(held.duration_since(queued) < Duration::from_millis(250));
     }
 
     #[test]

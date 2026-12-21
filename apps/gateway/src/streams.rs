@@ -907,23 +907,25 @@ impl Read for Fmp4PlaybackReader {
             let Some(fmp4) = self.stream.session.as_ref() else {
                 return Ok(0);
             };
-            let allowed = || {
-                Instant::now() < self.end
-                    && self.session.fresh()
+            let authorized = || {
+                self.session.fresh()
                     && self
                         .session
                         .app
                         .can_on_channel(&self.id, Action::ViewRecording)
             };
-            if !allowed() {
+            if !authorized() {
                 return Ok(0);
             }
-            match fmp4.next_fragment(self.generation, self.last_seq, FRAME_WAIT, allowed) {
-                FragmentWait::Fragment(fragment) => {
+            let waiting = || Instant::now() < self.end && authorized();
+            match fmp4.next_fragment(self.generation, self.last_seq, FRAME_WAIT, waiting) {
+                // A fragment that arrived before `end` is part of the clip even when a slow
+                // reader only gets to it later.
+                FragmentWait::Fragment(fragment) if fragment.received_at < self.end => {
                     self.last_seq = fragment.seq;
                     self.chunk = Cursor::new(fragment.bytes);
                 }
-                FragmentWait::Reset | FragmentWait::Eos | FragmentWait::Timeout => return Ok(0),
+                _ => return Ok(0),
             }
         }
         self.chunk.read(buf)
