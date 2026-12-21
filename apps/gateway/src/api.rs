@@ -287,7 +287,8 @@ impl Gateway {
             (Method::Get, "/api/sites") => Ok(json_response(200, app.sites()?)),
             (Method::Post, "/api/sites") => {
                 let input: SiteInput = json_body(request)?;
-                let site = Site::new(input.name, input.timezone)?;
+                let mut site = Site::new(input.name, input.timezone)?;
+                site.set_coordinates(input.latitude.flatten(), input.longitude.flatten())?;
                 app.save_site(&site)?;
                 Ok(json_response(201, site))
             }
@@ -357,6 +358,7 @@ impl Gateway {
                             "id": channel.id, "name": channel.name, "index": channel.index,
                             "enabled": channel.enabled, "device_id": device.id, "device_name": device.name,
                             "brand": brand(device.vendor), "site_id": device.site_id, "site_name": site_name,
+                            "live_status": if live && channel.enabled { self.streams.map_status(&channel.id) } else { "unknown" },
                             "capabilities": {
                                 "live": live,
                                 "snapshot": app.can_on_channel(&channel.id, Action::Snapshot),
@@ -395,6 +397,10 @@ impl Gateway {
                     let input: SiteInput = json_body(request)?;
                     site.name = input.name.trim().into();
                     site.timezone = input.timezone.trim().into();
+                    site.set_coordinates(
+                        input.latitude.unwrap_or(site.latitude),
+                        input.longitude.unwrap_or(site.longitude),
+                    )?;
                     app.save_site(&site)?;
                     Ok(json_response(200, site))
                 }
@@ -711,6 +717,16 @@ struct AlarmInput {
 struct SiteInput {
     name: String,
     timezone: String,
+    #[serde(default, deserialize_with = "provided_coordinate")]
+    latitude: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "provided_coordinate")]
+    longitude: Option<Option<f64>>,
+}
+
+fn provided_coordinate<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<f64>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]

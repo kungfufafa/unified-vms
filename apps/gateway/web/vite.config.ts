@@ -10,6 +10,7 @@ export default defineConfig({
     outDir: '../assets',
     emptyOutDir: false,
     cssCodeSplit: false,
+    license: { fileName: 'licenses.txt' },
     rollupOptions: {
       output: { entryFileNames: 'app.js', assetFileNames: 'app.[ext]' },
     },

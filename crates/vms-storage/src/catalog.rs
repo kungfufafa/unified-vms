@@ -13,6 +13,8 @@ fn site_row(r: &Row) -> rusqlite::Result<Site> {
         name: r.get(1)?,
         timezone: r.get(2)?,
         sort_order: r.get(3)?,
+        latitude: r.get(4)?,
+        longitude: r.get(5)?,
     })
 }
 
@@ -71,10 +73,19 @@ impl Database {
         site.validate()?;
         self.conn()
             .execute(
-                "INSERT INTO sites (id, name, timezone, sort_order) VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO sites (id, name, timezone, sort_order, latitude, longitude)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(id) DO UPDATE SET name = excluded.name,
-                   timezone = excluded.timezone, sort_order = excluded.sort_order",
-                params![site.id.as_str(), site.name, site.timezone, site.sort_order],
+                   timezone = excluded.timezone, sort_order = excluded.sort_order,
+                   latitude = excluded.latitude, longitude = excluded.longitude",
+                params![
+                    site.id.as_str(),
+                    site.name,
+                    site.timezone,
+                    site.sort_order,
+                    site.latitude,
+                    site.longitude
+                ],
             )
             .map_err(|e| unique_err(e, "a site with this name already exists"))?;
         Ok(())
@@ -83,7 +94,7 @@ impl Database {
     pub fn sites(&self) -> VmsResult<Vec<Site>> {
         let mut s = self
             .conn()
-            .prepare("SELECT id, name, timezone, sort_order FROM sites ORDER BY sort_order, name")
+            .prepare("SELECT id, name, timezone, sort_order, latitude, longitude FROM sites ORDER BY sort_order, name")
             .map_err(db_err)?;
         s.query_map([], site_row)
             .map_err(db_err)?
@@ -94,7 +105,7 @@ impl Database {
     pub fn site(&self, id: &SiteId) -> VmsResult<Site> {
         self.conn()
             .query_row(
-                "SELECT id, name, timezone, sort_order FROM sites WHERE id = ?1",
+                "SELECT id, name, timezone, sort_order, latitude, longitude FROM sites WHERE id = ?1",
                 [id.as_str()],
                 site_row,
             )

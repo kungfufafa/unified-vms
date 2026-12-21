@@ -24,7 +24,7 @@ export type Permissions = {
 };
 export type AuthResult = { user: User; permissions: Permissions };
 export type Health = { authenticated: boolean; needs_bootstrap: boolean; user: User | null; permissions?: Permissions; version?: string };
-export type Site = { id: string; name: string; timezone: string };
+export type Site = { id: string; name: string; timezone: string; latitude: number | null; longitude: number | null };
 export type Device = {
   id: string; name: string; site_id: string; brand: Brand; host: string; mode: 'local' | 'serial';
   http_port?: number; rtsp_port?: number; https?: boolean;
@@ -37,6 +37,7 @@ export type Channel = {
   device_name: string;
   site_id: string;
   site_name: string | null;
+  live_status: 'online' | 'offline' | 'unknown';
   brand: Brand;
   capabilities: {
     live: boolean;
