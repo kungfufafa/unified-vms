@@ -11,7 +11,7 @@ This page lists what still stands between Easy Connect and a certified release, 
 | [B5](#b5-p2p-by-serial-number-needs-a-service-identity) | Dahua and Imou P2P does not start on a standard installation | A service identity issued to you by Dahua or Imou |
 | [B6](#b6-no-real-camera-or-recorder-has-been-tested) | No camera or recorder has been tested | Your devices |
 | [B7](#b7-no-physical-phone-has-been-tested) | No phone has been tested | An Android phone and an iPhone |
-| [B8](#b8-macos-and-linux-were-not-built) | macOS and Linux were checked but not built or tested | Permission to open a draft pull request, or such a computer |
+| [B8](#b8-macos-and-the-linux-desktop-app-were-built-but-not-tested) | macOS and the Linux desktop app were built but not tested | A Mac and a Linux computer |
 
 Nothing here asks you to put a password, code or key into the repository. `vms-doctor` asks for them at a hidden prompt and writes evidence without them.
 
@@ -145,12 +145,12 @@ The same flows also ran in Android's own Chrome 145 on the Android 17 emulator. 
 
 **You do.** Give the gateway an HTTPS address with [Tailscale Serve or another option](REMOTE_ACCESS.md), because phones allow the camera only on HTTPS. Then run the guided cases `A8`, `A9` and `G1` with the phone in your hand. See [Testing on a phone](HARDWARE_VALIDATION.md#testing-on-a-phone).
 
-## B8. macOS and Linux were not built
+## B8. macOS and the Linux desktop app were built but not tested
 
-**Reason.** The work ran on Windows. The computer has no WSL, Docker or Mac. The project's CI builds the libraries and the gateway on Ubuntu, but it runs only for a pull request or a push to `main`. You asked for no push without your approval. No CI job runs the macOS desktop tests. Only the release workflow builds for macOS.
+**Reason.** The work ran on Windows, and that computer has no WSL, Docker or Mac. No CI job runs the tests on macOS. The Linux job leaves out the desktop app and its tests.
 
-**Evidence.** `.github/workflows/ci.yml` runs on `ubuntu-24.04` and `windows-2022`. `.github/workflows/release.yml` adds `macos-15`.
+**Evidence.** On the merged commit `15899a2`, the Linux job of `.github/workflows/ci.yml` passed the lint step and 719 tests of the libraries, the gateway and the tools. `.github/workflows/release.yml` built the Linux package and the macOS package for Apple silicon and Intel. The packaged macOS app started and stayed open for 15 seconds.
 
-**Tried.** CI's own lint step ran here for Linux and for macOS on Apple silicon, with every library, the gateway, the tools and all tests, and no warning. That step checks the code and links nothing, so no test ran. The desktop app was left out, as in CI on Ubuntu, because its graphics libraries need the target system.
+**Tried.** CI's lint step also ran here for macOS on Apple silicon, without the desktop app, and gave no warning.
 
-**You do.** Approve a branch and a draft pull request, without a merge or release. CI then checks Linux. For macOS, run `cargo test --locked --workspace` on a Mac.
+**You do.** Run `cargo test --locked --workspace` on a Mac and on a Linux computer.
