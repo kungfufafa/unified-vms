@@ -2716,3 +2716,49 @@ fn slow_fmp4_response_delivers_the_requested_video_range() {
         "received {frames} frames for a 10 s range at 25 fps"
     );
 }
+
+/// A browser opens several connections at once and keeps them open.
+#[test]
+fn connections_opened_together_are_all_answered() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let gateway = Fixture::new();
+    let address = gateway.address.trim_start_matches("http://");
+    let ask = || {
+        let mut connection = TcpStream::connect(address).unwrap();
+        write!(
+            connection,
+            "GET /api/health HTTP/1.1\r\nHost: {address}\r\n\r\n"
+        )
+        .unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let answered = connection.read(&mut [0; 64]).is_ok();
+        (connection, answered)
+    };
+    let mut unanswered = 0;
+    let mut open = Vec::new();
+    for _ in 0..200 {
+        let together = std::sync::Barrier::new(8);
+        let burst: Vec<_> = thread::scope(|scope| {
+            let asks: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        together.wait();
+                        ask()
+                    })
+                })
+                .collect();
+            asks.into_iter().map(|ask| ask.join().unwrap()).collect()
+        });
+        unanswered += burst.iter().filter(|(_, answered)| !answered).count();
+        // One connection of the last burst ends, which leaves one idle thread for the next.
+        open = burst;
+        open.pop();
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(open);
+    assert_eq!(unanswered, 0);
+}
