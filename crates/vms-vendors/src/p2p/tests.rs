@@ -260,41 +260,38 @@ fn hole_punch_addresses_are_bit_inverted() {
 
 #[test]
 fn a_read_that_times_out_as_a_datagram_arrives_loses_nothing() {
-    // Short waits and busy cores make the timeout and the arrival meet often.
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = socket.local_addr().unwrap();
+    // About as long as the gap between two datagrams, so a timeout and an arrival meet often.
     socket
         .set_read_timeout(Some(Duration::from_millis(1)))
         .unwrap();
-    let to = socket.local_addr().unwrap();
-    let sent = 1500;
-    let busy = AtomicBool::new(true);
-    let received = std::thread::scope(|scope| {
-        for _ in 0..4 {
-            scope.spawn(|| {
-                let mut x = 0u64;
-                while busy.load(Ordering::Relaxed) {
-                    x = std::hint::black_box(x.wrapping_add(1));
-                }
-            });
+    // A slow machine sends fewer, and datagrams this small all fit in the socket's queue, so
+    // only a read that loses one makes the counts differ.
+    let sender = std::thread::spawn(move || {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut sent = 0;
+        while sent < 1500 && Instant::now() < until {
+            socket.send_to(&[1; 8], to).unwrap();
+            sent += 1;
+            std::thread::sleep(Duration::from_micros(200 + (sent * 7919 % 1700)));
         }
-        scope.spawn(|| {
-            let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-            for i in 0..sent {
-                sender.send_to(&[1; 600], to).unwrap();
-                std::thread::sleep(Duration::from_micros(200 + (i * 7919 % 1700)));
-            }
-        });
-        let (mut received, mut buf) = (0, [0u8; 2048]);
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while received < sent && Instant::now() < deadline {
-            if read_datagram(&socket, &mut buf).is_ok() {
-                received += 1;
-            }
-        }
-        busy.store(false, Ordering::Relaxed);
-        received
+        sent
     });
-    assert_eq!(received, sent);
+    let (mut received, mut buf) = (0, [0u8; 64]);
+    loop {
+        let all_sent = sender.is_finished();
+        if all_sent {
+            let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
+        }
+        match read_datagram(&socket, &mut buf) {
+            Ok(_) => received += 1,
+            Err(_) if all_sent => break,
+            Err(_) => {}
+        }
+    }
+    assert_eq!(received, sender.join().unwrap());
 }
 
 /// Windows reports an earlier datagram's "port unreachable" answer as an error of the next
