@@ -4,7 +4,7 @@ Scope follows the [implementation plan](Unified_VMS_Implementation_Plan_Easy_Con
 
 ## Continuation, 2026-12-22
 
-This section replaces older statements further down where they differ. The engineering work that needs no account, camera or phone is finished. What is left needs you or a vendor, and [Open blockers](BLOCKERS.md) lists each item with the action it needs. Nothing has been committed, pushed or published. Nothing here has run against a real vendor account, relay, P2P service, camera or phone.
+This section replaces older statements further down where they differ. The engineering work that needs no account, camera or phone is finished. What is left needs you or a vendor, and [Open blockers](BLOCKERS.md) lists each item with the action it needs. The work is in [pull request #27](https://github.com/kungfufafa/unified-vms/pull/27). Nothing here has run against a real vendor account, relay, P2P service, camera or phone.
 
 ### Corrections to the first run
 
