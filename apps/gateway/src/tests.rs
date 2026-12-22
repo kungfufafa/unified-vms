@@ -258,6 +258,7 @@ impl Fixture {
             secrets,
             vms_diagnostics::Journal::default(),
             browser_telemetry,
+            |app| app,
         )
     }
 
@@ -265,19 +266,35 @@ impl Fixture {
         secrets: &dyn vms_security::SecretStore,
         journal: vms_diagnostics::Journal,
     ) -> Self {
-        Self::with_config(secrets, journal, None)
+        Self::with_config(secrets, journal, None, |app| app)
+    }
+
+    /// A gateway whose EZVIZ sign-in reaches only the synthetic service on `port`.
+    fn with_ezviz(port: u16) -> Self {
+        let connector = vms_application::EzvizFamilyConnector::on_loopback(
+            vms_domain::AccountProvider::Ezviz,
+            port,
+        );
+        Self::with_config(
+            &MemorySecretStore::default(),
+            vms_diagnostics::Journal::default(),
+            None,
+            |app| app.with_account_connector(Arc::new(connector)),
+        )
     }
 
     fn with_config(
         secrets: &dyn vms_security::SecretStore,
         journal: vms_diagnostics::Journal,
         browser_telemetry: Option<telemetry::BrowserConfig>,
+        prepare: impl FnOnce(AppService) -> AppService,
     ) -> Self {
         let data_dir = std::env::temp_dir().join(format!("uvms-gateway-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&data_dir).unwrap();
         let db = Database::open(data_dir.join("vms.sqlite3")).unwrap();
-        let app =
-            AppService::new(db, Arc::new(MemorySecretStore::default())).with_diagnostics(journal);
+        let app = prepare(
+            AppService::new(db, Arc::new(MemorySecretStore::default())).with_diagnostics(journal),
+        );
         let mut gateway = Gateway::new(app.isolated_session(), false, &data_dir, secrets);
         gateway.browser_telemetry = browser_telemetry;
         let gateway = Arc::new(gateway);
@@ -295,7 +312,8 @@ impl Fixture {
         });
         let http = Agent::config_builder()
             .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(10)))
+            // Only a guard against a hang. A busy machine needs more than 10 s for an export.
+            .timeout_global(Some(Duration::from_secs(60)))
             .build()
             .into();
         Self {
@@ -372,6 +390,8 @@ impl Fixture {
         db.upsert_site(&site).unwrap();
         let host = if vendor == Vendor::GenericRtsp {
             "127.0.0.2"
+        } else if vendor.uses_account() {
+            "SIMQ10000001"
         } else {
             "127.0.0.1"
         };
@@ -396,8 +416,8 @@ impl Drop for Fixture {
 }
 
 fn body(mut response: Response<ureq::Body>, status: u16) -> Value {
-    assert_eq!(response.status().as_u16(), status);
     let raw = response.body_mut().read_to_string().unwrap();
+    assert_eq!(response.status().as_u16(), status, "{raw}");
     serde_json::from_str(&raw).unwrap()
 }
 
@@ -2036,7 +2056,7 @@ fn same_host_rtsp_cameras_are_distinguished_by_video_port() {
     camera["rtsp_port"] = json!(second.port);
     camera["name"] = json!("Back door");
     assert_eq!(f.post("/api/devices", camera.clone(), cookie).status(), 201);
-    assert_eq!(f.post("/api/devices", camera, cookie).status(), 400);
+    body(f.post("/api/devices", camera, cookie), 400);
 }
 
 #[test]
@@ -2222,6 +2242,524 @@ fn test_rtsp_camera() -> vms_simulator::SimServer {
         ..Default::default()
     })
     .unwrap()
+}
+
+#[test]
+fn easy_connect_onvif_uses_the_selected_source_without_saving_it() {
+    vms_media::init().unwrap();
+    let camera = vms_simulator::SimServer::start(&vms_simulator::SimConfig {
+        port: 0,
+        cameras: 2,
+        width: 320,
+        height: 240,
+        credentials: Some(("operator".into(), "test-camera-pass".into())),
+        ..Default::default()
+    })
+    .unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = stop.clone();
+    // Fixture for the metadata exchange only. RTSP performs the real Digest challenge.
+    let worker = thread::spawn(move || {
+        while !worker_stop.load(Ordering::Relaxed) {
+            let Some(mut request) = server.recv_timeout(Duration::from_millis(50)).unwrap() else {
+                continue;
+            };
+            let mut body = String::new();
+            request.as_reader().read_to_string(&mut body).unwrap();
+            let reply = if body.contains("GetSystemDateAndTime") {
+                "<GetSystemDateAndTimeResponse/>"
+            } else if body.contains("GetDeviceInformation") {
+                "<GetDeviceInformationResponse><Model>Sim</Model></GetDeviceInformationResponse>"
+            } else if body.contains("GetCapabilities") {
+                "<Capabilities><Media><XAddr>/media</XAddr></Media></Capabilities>"
+            } else if body.contains("GetServices") {
+                "<GetServicesResponse/>"
+            } else if body.contains("GetProfiles") {
+                "<Profiles token='front'><Name>Front</Name><VideoSourceConfiguration><SourceToken>first</SourceToken></VideoSourceConfiguration></Profiles>
+                 <Profiles token='gate'><Name>Gate</Name><VideoSourceConfiguration><SourceToken>second</SourceToken></VideoSourceConfiguration></Profiles>"
+            } else if body.contains("GetStreamUri") && body.contains(">gate<") {
+                "<MediaUri><Uri>rtsp://127.0.0.1/ch2/main</Uri></MediaUri>"
+            } else {
+                "<MediaUri><Uri>rtsp://127.0.0.1/offline</Uri></MediaUri>"
+            };
+            request
+                .respond(tiny_http::Response::from_string(format!(
+                    "<Envelope><Body>{reply}</Body></Envelope>"
+                )))
+                .unwrap();
+        }
+    });
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let owner = session(&login);
+    let site = body(
+        f.post("/api/sites", json!({"name":"Site","timezone":"UTC"}), owner),
+        201,
+    );
+    let draft = json!({"site_id":site["id"], "name":"NVR","brand":"onvif","mode":"local","host":"127.0.0.1",
+        "http_port":port,"rtsp_port":camera.port,"username":"operator","password":"test-camera-pass"});
+    let check = body(f.post("/api/connections/test", draft, owner), 200);
+    assert!(!check.to_string().contains("test-camera-pass"));
+    assert_eq!(check["channels"].as_array().unwrap().len(), 2);
+    let request = |index| {
+        f.post(
+            "/api/connections/preview",
+            json!({"ticket":check["ticket"],"index":index}),
+            owner,
+        )
+    };
+    assert_ne!(request(1).status(), 200);
+    assert_eq!(request(2).status(), 200);
+    stop.store(true, Ordering::Relaxed);
+    worker.join().unwrap();
+    assert_eq!(body(f.get("/api/devices", owner), 200), json!([]));
+}
+
+#[test]
+fn easy_connect_device_problems_keep_their_retry_information_on_the_wire() {
+    use vms_domain::DeviceProblem;
+    for problem in [
+        DeviceProblem::Locked {
+            unlock_in_s: Some(60),
+        },
+        DeviceProblem::CredentialsRejected {
+            tries_left: Some(1),
+        },
+        DeviceProblem::AccessDenied,
+        DeviceProblem::RtspUnavailable,
+        DeviceProblem::WrongBrand {
+            detected: Some(vms_domain::Vendor::Hikvision),
+        },
+    ] {
+        let wire = serde_json::to_value(&problem).unwrap();
+        assert_eq!(wire["kind"], problem.code());
+        assert_eq!(
+            serde_json::from_value::<DeviceProblem>(wire).unwrap(),
+            problem
+        );
+    }
+}
+
+#[test]
+fn easy_connect_previews_one_unsaved_channel_and_imports_only_once() {
+    let simulator = test_rtsp_camera();
+    vms_media::init().unwrap();
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let owner = session(&login);
+    let second = f.login("admin", ACCOUNT);
+    let other = session(&second);
+    let site = body(
+        f.post(
+            "/api/sites",
+            json!({"name":"Office","timezone":"UTC"}),
+            owner,
+        ),
+        201,
+    );
+    let camera = json!({
+        "site_id":site["id"], "name":"Door", "brand":"generic_rtsp", "mode":"local",
+        "host":"127.0.0.1", "rtsp_port":simulator.port, "live_path":"/ch1/main", "sub_path":"/ch1/sub"
+    });
+    let post =
+        |op: &str, input: Value, user: &str| f.post(&format!("/api/connections/{op}"), input, user);
+    let check = || body(post("test", camera.clone(), owner), 200);
+    let cancelled = check();
+    let cancel = json!({"ticket":cancelled["ticket"]});
+    assert_eq!(post("cancel", cancel.clone(), owner).status(), 204);
+    assert_eq!(post("save", cancel, owner).status(), 410);
+    let checked = check();
+    assert!(checked["duplicate"].is_null());
+    let ticket = &checked["ticket"];
+    let preview = json!({"ticket":ticket,"index":1});
+    let save = json!({"ticket":ticket});
+    assert_eq!(post("preview", preview.clone(), other).status(), 410);
+    assert_eq!(post("save", save.clone(), other).status(), 410);
+    let unverified = body(post("save", save.clone(), owner), 400);
+    assert!(unverified.to_string().contains("Preview a channel"));
+    assert_eq!(
+        post("preview", json!({"ticket":ticket,"index":2}), owner).status(),
+        400
+    );
+    let mut response = post("preview", preview, owner);
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.headers()["content-type"], "image/jpeg");
+    let jpeg = response.body_mut().read_to_vec().unwrap();
+    let frame = image::load_from_memory(&jpeg).unwrap();
+    assert!(frame.width() > 0 && frame.height() > 0);
+    assert_eq!(body(f.get("/api/devices", owner), 200), json!([]));
+    assert_eq!(
+        post("save", json!({"ticket":ticket, "host":"192.0.2.7"}), owner).status(),
+        400
+    );
+    let added = body(post("save", save.clone(), owner), 201);
+    assert_eq!(post("save", save, owner).status(), 410);
+    let id = added["channels"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        f.get(&format!("/api/channels/{id}/stream.mjpeg?frames=1"), owner)
+            .status(),
+        200
+    );
+    let duplicate = check();
+    assert_eq!(duplicate["duplicate"], "Door");
+    assert_eq!(
+        post(
+            "save",
+            json!({"ticket":duplicate["ticket"],"inventory_only":true}),
+            owner
+        )
+        .status(),
+        400
+    );
+    assert_eq!(
+        body(f.get("/api/devices", owner), 200)
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let audit = body(f.get("/api/audit", owner), 200);
+    let events = audit.as_array().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| row["action"] == "device.test")
+            .count(),
+        3
+    );
+    assert!(!audit.to_string().contains(ticket.as_str().unwrap()));
+}
+
+#[test]
+fn easy_connect_cancelled_attempt_never_leaves_a_hidden_draft() {
+    let simulator = test_rtsp_camera();
+    vms_media::init().unwrap();
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let owner = session(&login);
+    let site = body(
+        f.post("/api/sites", json!({"name":"Lab","timezone":"UTC"}), owner),
+        201,
+    );
+    let camera = |port: u16, attempt: &str| {
+        json!({"site_id":site["id"], "name":"Door", "brand":"generic_rtsp", "mode":"local",
+            "host":"127.0.0.1", "rtsp_port":port, "live_path":"/ch1/main", "attempt_id":attempt})
+    };
+    let post = |op: &str, input: Value| f.post(&format!("/api/connections/{op}"), input, owner);
+    let cancel = |attempt: &str| post("cancel", json!({"attempt_id":attempt})).status();
+    let alive = |ticket: &Value| post("preview", json!({"ticket":ticket,"index":2})).status();
+    let attempt = || uuid::Uuid::new_v4().to_string();
+
+    // Hold the first response until Stop. The gateway must not answer its challenge.
+    let device = Server::http("127.0.0.1:0").unwrap();
+    let port = device.server_addr().to_ip().unwrap().port();
+    let recorder = |attempt: &str| {
+        json!({"site_id":site["id"], "name":"Lab camera", "brand":"hikvision", "mode":"local",
+            "host":"127.0.0.1", "http_port":port, "username":"viewer", "password":"fixture", "attempt_id":attempt})
+    };
+    let stopped = attempt();
+    let late = thread::scope(|scope| {
+        let test = scope.spawn(|| post("test", recorder(&stopped)));
+        let first = device
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert!(
+            first
+                .headers()
+                .iter()
+                .all(|h| !h.field.equiv("Authorization"))
+        );
+        assert_eq!(cancel(&stopped), 204);
+        assert_eq!(cancel(&stopped), 204, "cancel is idempotent");
+        let challenge = tiny_http::Header::from_bytes(
+            "WWW-Authenticate",
+            r#"Digest realm="Camera", nonce="0123456789", qop="auth", algorithm=MD5"#,
+        )
+        .unwrap();
+        first
+            .respond(tiny_http::Response::empty(401).with_header(challenge))
+            .unwrap();
+        test.join().unwrap()
+    });
+    let late = body(late, 409);
+    assert!(late.get("ticket").is_none(), "{late}");
+    assert!(
+        device.try_recv().unwrap().is_none(),
+        "a stopped test attempted sign-in"
+    );
+
+    // Stop pressed after the gateway answered but before the browser read the ticket.
+    let unread = attempt();
+    let checked = body(post("test", camera(simulator.port, &unread)), 200);
+    let second = f.login("admin", ACCOUNT);
+    let foreign = session(&second);
+    assert_eq!(
+        f.post(
+            "/api/connections/cancel",
+            json!({"attempt_id":unread}),
+            foreign
+        )
+        .status(),
+        204
+    );
+    assert_eq!(
+        alive(&checked["ticket"]),
+        400,
+        "a live draft refuses a missing channel"
+    );
+    assert_eq!(cancel(&unread), 204);
+    assert_eq!(alive(&checked["ticket"]), 410);
+    assert_eq!(cancel(&unread), 204);
+
+    // The cancel overtook its test: the device is never contacted.
+    let overtaken = attempt();
+    assert_eq!(cancel(&overtaken), 204);
+    assert_eq!(post("test", recorder(&overtaken)).status(), 409);
+    assert!(device.try_recv().unwrap().is_none());
+
+    // An attempt can't be reused to replace the draft it already produced.
+    let reused = attempt();
+    let first = body(post("test", camera(simulator.port, &reused)), 200);
+    assert_eq!(post("test", camera(simulator.port, &reused)).status(), 409);
+    assert_eq!(alive(&first["ticket"]), 400);
+    assert_eq!(
+        post("cancel", json!({"ticket":first["ticket"]})).status(),
+        204
+    );
+    assert_eq!(alive(&first["ticket"]), 410);
+
+    // Failed and refused checks release their place, so the session can keep testing.
+    for _ in 0..40 {
+        let blocked = json!({"site_id":site["id"],"name":"Lab", "brand":"hikvision",
+            "mode":"serial", "host":"ABC123456","password":"fixture","attempt_id":attempt()});
+        assert_eq!(post("test", blocked).status(), 400);
+    }
+    let fresh = body(post("test", camera(simulator.port, &attempt())), 200);
+    assert_eq!(alive(&fresh["ticket"]), 400);
+    assert_eq!(body(f.get("/api/devices", owner), 200), json!([]));
+}
+
+#[test]
+fn easy_connect_authorizes_before_parsing_and_refuses_token_transports() {
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let owner = session(&login);
+    let op = json!({"username":"op","display_name":"Operator","password":ACCOUNT,"role":"operator","grants":[]});
+    assert_eq!(f.post("/api/users", op, owner).status(), 201);
+    let operator = f.login("op", ACCOUNT);
+    let op = session(&operator);
+    for method in ["accounts", "test", "save", "cancel", "preview"] {
+        let path = format!("/api/connections/{method}");
+        assert_eq!(f.post(&path, Value::Null, op).status(), 403);
+        assert_eq!(f.post(&path, Value::Null, "").status(), 401);
+    }
+    assert_eq!(f.get("/api/connections/options", op).status(), 403);
+    let accounts = "/api/connections/accounts";
+    let panel = body(f.post(accounts, json!({"action":"list"}), owner), 200);
+    assert_eq!(panel["capabilities"].as_array().unwrap().len(), 4);
+    assert!(
+        panel["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|cap| cap["availability"]["kind"] == "unavailable")
+    );
+    let site = body(
+        f.post("/api/sites", json!({"name":"Shop","timezone":"UTC"}), owner),
+        201,
+    );
+    for provider in ["hik_connect", "dmss", "ezviz", "imou_life"] {
+        let request = json!({"action":"begin","provider":provider,"site":site["id"],"region":"ID",
+            "username":"synthetic-account","password":"never-forward"});
+        let error = body(f.post(accounts, request, owner), 409);
+        assert!(!error.to_string().contains("never-forward"));
+        assert!(!error.to_string().contains("synthetic-account"));
+    }
+    assert_eq!(
+        body(f.post(accounts, json!({"action":"list"}), owner), 200)["accounts"],
+        json!([])
+    );
+    let options = body(f.get("/api/connections/options", owner), 200);
+    assert_eq!(options.as_array().unwrap().len(), 4);
+    for row in options.as_array().unwrap() {
+        assert!(!row["account_reason"].as_str().unwrap().is_empty());
+    }
+    for brand in ["hikvision", "ezviz"] {
+        let input = json!({"site_id":vms_domain::SiteId::new(),"name":"Camera","brand":brand,"mode":"serial","host":"ABC123456","password":"never-forward"});
+        let response = body(f.post("/api/connections/test", input, owner), 400);
+        assert!(!response.to_string().contains("never-forward"));
+    }
+}
+
+#[test]
+fn the_stream_status_says_why_a_camera_has_no_video() {
+    let f = Fixture::new();
+    let login = f.bootstrap();
+    let cookie = session(&login);
+    let channel = f.add_channel(Vendor::EzvizAccount);
+    let path = |rest: &str| format!("/api/channels/{}/{rest}", channel.id);
+    let problem = |query: &str| body(f.get(&path(query), cookie), 200)["problem"].clone();
+    assert_eq!(problem("status?quality=main&transport=mjpeg"), Value::Null);
+
+    let failed = f.get(&path("stream.mjpeg?quality=main&frames=1"), cookie);
+    assert!(failed.status().as_u16() >= 400);
+    let told = problem("status?quality=main&transport=mjpeg");
+    assert!(
+        told.as_str()
+            .is_some_and(|t| t.starts_with("no linked account lists this camera")),
+        "{told}"
+    );
+    assert_eq!(problem("status?quality=sub&transport=mjpeg"), Value::Null);
+}
+
+#[test]
+fn an_ezviz_trial_signs_in_answers_its_checks_and_imports_over_the_web_api() {
+    use vms_simulator::account_service::{
+        AccountService, CODE, IMAGE_TEXT, Verification, sample_account,
+    };
+
+    const PASSWORD: &str = "Synthetic+pw 1";
+    let mut account = sample_account("owner@example.com", PASSWORD, "apiisgp.ezvizlife.com");
+    account.verification = Verification::Email;
+    account.image_check = true;
+    let vendor = AccountService::start(vec![account], 9).unwrap();
+    let f = Fixture::with_ezviz(vendor.port);
+    let login = f.bootstrap();
+    let owner = session(&login);
+    let accounts = "/api/connections/accounts";
+    let send = |request: Value, status| body(f.post(accounts, request, owner), status);
+    let ezviz = |panel: &Value| {
+        panel["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["provider"] == "ezviz")
+            .unwrap()["availability"]
+            .clone()
+    };
+    let site = body(
+        f.post("/api/sites", json!({"name":"Shop","timezone":"UTC"}), owner),
+        201,
+    )["id"]
+        .clone();
+    let begin = json!({"action":"begin","provider":"ezviz","site":site,"region":null,
+        "username":"owner@example.com","password":PASSWORD});
+    let trial = |enabled: bool| json!({"action":"trial","provider":"ezviz","enabled":enabled});
+
+    // Off until an administrator turns it on; an operator can't, and nothing reaches the vendor.
+    let off = ezviz(&send(json!({"action":"list"}), 200));
+    assert_eq!(
+        (&off["kind"], &off["reason"]),
+        (&json!("unavailable"), &json!("trial_off"))
+    );
+    send(begin.clone(), 409);
+    let op = json!({"username":"op","display_name":"Operator","password":ACCOUNT,"role":"operator","grants":[]});
+    assert_eq!(f.post("/api/users", op, owner).status(), 201);
+    let operator = f.login("op", ACCOUNT);
+    assert_eq!(
+        f.post(accounts, trial(true), session(&operator)).status(),
+        403
+    );
+    send(
+        json!({"action":"trial","provider":"dmss","enabled":true}),
+        409,
+    );
+    assert_eq!(vendor.requests(), 0);
+
+    assert_eq!(ezviz(&send(trial(true), 200))["kind"], "trial");
+    let asked = send(begin, 200)["challenge"].clone();
+    assert_eq!(asked["prompt"]["kind"], "image");
+    assert!(
+        asked["prompt"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/gif;base64,")
+    );
+    let verify = |asked: &Value, code: &str| {
+        send(
+            json!({"action":"verify","link":asked["link"],"code":code}),
+            200,
+        )
+    };
+    let asked = verify(&asked, "0000")["challenge"].clone();
+    assert_eq!(
+        (&asked["prompt"]["kind"], &asked["wrong"]),
+        (&json!("image"), &json!(true))
+    );
+    let asked = verify(&asked, IMAGE_TEXT)["challenge"].clone();
+    assert_eq!(
+        (&asked["prompt"]["kind"], &asked["wrong"]),
+        (&json!("sent"), &json!(false))
+    );
+    let panel = verify(&asked, CODE);
+    assert_eq!(panel["challenge"], Value::Null);
+    assert_eq!(panel["sync_error"], Value::Null);
+    let cameras = panel["cameras"].as_array().unwrap();
+    assert_eq!(cameras.len(), 5);
+    assert!(
+        cameras
+            .iter()
+            .all(|c| c["relayed"] == true && c["importable"] == true)
+    );
+    let wire = panel.to_string();
+    for private in ["owner@example.com", PASSWORD, CODE, "SIMQ10000001"] {
+        assert!(!wire.contains(private), "{private}");
+    }
+
+    let chosen: Vec<_> = cameras.iter().map(|c| c["id"].clone()).collect();
+    let imported = send(
+        json!({"action":"import","account":panel["selected"],"site":site,"cameras":chosen,
+            "save_without_video_check":true}),
+        200,
+    );
+    assert!(
+        imported["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["outcome"]["kind"] == "saved")
+    );
+    let devices = body(f.get("/api/devices", owner), 200);
+    let recorder = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["vendor"] == "ezviz_account")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (&recorder["brand"], &recorder["mode"]),
+        (&json!("ezviz"), &json!("account"))
+    );
+
+    // The label's code may be saved later. The camera stays an account camera.
+    let id = recorder["id"].as_str().unwrap();
+    let edit = json!({"site_id":site,"name":recorder["name"],"host":recorder["host"],
+        "password":"ABCDEF"});
+    let saved = body(f.put(&format!("/api/devices/{id}"), edit, owner), 200);
+    assert!(!saved.to_string().contains("ABCDEF"));
+    f.app.login("admin", ACCOUNT).unwrap();
+    let id = vms_domain::DeviceId::parse(id).unwrap();
+    assert_eq!(
+        f.app.device_username(&id).unwrap().as_deref(),
+        Some("admin")
+    );
+
+    // Unlinking keeps the cameras and ends the vendor session.
+    send(json!({"action":"unlink","account":panel["selected"]}), 200);
+    assert_eq!(vendor.open_sessions(), 0);
+    assert_eq!(
+        body(f.get("/api/devices", owner), 200)
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(ezviz(&send(trial(false), 200))["reason"], "trial_off");
 }
 
 #[test]

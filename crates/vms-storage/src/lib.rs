@@ -17,6 +17,7 @@ mod layouts;
 mod plan;
 mod snapshot;
 mod users;
+mod vendor_accounts;
 
 pub use audit::{
     AuditCategory, AuditEvent, AuditFilter, AuditOutcome, NewAuditEvent, audit_matches_category,
@@ -30,6 +31,7 @@ pub use import::{
 };
 pub use snapshot::Snapshot;
 pub use users::StoredUser;
+pub use vendor_accounts::SyncCounts;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, ffi, params};
@@ -45,6 +47,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0006_onvif_source_identity.sql"),
     include_str!("../migrations/0007_device_certificate_pin_lifecycle.sql"),
     include_str!("../migrations/0008_alarm_events.sql"),
+    include_str!("../migrations/0009_vendor_accounts.sql"),
+    include_str!("../migrations/0010_account_local_route.sql"),
 ];
 
 /// Owns one SQLite connection. Wrap in a mutex to share across threads.
@@ -208,6 +212,8 @@ impl Database {
                     "DROP TRIGGER IF EXISTS audit_no_update;
                      DROP TRIGGER IF EXISTS audit_no_delete;
                      DELETE FROM events;
+                     DELETE FROM vendor_account_cameras;
+                     DELETE FROM vendor_accounts;
                      DELETE FROM grants;
                      DELETE FROM layout_slots;
                      DELETE FROM layouts;

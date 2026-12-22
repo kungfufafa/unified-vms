@@ -192,6 +192,61 @@ pub fn held_back_line(
 }
 
 /// `text` with its first letter in upper case, for backend messages shown as sentences.
+/// Where an Imou camera's owner allows other apps, from Imou's notice on third-party access.
+const IMOU_AUTHORIZATION: &str = "If the owner limits other apps, they open Imou Life › Me › \
+     Settings › Account and Security › Third-Party Client Authorization, turn this camera on, \
+     then select Connect again.";
+
+/// Title and help for a picture check of `channel` that failed after the device passed its
+/// test: about video only. A refused sign-in here says video refused the account, and the
+/// password isn't sent again for a picture.
+pub fn preview_text(error: &VmsError, vendor: Vendor, channel: &str) -> (String, String) {
+    use DeviceProblem as P;
+    let detail = error.to_string().to_ascii_lowercase();
+    let problem = error.device_problem();
+    match problem {
+        P::CredentialsRejected { .. } | P::Locked { .. } => (
+            "Video refused this account".into(),
+            "The device accepted the sign-in but not for live video. Check the account's live \
+             view permission on the device. The password isn't sent again for a picture."
+                .into(),
+        ),
+        P::AccessDenied => (
+            format!("This account may not watch {channel}"),
+            "Allow live view for the account on the device, or pick another channel.".into(),
+        ),
+        P::StreamNotFound => (
+            format!("{channel} has no video"),
+            "Pick another channel. A recorder channel without a camera has no video.".into(),
+        ),
+        P::RtspUnavailable if vendor == Vendor::Ezviz => problem_text(&problem, vendor, "", 0, 0),
+        P::DeviceBusy | P::UnsupportedAuth => problem_text(&problem, vendor, "", 0, 0),
+        P::Unreachable | P::RtspUnavailable | P::RtspTimeout if vendor.uses_account() => (
+            "No video came through the account".into(),
+            "Check that the device is online in the vendor's app, then try again.".into(),
+        ),
+        P::Unreachable | P::RtspUnavailable | P::RtspTimeout if vendor.uses_p2p() => (
+            "No video came over P2P".into(),
+            "The P2P session didn't carry video. Try again, or pick another channel.".into(),
+        ),
+        P::Unreachable | P::NameNotFound | P::Refused | P::RtspUnavailable | P::RtspTimeout => (
+            "The video didn't arrive".into(),
+            "Check the video port (RTSP) under Advanced and that the device allows live video. \
+             Or pick another channel."
+                .into(),
+        ),
+        _ if detail.contains("codec") || detail.contains("decod") => (
+            "The video format isn't supported here".into(),
+            "Set this channel's sub stream to H.264 on the device, or pick another channel.".into(),
+        ),
+        _ if detail.contains("no frames") || detail.contains("stalled") => (
+            "No picture arrived".into(),
+            "The device didn't send a picture in time. Try again, or pick another channel.".into(),
+        ),
+        _ => (format!("No picture from {channel}"), message(error)),
+    }
+}
+
 pub fn sentence(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
@@ -216,6 +271,51 @@ fn text_for(
     use DeviceProblem as P;
     let ezviz = vendor == Vendor::Ezviz;
     let (title, help): (String, String) = match problem {
+        P::Unreachable if vendor.uses_account() => (
+            "Can't reach the vendor's video service".into(),
+            "Check this computer's internet connection and that the device is online in the \
+             vendor's app."
+                .into(),
+        ),
+        P::CredentialsRejected { .. } if vendor.uses_account() => (
+            "The verification code doesn't open this video".into(),
+            "Use the 6 capital letters on the camera label, or the video encryption password \
+             if you changed it in the vendor's app. It isn't the account's password."
+                .into(),
+        ),
+        P::Locked { .. } if vendor.uses_account() => (
+            "The vendor blocked the account for now".into(),
+            "Too many attempts. Wait 30 minutes, then sign in to the account again under Add \
+             device."
+                .into(),
+        ),
+        P::AccessDenied if vendor.uses_account() => (
+            "The account may not watch this camera".into(),
+            "The account must own the camera or have it shared with live view. Check it in the \
+             vendor's app, then sync the account."
+                .into(),
+        ),
+        P::DeviceBusy if vendor.uses_account() => (
+            "The camera has too many viewers".into(),
+            "Close live view in the vendor's app or on another screen, then try again.".into(),
+        ),
+        P::StreamNotFound if vendor.uses_account() => (
+            "The camera sends no video now".into(),
+            "Check in the vendor's app that it is online and awake.".into(),
+        ),
+        // The cause isn't known: the owner's authorization is one thing to check, not the
+        // verdict (spec v2 §1.2).
+        P::Unreachable if vendor == Vendor::Imou => (
+            "Can't reach the camera over P2P".into(),
+            format!(
+                "Check the serial number, that the camera is online, and this computer's \
+                 internet connection. {IMOU_AUTHORIZATION}"
+            ),
+        ),
+        P::AccessDenied if vendor == Vendor::Imou => (
+            "Imou didn't allow access to this camera".into(),
+            format!("{IMOU_AUTHORIZATION} Your choices stay as they are."),
+        ),
         P::Unreachable if vendor.uses_p2p() => (
             "Can't reach the device over P2P".into(),
             "Check the serial number, that the device is online with P2P turned on, and this \
@@ -226,11 +326,11 @@ fn text_for(
             "Can't reach the cloud service".into(),
             "Check the regional API domain and this computer's internet connection.".into(),
         ),
-        P::AccessDenied if vendor.uses_serial() && !vendor.uses_p2p() => (
+        P::AccessDenied if vendor.uses_access_token() => (
             "Cloud access denied".into(),
             "Check the access token and the account's permission to view this device.".into(),
         ),
-        P::StreamNotFound if vendor.uses_serial() && !vendor.uses_p2p() => (
+        P::StreamNotFound if vendor.uses_access_token() => (
             "Cloud video unavailable".into(),
             "Check that the channel is online and live streaming is enabled on the vendor platform.".into(),
         ),
@@ -327,6 +427,11 @@ fn text_for(
             Vendor::HikConnect | Vendor::EzvizCloud => (
                 "Cloud API unavailable".into(),
                 "Check the regional API domain and the device permissions.".into(),
+            ),
+            Vendor::HikConnectAccount | Vendor::EzvizAccount => (
+                "The vendor's service didn't answer as expected".into(),
+                "Try again later. If it keeps failing, connect to the device on its own network."
+                    .into(),
             ),
             Vendor::Ezviz | Vendor::GenericRtsp => (
                 "The camera didn't answer as expected".into(),
@@ -918,5 +1023,80 @@ mod tests {
     fn sentence_capitalizes_the_first_letter() {
         assert_eq!(sentence("site name is required"), "Site name is required");
         assert_eq!(sentence(""), "");
+    }
+
+    #[test]
+    fn imou_access_points_to_the_owners_authorization_without_a_verdict() {
+        let (title, help) = text(&DeviceProblem::AccessDenied, Vendor::Imou);
+        assert_eq!(title, "Imou didn't allow access to this camera");
+        assert!(help.contains("Third-Party Client Authorization"), "{help}");
+        let (title, help) = text(&DeviceProblem::Unreachable, Vendor::Imou);
+        assert_eq!(title, "Can't reach the camera over P2P");
+        assert!(help.starts_with("Check the serial number"), "{help}");
+        assert!(help.contains("If the owner limits other apps"), "{help}");
+        // Dahua P2P keeps its own text.
+        let (title, _) = text(&DeviceProblem::Unreachable, Vendor::DahuaEasy4ip);
+        assert_eq!(title, "Can't reach the device over P2P");
+    }
+
+    #[test]
+    fn picture_failures_are_about_video_only() {
+        use DeviceProblem as P;
+        let device = |p: P| VmsError::device(p, "detail");
+        let cases = [
+            (
+                device(P::CredentialsRejected { tries_left: None }),
+                Vendor::Hikvision,
+                "Video refused this account",
+            ),
+            (
+                device(P::StreamNotFound),
+                Vendor::Hikvision,
+                "Channel 1 has no video",
+            ),
+            (
+                device(P::AccessDenied),
+                Vendor::Dahua,
+                "This account may not watch Channel 1",
+            ),
+            (
+                device(P::RtspTimeout),
+                Vendor::Dahua,
+                "The video didn't arrive",
+            ),
+            (
+                device(P::Unreachable),
+                Vendor::DahuaEasy4ip,
+                "No video came over P2P",
+            ),
+            (
+                device(P::RtspUnavailable),
+                Vendor::Ezviz,
+                "Local video (RTSP) is off",
+            ),
+            (
+                VmsError::device(P::Other, "Unsupported codec: H.265"),
+                Vendor::Hikvision,
+                "The video format isn't supported here",
+            ),
+            (
+                VmsError::device(P::Other, "No frames within 10 s"),
+                Vendor::Hikvision,
+                "No picture arrived",
+            ),
+        ];
+        for (error, vendor, title) in cases {
+            let (shown, help) = preview_text(&error, vendor, "Channel 1");
+            assert_eq!(shown, title, "{error:?}");
+            assert!(!help.trim().is_empty(), "{error:?}");
+            assert!(!shown.to_lowercase().contains("wrong password"));
+        }
+        let (title, help) = preview_text(
+            &VmsError::device(P::Other, "pipeline went away"),
+            Vendor::Hikvision,
+            "Lobby",
+        );
+        assert_eq!(title, "No picture from Lobby");
+        assert!(help.contains("Pipeline went away"), "{help}");
     }
 }

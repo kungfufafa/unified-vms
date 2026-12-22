@@ -350,7 +350,7 @@ mod tests {
             }
         });
         let bundle = journal
-            .bundle(vms_diagnostics::Service::Gateway, [])
+            .bundle(vms_diagnostics::Service::Gateway, [], [])
             .unwrap();
         let logs: serde_json::Value = serde_json::from_slice(&bundle).unwrap();
         let logs = logs["logs"].as_array().unwrap();

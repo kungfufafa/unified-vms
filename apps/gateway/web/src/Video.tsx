@@ -8,6 +8,8 @@ import {
   type TransportPreference,
 } from './fmp4';
 
+type StreamStatus = { label: string; problem: string | null };
+
 const hasVideo = (channel: Channel) => channel.enabled && channel.capabilities.live;
 
 function jpegFromPart(bytes: Uint8Array) {
@@ -30,11 +32,14 @@ function formatDuration(seconds: number) {
 function CameraLabel({
   channel,
   state,
+  problem,
   transport,
   badgeText,
 }: {
   channel: Channel;
   state: string;
+  /** Why the camera can't show video, when the gateway knows. */
+  problem?: string | null;
   transport?: StreamTransport;
   badgeText?: string;
 }) {
@@ -47,6 +52,7 @@ function CameraLabel({
         </span>
       )}
     </div>
+    {problem && <p className="tile-problem">{problem[0].toUpperCase() + problem.slice(1)}</p>}
     <span className="tile-title">
       <strong>{channel.name}</strong>
       <small>{channel.device_name} · {brands[channel.brand]}</small>
@@ -59,7 +65,7 @@ export function Wall({ channels, quality, columns, onFocus, onSelect, selected }
   onSelect?: (index: number) => void; selected?: number;
 }) {
   const images = useRef(new Map<number, HTMLImageElement>());
-  const [states, setStates] = useState<Record<string, string>>({});
+  const [states, setStates] = useState<Record<string, StreamStatus>>({});
 
   useEffect(() => {
     const controller = new AbortController();
@@ -70,8 +76,9 @@ export function Wall({ channels, quality, columns, onFocus, onSelect, selected }
     });
     const urls = new Map<number, string>();
     let timer: number;
-    const state = (id: string, label: string) => {
-      if (!signal.aborted) setStates(previous => previous[id] === label ? previous : { ...previous, [id]: label });
+    const state = (id: string, label: string, problem: string | null = null) => {
+      if (!signal.aborted) setStates(previous => previous[id]?.label === label && previous[id].problem === problem
+        ? previous : { ...previous, [id]: { label, problem } });
     };
     async function update({ channel, image, index }: typeof previews[number]) {
       const id = channel.id;
@@ -88,8 +95,8 @@ export function Wall({ channels, quality, columns, onFocus, onSelect, selected }
       } catch {
         if (signal.aborted) return;
         try {
-          const { label } = await api<{ label: string }>(cameraPath(id, 'status', quality) + '&transport=mjpeg', { signal });
-          state(id, label === 'Playing' ? 'Waiting for video' : label);
+          const { label, problem } = await api<StreamStatus>(cameraPath(id, 'status', quality) + '&transport=mjpeg', { signal });
+          state(id, problem ? 'Unavailable' : label === 'Playing' ? 'Waiting for video' : label, problem);
         } catch {
           state(id, 'Unavailable');
         }
@@ -125,7 +132,8 @@ export function Wall({ channels, quality, columns, onFocus, onSelect, selected }
           if (image) images.current.set(index, image);
           else images.current.delete(index);
         }} />
-        <CameraLabel channel={channel} state={!channel.enabled ? 'Disabled' : !hasVideo(channel) ? 'Unavailable' : states[channel.id] ?? 'Connecting'} />
+        <CameraLabel channel={channel} state={!channel.enabled ? 'Disabled' : !hasVideo(channel) ? 'Unavailable' : states[channel.id]?.label ?? 'Connecting'}
+          problem={hasVideo(channel) ? states[channel.id]?.problem : null} />
       </button>;
     })}
   </div>;
@@ -148,11 +156,13 @@ export function FocusVideo({
   const [transport, setTransport] = useState<StreamTransport>(wantFmp4 ? 'fmp4' : 'mjpeg');
   const [label, setLabel] = useState('Connecting');
   const [fallbackNote, setFallbackNote] = useState('');
+  const [problem, setProblem] = useState<string | null>(null);
 
   useEffect(() => {
     const next: StreamTransport = mode !== 'mjpeg' && supportsFmp4() ? 'fmp4' : 'mjpeg';
     setTransport(next);
     setFallbackNote('');
+    setProblem(null);
   }, [channel.id, quality, mode]);
 
   useEffect(() => {
@@ -185,6 +195,7 @@ export function FocusVideo({
           if (cancelled) return;
           attempt = 0;
           setLabel('Playing');
+          setProblem(null);
         },
         onBlocked: () => {
           if (!cancelled) setLabel('Paused · tap to play');
@@ -237,8 +248,10 @@ export function FocusVideo({
     }
     async function updateStatus() {
       try {
-        const data = await api<{ label: string }>(cameraPath(channel.id, 'status', quality) + '&transport=mjpeg', { signal: controller.signal });
-        if (!controller.signal.aborted) setLabel(data.label === 'Playing' && retry !== undefined ? 'Reconnecting' : data.label);
+        const data = await api<StreamStatus>(cameraPath(channel.id, 'status', quality) + '&transport=mjpeg', { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        setProblem(data.problem);
+        setLabel(data.problem ? 'Unavailable' : data.label === 'Playing' && retry !== undefined ? 'Reconnecting' : data.label);
       } catch {
         if (!controller.signal.aborted) setLabel('Unavailable');
       }
@@ -269,6 +282,7 @@ export function FocusVideo({
     <CameraLabel
       channel={channel}
       state={effectiveState}
+      problem={hasVideo(channel) ? problem : null}
       transport={hasVideo(channel) ? transport : undefined}
       badgeText={transport === 'fmp4' ? 'H.264' : fallbackNote ? 'MJPEG fallback' : 'MJPEG'}
     />

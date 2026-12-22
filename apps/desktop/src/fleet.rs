@@ -471,6 +471,8 @@ impl Root {
                             if let Some(logo) = brand_logo(dev.vendor, BrandLogoSize::Compact) {
                                 let sub = if dev.vendor.uses_p2p() {
                                     format!("P2P · {}", dev.kind.label())
+                                } else if dev.vendor.uses_account() {
+                                    format!("Account · {}", dev.kind.label())
                                 } else if dev.vendor.uses_serial() {
                                     format!("Cloud · {}", dev.kind.label())
                                 } else {

@@ -56,6 +56,8 @@ id_type!(
     AuditId => "audit event",
     ExportId => "export",
     AlarmId => "alarm event",
+    VendorAccountId => "vendor account",
+    AccountLinkId => "account sign-in",
 );
 
 /// Lowercase hyphenated UUID, or `None` unless `s` is exactly 8-4-4-4-12 hex digits
@@ -76,9 +78,26 @@ pub struct CredentialRef(String);
 impl CredentialRef {
     pub const DEVICE_PREFIX: &'static str = "unified-vms/device/";
     pub const AUTH_PREFIX: &'static str = "unified-vms/auth/";
+    pub const VENDOR_ACCOUNT_PREFIX: &'static str = "unified-vms/vendor-account/";
+    /// Prefixes of every entry the app owns; a workstation reset deletes them all.
+    pub const APP_PREFIXES: [&'static str; 3] = [
+        Self::DEVICE_PREFIX,
+        Self::AUTH_PREFIX,
+        Self::VENDOR_ACCOUNT_PREFIX,
+    ];
 
     pub fn for_device(device: &DeviceId) -> Self {
         Self(format!("{}{device}", Self::DEVICE_PREFIX))
+    }
+
+    /// The entry holding the vendor session of a linked vendor account.
+    pub fn for_vendor_account(account: &VendorAccountId) -> Self {
+        Self(format!("{}{account}", Self::VENDOR_ACCOUNT_PREFIX))
+    }
+
+    /// The entry holding the id vendors know this installation by.
+    pub fn vendor_installation() -> Self {
+        Self(format!("{}vendor-installation", Self::AUTH_PREFIX))
     }
 
     pub fn remembered_login() -> Self {
@@ -86,7 +105,7 @@ impl CredentialRef {
     }
 
     pub fn is_app_credential(&self) -> bool {
-        self.0.starts_with(Self::DEVICE_PREFIX) || self.0.starts_with(Self::AUTH_PREFIX)
+        Self::APP_PREFIXES.iter().any(|p| self.0.starts_with(p))
     }
 
     pub fn from_raw(raw: impl Into<String>) -> Self {
@@ -150,6 +169,9 @@ mod tests {
     fn credential_ref_classifies_app_credentials() {
         let dev = CredentialRef::for_device(&DeviceId::new());
         let remembered = CredentialRef::remembered_login();
+        let account = CredentialRef::for_vendor_account(&VendorAccountId::new());
+        assert!(account.is_app_credential());
+        assert!(account.as_str().starts_with("unified-vms/vendor-account/"));
         assert!(dev.is_app_credential());
         assert!(remembered.is_app_credential());
         assert_eq!(remembered.as_str(), "unified-vms/auth/remembered");

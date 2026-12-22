@@ -111,7 +111,7 @@ brands! {
 pub fn vendor_logo(vendor: vms_domain::Vendor, light: bool) -> Option<&'static str> {
     use vms_domain::Vendor;
     match vendor {
-        Vendor::Hikvision | Vendor::HikConnect => Some(if light {
+        Vendor::Hikvision | Vendor::HikConnect | Vendor::HikConnectAccount => Some(if light {
             BRAND_HIKVISION_LIGHT
         } else {
             BRAND_HIKVISION_DARK
@@ -121,7 +121,7 @@ pub fn vendor_logo(vendor: vms_domain::Vendor, light: bool) -> Option<&'static s
         } else {
             BRAND_DAHUA_DARK
         }),
-        Vendor::Ezviz | Vendor::EzvizCloud => Some(if light {
+        Vendor::Ezviz | Vendor::EzvizCloud | Vendor::EzvizAccount => Some(if light {
             BRAND_EZVIZ_LIGHT
         } else {
             BRAND_EZVIZ_DARK

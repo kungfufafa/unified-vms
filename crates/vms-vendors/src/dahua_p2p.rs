@@ -29,12 +29,20 @@ impl DahuaP2pAdapter {
                 "Enter the device's username and password",
             )
         })?;
-        let tunnel = p2p::tunnel(&ctx.device.host)?;
-        if check {
-            tunnel.check(credential)?;
-        } else {
-            tunnel.connect(credential)?;
+        ctx.http.check_active()?;
+        let tunnel = p2p::tunnel(ctx.device)?;
+        if ctx.device.credential_ref.is_some() {
+            tunnel
+                .saved
+                .store(true, std::sync::atomic::Ordering::Release);
         }
+        let cancel = ctx.http.cancelled.as_deref();
+        if check {
+            tunnel.check(credential, cancel)?;
+        } else {
+            tunnel.connect(credential, cancel)?;
+        }
+        ctx.http.check_active()?;
         let mut local = ctx.device.clone();
         local.vendor = Vendor::Dahua;
         local.host = "127.0.0.1".into();
@@ -102,6 +110,7 @@ fn video_only_probe(ctx: &DeviceContext, name: &str) -> VmsResult<ProbeResult> {
     let none = || (CapabilityStatus::Unsupported, NO_WEB_API.to_string());
     let [live_view, sub_stream] = live.capabilities(&main, &sub);
     use CapabilityKind::*;
+    ctx.http.check_active()?;
     let records = vec![
         rec(LiveView, live_view),
         rec(SubStream, sub_stream),
@@ -144,6 +153,7 @@ impl VendorAdapter for DahuaP2pAdapter {
                     }
                 }
             }
+            ctx.http.check_active()?;
             video_only_probe(local, &ctx.device.name)
         })?;
         // The serial the device was found with is the one that reaches it again.
@@ -239,6 +249,7 @@ mod tests {
     #[test]
     #[ignore = "needs the internet, an Imou camera and its password"]
     fn live_imou_is_moved_and_talked_to() {
+        crate::p2p::require_live_profile();
         let _ = tracing_subscriber::fmt()
             .with_env_filter("vms_vendors::backchannel=debug,vms_vendors::dhip=debug")
             .with_writer(std::io::stderr)

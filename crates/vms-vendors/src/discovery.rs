@@ -10,19 +10,33 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use vms_domain::Vendor;
 
+use crate::net::read_datagram;
+
 const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 const ONVIF_PORT: u16 = 3702;
 const SADP_PORT: u16 = 37020;
 
 /// A device that answered a search.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Discovered {
+    /// An exact label hint, never proof of identity or permission to send a password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
     /// IPv4 address of the device.
     pub address: String,
     /// Model or name, when the device told.
     pub model: Option<String>,
     /// The brand, when the answer shows it.
     pub vendor: Option<Vendor>,
+}
+
+impl std::fmt::Debug for Discovered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Discovered")
+            .field("address", &self.address)
+            .field("vendor", &self.vendor)
+            .finish_non_exhaustive()
+    }
 }
 
 fn onvif_probe(id: &str) -> String {
@@ -85,6 +99,8 @@ fn brand_in(text: &str) -> Option<Vendor> {
     let text = text.to_ascii_lowercase();
     if text.contains("hikvision") || text.contains("hiwatch") || text.contains("hilook") {
         Some(Vendor::Hikvision)
+    } else if text.contains("imou") {
+        Some(Vendor::Imou)
     } else if text.contains("dahua") {
         Some(Vendor::Dahua)
     } else if text.contains("ezviz") {
@@ -116,9 +132,13 @@ pub fn parse_onvif(xml: &str) -> Option<Discovered> {
     };
     let (name, hardware) = (scope("name"), scope("hardware"));
     Some(Discovered {
+        serial: None,
         address,
         vendor: brand_in(&percent_decode(scopes)),
-        model: hardware.or(name),
+        model: hardware
+            .or(name)
+            .as_deref()
+            .and_then(crate::probe::clean_reported),
     })
 }
 
@@ -129,18 +149,30 @@ pub fn parse_sadp(xml: &str) -> Option<Discovered> {
         .ok()?
         .to_string();
     Some(Discovered {
+        serial: element(xml, "DeviceSN")
+            .map(str::trim)
+            .filter(|s| vms_domain::validate_device_serial(s).is_ok())
+            .map(str::to_ascii_uppercase),
         address,
-        model: element(xml, "DeviceDescription")
-            .filter(|m| !m.is_empty())
-            .map(str::to_string),
+        model: element(xml, "DeviceDescription").and_then(crate::probe::clean_reported),
         vendor: Some(Vendor::Hikvision),
     })
 }
 
-/// Merges `found` into `list`: one row per address, keeping what is known of each.
+/// Keep conflicting identities separate so the operator can resolve them.
 pub fn merge(list: &mut Vec<Discovered>, found: Discovered) {
-    match list.iter_mut().find(|d| d.address == found.address) {
+    match list.iter_mut().find(|d| {
+        d.address == found.address
+            && d.vendor.zip(found.vendor).is_none_or(|(a, b)| a == b)
+            && d.serial
+                .as_ref()
+                .zip(found.serial.as_ref())
+                .is_none_or(|(a, b)| a.eq_ignore_ascii_case(b))
+    }) {
         Some(known) => {
+            if known.serial.is_none() {
+                known.serial = found.serial;
+            }
             known.vendor = known.vendor.or(found.vendor);
             if known.model.is_none() {
                 known.model = found.model;
@@ -181,16 +213,15 @@ pub fn discover(wait: Duration) -> std::io::Result<Vec<Discovered>> {
     let deadline = Instant::now() + wait;
     while Instant::now() < deadline {
         if let Ok(socket) = &onvif
-            && let Ok((n, _)) = socket.recv_from(&mut buf)
+            && let Ok((n, _)) = read_datagram(socket, &mut buf)
             && let Some(found) = parse_onvif(&String::from_utf8_lossy(&buf[..n]))
         {
             merge(&mut list, found);
         }
         if let Ok(socket) = &sadp
-            && let Ok((n, _)) = socket.recv_from(&mut buf)
+            && let Ok((n, _)) = read_datagram(socket, &mut buf)
         {
             let text = String::from_utf8_lossy(&buf[..n]);
-            // The probe itself comes back from the group.
             // The probe itself comes back from the group; it carries no address.
             if let Some(found) = parse_sadp(&text) {
                 merge(&mut list, found);
@@ -232,6 +263,14 @@ mod tests {
     #[test]
     fn a_hikvision_answer_gives_the_address_and_model() {
         let found = parse_sadp(SADP).unwrap();
+        assert_eq!(found.serial.as_deref(), Some("DS-7608NI-K20820"));
+        assert!(!format!("{found:?}").contains("DS-7608NI-K20820"));
+        assert!(
+            parse_sadp(&SADP.replace("DS-7608NI-K20820", "invalid@sn"))
+                .unwrap()
+                .serial
+                .is_none()
+        );
         assert_eq!(found.address, "192.168.1.64");
         assert_eq!(found.model.as_deref(), Some("DS-7608NI-K2"));
         assert_eq!(found.vendor, Some(Vendor::Hikvision));
@@ -244,6 +283,7 @@ mod tests {
         merge(
             &mut list,
             Discovered {
+                serial: None,
                 address: "192.168.1.64".into(),
                 model: None,
                 vendor: None,
@@ -253,6 +293,17 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].vendor, Some(Vendor::Hikvision));
         assert_eq!(list[0].model.as_deref(), Some("DS-7608NI-K2"));
+        assert_eq!(list[0].serial.as_deref(), Some("DS-7608NI-K20820"));
+        merge(
+            &mut list,
+            parse_sadp(&SADP.replace("DS-7608NI-K20820", "B12345678")).unwrap(),
+        );
+        assert_eq!(list.len(), 2);
+        merge(
+            &mut list,
+            parse_onvif(&ONVIF.replace("192.168.1.108", "192.168.1.64")).unwrap(),
+        );
+        assert_eq!(list.len(), 3);
     }
 
     #[test]

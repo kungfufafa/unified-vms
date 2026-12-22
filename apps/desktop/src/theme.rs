@@ -441,17 +441,32 @@ pub enum BrandLogoSize {
 pub fn brand_logo(vendor: Vendor, size: BrandLogoSize) -> Option<Img> {
     let path = crate::assets::vendor_logo(vendor, mode() == ThemeMode::Light)?;
     let (w, h) = match (vendor, size) {
-        (Vendor::Hikvision | Vendor::HikConnect, BrandLogoSize::Card) => (148., 20.5),
+        (
+            Vendor::Hikvision | Vendor::HikConnect | Vendor::HikConnectAccount,
+            BrandLogoSize::Card,
+        ) => (148., 20.5),
         (Vendor::Dahua | Vendor::DahuaEasy4ip, BrandLogoSize::Card) => (106., 33.),
-        (Vendor::Ezviz | Vendor::EzvizCloud, BrandLogoSize::Card) => (110., 34.),
+        (Vendor::Ezviz | Vendor::EzvizCloud | Vendor::EzvizAccount, BrandLogoSize::Card) => {
+            (110., 34.)
+        }
         (Vendor::Imou, BrandLogoSize::Card) => (96., 24.),
-        (Vendor::Hikvision | Vendor::HikConnect, BrandLogoSize::Inline) => (112., 15.),
+        (
+            Vendor::Hikvision | Vendor::HikConnect | Vendor::HikConnectAccount,
+            BrandLogoSize::Inline,
+        ) => (112., 15.),
         (Vendor::Dahua | Vendor::DahuaEasy4ip, BrandLogoSize::Inline) => (77., 24.),
-        (Vendor::Ezviz | Vendor::EzvizCloud, BrandLogoSize::Inline) => (78., 24.),
+        (Vendor::Ezviz | Vendor::EzvizCloud | Vendor::EzvizAccount, BrandLogoSize::Inline) => {
+            (78., 24.)
+        }
         (Vendor::Imou, BrandLogoSize::Inline) => (72., 18.),
-        (Vendor::Hikvision | Vendor::HikConnect, BrandLogoSize::Compact) => (82., 11.),
+        (
+            Vendor::Hikvision | Vendor::HikConnect | Vendor::HikConnectAccount,
+            BrandLogoSize::Compact,
+        ) => (82., 11.),
         (Vendor::Dahua | Vendor::DahuaEasy4ip, BrandLogoSize::Compact) => (58., 18.),
-        (Vendor::Ezviz | Vendor::EzvizCloud, BrandLogoSize::Compact) => (59., 18.),
+        (Vendor::Ezviz | Vendor::EzvizCloud | Vendor::EzvizAccount, BrandLogoSize::Compact) => {
+            (59., 18.)
+        }
         (Vendor::Imou, BrandLogoSize::Compact) => (52., 13.),
         (Vendor::GenericRtsp | Vendor::Onvif, _) => return None,
     };

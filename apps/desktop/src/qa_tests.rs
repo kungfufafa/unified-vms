@@ -26,6 +26,8 @@ use vms_storage::{AuditOutcome, Database, NewAuditEvent};
 
 use crate::alarms::AlarmRow;
 use crate::audit_ui::ChainStatus;
+use crate::connect_rules::{Alternative, ItemOutcome, Method, account_cards};
+use crate::device_wizard::{PictureState, Step, TestState};
 use crate::dialog::Dialog;
 use crate::events::EventRow;
 use crate::root::{Page, Root, Screen};
@@ -174,6 +176,76 @@ fn assert_brand_grid_2x2(
         imou.origin.x >= ezviz.right() + px(8.),
         "bottom row cards overlap: {ezviz:?} vs {imou:?}"
     );
+}
+
+/// The step of the open Add device wizard, if one is open.
+fn wizard_step(view: &Entity<Root>, vcx: &mut VisualTestContext) -> Option<Step> {
+    view.read_with(vcx, |root, _| match &root.dialog {
+        Some(Dialog::Device(w)) => Some(w.step),
+        _ => None,
+    })
+}
+
+/// Runs `f` on the root with its window.
+fn with_root<R>(
+    view: &Entity<Root>,
+    vcx: &mut VisualTestContext,
+    f: impl FnOnce(&mut Root, &mut gpui::Window, &mut gpui::Context<Root>) -> R,
+) -> R {
+    let handle = vcx.window_handle();
+    vcx.update_window(handle, |_, window, cx| {
+        view.update(cx, |root, cx| f(root, window, cx))
+    })
+    .unwrap()
+}
+
+/// Lets background work (device calls, decoding) run until `done` holds, for up to ~`secs`.
+fn wait_for(
+    view: &Entity<Root>,
+    vcx: &mut VisualTestContext,
+    secs: u64,
+    done: impl Fn(&Root) -> bool,
+) -> bool {
+    for _ in 0..secs * 25 {
+        if view.read_with(vcx, |root, _| done(root)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        vcx.executor().advance_clock(Duration::from_millis(40));
+        redraw(vcx);
+    }
+    view.read_with(vcx, |root, _| done(root))
+}
+
+/// A signed-in System Owner on the Live page, with one site.
+fn signed_in(
+    cx: &mut TestAppContext,
+    win_size: Size<Pixels>,
+) -> (Arc<AppService>, Site, Entity<Root>, &mut VisualTestContext) {
+    signed_in_with(cx, win_size, std::convert::identity)
+}
+
+fn signed_in_with(
+    cx: &mut TestAppContext,
+    win_size: Size<Pixels>,
+    setup: impl FnOnce(AppService) -> AppService,
+) -> (Arc<AppService>, Site, Entity<Root>, &mut VisualTestContext) {
+    let app = Arc::new(setup(AppService::new(
+        Database::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::persistent_for_tests()),
+    )));
+    let owner = app
+        .bootstrap_admin("dimas.p", "Dimas Pratama", "Correct-horse-9")
+        .unwrap();
+    app.login("dimas.p", "Correct-horse-9").unwrap();
+    let site = Site::new("HQ Jakarta", "Asia/Jakarta").unwrap();
+    app.save_site(&site).unwrap();
+    let (view, vcx) = open_root_window(cx, app.clone(), win_size);
+    with_root(&view, vcx, |root, window, cx| {
+        root.show_main(&owner, window, cx)
+    });
+    redraw(vcx);
+    (app, site, view, vcx)
 }
 
 fn dispatch_palette_shortcut(vcx: &mut VisualTestContext) {
@@ -362,8 +434,7 @@ async fn qa_onboarding_focus_hotkeys_palette_and_account_menu(cx: &mut TestAppCo
         );
     });
 
-    // Add device modal: SmartPSS import & network scan buttons stay inside the dialog card
-    // both while idle and when showing the wider busy "Searching…" spinner button.
+    // Add device opens on how to connect: the five ways stay inside the dialog card.
     vcx.update_window(win_handle, |_, window, cx| {
         view.update(cx, |root, cx| {
             root.open_add_device(None, window, cx);
@@ -371,6 +442,32 @@ async fn qa_onboarding_focus_hotkeys_palette_and_account_menu(cx: &mut TestAppCo
     })
     .unwrap();
     redraw(vcx);
+    assert_eq!(wizard_step(&view, vcx), Some(Step::Method));
+    let dlg_method = assert_bounds_within(vcx, "dialog-card", win_size, 300.);
+    for sel in [
+        "wizard-method-account",
+        "wizard-method-find",
+        "wizard-method-label",
+        "wizard-method-serial",
+        "wizard-method-address",
+        "wizard-method-advanced",
+    ] {
+        let b = assert_bounds_within(vcx, sel, win_size, 40.);
+        assert!(
+            b.origin.x >= dlg_method.origin.x && b.right() <= dlg_method.right(),
+            "method row '{sel}' escaped the dialog: {b:?} vs {dlg_method:?}"
+        );
+    }
+
+    // Advanced setup keeps the brand list, SmartPSS import and the network scan; their
+    // buttons stay inside the dialog card both while idle and when showing the wider busy
+    // "Searching…" spinner button.
+    let advanced = vcx
+        .debug_bounds("wizard-method-advanced")
+        .expect("advanced setup row");
+    vcx.simulate_click(advanced.center(), Modifiers::none());
+    redraw(vcx);
+    assert_eq!(wizard_step(&view, vcx), Some(Step::Brand));
     let dlg = assert_bounds_within(vcx, "dialog-card", win_size, 300.);
     assert_brand_grid_2x2(
         vcx,
@@ -1214,5 +1311,646 @@ async fn qa_remember_me_auto_login_and_forgot_password_workstation_reset(cx: &mu
 
     reopened.read_with(vcx2, |root, _| {
         assert_eq!(root.screen, Screen::Main);
+    });
+}
+
+#[gpui::test]
+async fn qa_account_verification_selects_only_permitted_cameras(cx: &mut TestAppContext) {
+    use crate::gateway::simulated_accounts as sim;
+    let (_guard, _data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+    let win_size = size(px(1440.), px(1440.));
+    let vendor = Arc::new(sim::hik_connect());
+    let (app, site, view, vcx) = signed_in_with(cx, win_size, |service| {
+        service.with_account_connector(vendor.clone())
+    });
+    let click = |vcx: &mut VisualTestContext, id: &'static str| {
+        let bounds = assert_bounds_within(vcx, id, win_size, 12.);
+        vcx.simulate_click(bounds.center(), Modifiers::none());
+        redraw(vcx);
+    };
+    with_root(&view, vcx, |root, window, cx| {
+        root.open_add_device(None, window, cx);
+    });
+    redraw(vcx);
+    click(vcx, "wizard-method-account");
+    click(vcx, "account-add-hik_connect");
+    let check_focus = |root: &mut Root, window: &mut gpui::Window, cx: &mut gpui::Context<Root>| {
+        root.dialog
+            .as_ref()
+            .unwrap()
+            .focus_order(cx)
+            .iter()
+            .position(|field| field.is_focused(window))
+    };
+    assert_eq!(with_root(&view, vcx, check_focus), Some(0), "add");
+    click(vcx, "account-region-ID");
+    assert_eq!(with_root(&view, vcx, check_focus), Some(0), "region");
+    vcx.simulate_input("andi.wijaya@example.com");
+    redraw(vcx);
+    vcx.simulate_keystrokes("tab");
+    redraw(vcx);
+    assert_eq!(with_root(&view, vcx, check_focus), Some(1), "password");
+    vcx.simulate_input("hik-Owner-pw1");
+    vcx.simulate_keystrokes("enter");
+    redraw(vcx);
+    assert_eq!(vendor.sign_ins(), 1);
+    vcx.simulate_input(sim::CODE);
+    click(vcx, "account-verify");
+    click(vcx, "account-all");
+    assert!(app.devices(None).unwrap().is_empty());
+    assert!(vcx.debug_bounds("account-import").is_none());
+    click(vcx, "account-confirm");
+    click(vcx, "account-import");
+    let devices = app.devices(Some(&site.id)).unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(app.channels(&devices[0].id).unwrap().len(), 3);
+    assert_eq!(vendor.sign_ins(), 1);
+    vcx.simulate_keystrokes("escape");
+    redraw(vcx);
+    assert_eq!(wizard_step(&view, vcx), None);
+}
+
+#[gpui::test]
+async fn qa_account_lists_stay_separate_for_four_providers(cx: &mut TestAppContext) {
+    use crate::gateway::simulated_accounts as sim;
+    use vms_application::AccountConnector;
+
+    let (_guard, _data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+    let win_size = size(px(1280.), px(900.));
+    let providers = [
+        (
+            Arc::new(sim::hik_connect()),
+            "account-add-hik_connect",
+            true,
+            5,
+        ),
+        (Arc::new(sim::dmss()), "account-add-dmss", false, 2),
+        (Arc::new(sim::ezviz()), "account-add-ezviz", true, 2),
+        (Arc::new(sim::imou()), "account-add-imou_life", false, 1),
+    ];
+    let (app, site, view, vcx) = signed_in_with(cx, win_size, |service| {
+        providers.iter().fold(service, |app, (sim, ..)| {
+            app.with_account_connector(sim.clone())
+        })
+    });
+    app.delete_site(&site.id).unwrap();
+    let click = |vcx: &mut VisualTestContext, id: &'static str| {
+        let bounds = assert_bounds_within(vcx, id, win_size, 12.);
+        vcx.simulate_click(bounds.center(), Modifiers::none());
+        redraw(vcx);
+    };
+    with_root(&view, vcx, |root, window, cx| {
+        root.reload();
+        root.open_add_device(None, window, cx);
+    });
+    redraw(vcx);
+    click(vcx, "wizard-method-account");
+    for (index, (vendor, add, code, count)) in providers.iter().enumerate() {
+        let (username, password, region) = {
+            let state = vendor.state.lock();
+            let fixture = &state.accounts[0];
+            (fixture.username, fixture.password, fixture.region)
+        };
+        if index == 2 {
+            click(vcx, "account-new-site");
+            vcx.simulate_input("First account site");
+            click(vcx, "account-site-create");
+            assert_eq!(app.sites().unwrap().len(), 1);
+            assert_eq!(wizard_step(&view, vcx), Some(Step::AccountSite));
+            with_root(&view, vcx, |root, window, cx| root.wizard_back(window, cx));
+            redraw(vcx);
+            assert_eq!(wizard_step(&view, vcx), Some(Step::Account));
+            click(vcx, "account-new-site");
+            vcx.simulate_input("Second account site");
+            click(vcx, "account-site-create");
+            assert_eq!(app.sites().unwrap().len(), 2);
+        }
+        click(vcx, add);
+        if index == 0 {
+            assert_bounds_within(vcx, "account-site-create", win_size, 12.);
+            with_root(&view, vcx, |root, window, cx| root.wizard_back(window, cx));
+            redraw(vcx);
+            assert_eq!(wizard_step(&view, vcx), Some(Step::Account));
+            assert!(app.sites().unwrap().is_empty());
+            click(vcx, add);
+            vcx.simulate_keystrokes("enter");
+            redraw(vcx);
+            assert!(app.sites().unwrap().is_empty());
+            vcx.simulate_input("First account site");
+            vcx.simulate_keystrokes("tab");
+            #[cfg(target_os = "macos")]
+            vcx.simulate_keystrokes("cmd-a");
+            #[cfg(not(target_os = "macos"))]
+            vcx.simulate_keystrokes("ctrl-a");
+            vcx.simulate_input("Asia/Jakarta");
+            click(vcx, "account-site-create");
+            assert_eq!(vendor.sign_ins(), 0);
+        }
+        if vendor.provider() == vms_domain::AccountProvider::HikConnect {
+            click(vcx, "account-region-ID");
+        }
+        vcx.simulate_input(username);
+        vcx.simulate_keystrokes("tab");
+        redraw(vcx);
+        vcx.simulate_input(password);
+        vcx.simulate_keystrokes("enter");
+        redraw(vcx);
+        assert_eq!(vendor.sign_ins(), 1, "{add}");
+        assert_eq!(vendor.open_sign_ins(), usize::from(*code), "{add}");
+        if *code {
+            vcx.simulate_input(sim::CODE);
+            click(vcx, "account-verify");
+        }
+        let linked = app.vendor_accounts().unwrap();
+        assert_eq!(linked.len(), index + 1, "{add}");
+        let account = linked
+            .iter()
+            .find(|a| a.provider == vendor.provider())
+            .unwrap();
+        let sites = app.sites().unwrap();
+        let expected_site = if index < 2 {
+            "First account site"
+        } else {
+            "Second account site"
+        };
+        let destination = sites.iter().find(|s| s.id == account.site_id).unwrap();
+        assert_eq!(destination.name, expected_site);
+        assert_eq!(destination.timezone, "Asia/Jakarta");
+        assert_eq!(account.region.as_str(), region);
+        assert_eq!(app.account_cameras(&account.id).unwrap().len(), *count);
+        assert_eq!(vendor.open_sign_ins(), 0);
+    }
+    assert!(app.devices(None).unwrap().is_empty());
+}
+
+#[gpui::test]
+async fn qa_guided_accounts_offer_working_routes_and_the_label_reads_only(cx: &mut TestAppContext) {
+    let (_guard, _data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+    let win_size = size(px(1440.), px(900.));
+    let (_app, _site, view, vcx) = signed_in(cx, win_size);
+
+    // An account card says the sign-in isn't available, why, and one way that works today.
+    // The step has no sign-in fields.
+    with_root(&view, vcx, |root, window, cx| {
+        root.open_add_device(None, window, cx);
+        root.choose_method(Method::Account, window, cx);
+    });
+    redraw(vcx);
+    assert_eq!(wizard_step(&view, vcx), Some(Step::Account));
+    let dlg = assert_bounds_within(vcx, "dialog-card", win_size, 300.);
+    for sel in [
+        "wizard-account-hikvision",
+        "wizard-account-dahua",
+        "wizard-account-ezviz",
+        "wizard-account-imou",
+    ] {
+        let b = vcx
+            .debug_bounds(sel)
+            .unwrap_or_else(|| panic!("missing account card '{sel}'"));
+        assert!(
+            b.origin.x >= dlg.origin.x && b.right() <= dlg.right(),
+            "account card '{sel}' escaped the dialog: {b:?} vs {dlg:?}"
+        );
+    }
+    view.update(vcx, |root, cx| match &root.dialog {
+        Some(Dialog::Device(w)) => assert!(
+            w.focus_order(cx).is_empty(),
+            "the account step must not ask for a username or password"
+        ),
+        _ => panic!("expected the Add device wizard"),
+    });
+    for card in account_cards(vms_application::easy_connect::connection_options) {
+        let options = vms_application::easy_connect::connection_options(card.brand);
+        match card.alternative {
+            Alternative::Label(brand) => assert_eq!(brand, card.brand),
+            Alternative::Find => assert!(
+                options.p2p.is_none(),
+                "{:?} has a serial-number route but its card offers the search",
+                card.brand
+            ),
+        }
+    }
+
+    with_root(&view, vcx, |root, window, cx| {
+        root.account_alternative(Alternative::Label(Vendor::Imou), window, cx);
+    });
+    redraw(vcx);
+    assert_eq!(wizard_step(&view, vcx), Some(Step::Label));
+    with_root(&view, vcx, |root, window, cx| {
+        let Some(Dialog::Device(w)) = &mut root.dialog else {
+            panic!("expected the Add device wizard");
+        };
+        let g = w.guided.as_deref_mut().expect("guided wizard");
+        assert_eq!(g.brand, Some(Vendor::Imou));
+        g.serial_input
+            .update(cx, |t, cx| t.set_text("not a serial!", cx));
+        root.use_typed_serial(window, cx);
+    });
+    view.read_with(vcx, |root, _| {
+        let Some(Dialog::Device(w)) = &root.dialog else {
+            panic!("expected the Add device wizard");
+        };
+        let g = w.guided.as_deref().unwrap();
+        assert!(g.serial.is_none() && g.serial_error.is_some());
+    });
+    with_root(&view, vcx, |root, window, cx| {
+        let Some(Dialog::Device(w)) = &mut root.dialog else {
+            panic!("expected the Add device wizard");
+        };
+        let g = w.guided.as_deref_mut().unwrap();
+        g.serial_input
+            .update(cx, |t, cx| t.set_text("9f02a7pazb3c1d4", cx));
+        root.use_typed_serial(window, cx);
+    });
+    redraw(vcx);
+    view.read_with(vcx, |root, _| {
+        let Some(Dialog::Device(w)) = &root.dialog else {
+            panic!("expected the Add device wizard");
+        };
+        let g = w.guided.as_deref().unwrap();
+        assert_eq!(g.serial.as_deref(), Some("9F02A7PAZB3C1D4"));
+        assert!(
+            g.code.is_none(),
+            "a typed serial number carries no safety code"
+        );
+        assert!(
+            matches!(w.test, TestState::Idle),
+            "reading a serial number sends nothing"
+        );
+    });
+    assert_bounds_within(vcx, "guided-serial-masked", win_size, 10.);
+    assert_bounds_within(vcx, "guided-route-local", win_size, 30.);
+    let p2p = view.read_with(vcx, |root, _| root.offers_p2p(Vendor::Imou));
+    assert_eq!(
+        vcx.debug_bounds("guided-route-p2p").is_some(),
+        p2p,
+        "the P2P route shows exactly when Imou P2P is available"
+    );
+
+    // Back returns the way it came: the account cards, then the methods.
+    with_root(&view, vcx, |root, window, cx| root.wizard_back(window, cx));
+    assert_eq!(wizard_step(&view, vcx), Some(Step::Account));
+    with_root(&view, vcx, |root, window, cx| root.wizard_back(window, cx));
+    assert_eq!(wizard_step(&view, vcx), Some(Step::Method));
+    vcx.simulate_keystrokes("escape");
+    redraw(vcx);
+    assert_eq!(wizard_step(&view, vcx), None);
+}
+
+#[gpui::test]
+async fn qa_guided_find_confirms_destinations_then_imports_each_device(cx: &mut TestAppContext) {
+    let (_guard, _data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+    let win_size = size(px(1440.), px(900.));
+    let (app, site, view, vcx) = signed_in(cx, win_size);
+    let found = |address: &str, model: Option<&str>, vendor| vms_vendors::discovery::Discovered {
+        address: address.into(),
+        model: model.map(str::to_string),
+        vendor,
+        serial: None,
+    };
+
+    // A search that is already waiting sends nothing new; its answer is injected.
+    with_root(&view, vcx, |root, window, cx| {
+        root.found.searching = Some(u64::MAX);
+        root.open_add_device(None, window, cx);
+        root.choose_method(Method::Find, window, cx);
+        root.found.searching = None;
+        root.found.searched = true;
+        root.found.list = vec![
+            found("127.0.0.1", Some("DS-7608NI-K2"), Some(Vendor::Hikvision)),
+            found("127.0.0.3", None, None),
+            found("192.0.2.44", Some("DHI-NVR4104"), Some(Vendor::Dahua)),
+        ];
+        cx.notify();
+    });
+    redraw(vcx);
+    assert_eq!(wizard_step(&view, vcx), Some(Step::Find));
+    for sel in ["guided-found-0", "guided-found-1", "guided-found-2"] {
+        assert_bounds_within(vcx, sel, win_size, 20.);
+    }
+
+    // Nothing ticked: nothing to confirm. Two ticked: their destinations are confirmed first,
+    // and one whose brand is unknown needs an adapter before anything goes on.
+    with_root(&view, vcx, |root, window, cx| {
+        root.continue_picked(window, cx);
+    });
+    assert_eq!(wizard_step(&view, vcx), Some(Step::Find));
+    with_root(&view, vcx, |root, window, cx| {
+        root.toggle_pick("127.0.0.1".into(), cx);
+        root.toggle_pick("127.0.0.3".into(), cx);
+        root.continue_picked(window, cx);
+    });
+    assert_eq!(wizard_step(&view, vcx), Some(Step::Destinations));
+    with_root(&view, vcx, |root, window, cx| {
+        root.confirm_destinations(window, cx);
+    });
+    assert_eq!(
+        wizard_step(&view, vcx),
+        Some(Step::Destinations),
+        "a device without an adapter can't be confirmed"
+    );
+    with_root(&view, vcx, |root, window, cx| {
+        root.set_adapter("127.0.0.3".into(), Vendor::Onvif, cx);
+        root.confirm_destinations(window, cx);
+    });
+    redraw(vcx);
+    assert_eq!(wizard_step(&view, vcx), Some(Step::Bulk));
+
+    // Meanwhile 127.0.0.3 was added elsewhere: the import counts it without sending it
+    // anything. The other device fails on its own; nothing is saved.
+    let password = "Wrong-pass-731";
+    with_root(&view, vcx, |root, window, cx| {
+        root.devices.push(Device::new(
+            site.id.clone(),
+            "Gate camera",
+            Vendor::Onvif,
+            "127.0.0.3",
+        ));
+        let Some(Dialog::Device(w)) = &mut root.dialog else {
+            panic!("expected the Add device wizard");
+        };
+        w.user.update(cx, |t, cx| t.set_text("admin", cx));
+        w.pass.update(cx, |t, cx| t.set_text(password, cx));
+        root.start_bulk(window, cx);
+    });
+    let finished = |root: &Root| match &root.dialog {
+        Some(Dialog::Device(w)) => w
+            .guided
+            .as_deref()
+            .and_then(|g| g.bulk.as_ref())
+            .is_some_and(|b| b.running.is_none()),
+        _ => false,
+    };
+    assert!(wait_for(&view, vcx, 60, finished), "the import didn't end");
+    redraw(vcx);
+    assert_bounds_within(vcx, "guided-bulk-summary", win_size, 10.);
+    let first = view.read_with(vcx, |root, _| {
+        let Some(Dialog::Device(w)) = &root.dialog else {
+            panic!("expected the Add device wizard");
+        };
+        let bulk = w.guided.as_deref().unwrap().bulk.as_ref().unwrap();
+        assert_eq!(bulk.items.len(), 2);
+        assert_eq!(bulk.items[1].outcome, ItemOutcome::Duplicate);
+        assert!(
+            matches!(bulk.items[0].outcome, ItemOutcome::Failed { .. }),
+            "unexpected outcome {:?}",
+            bulk.items[0].outcome
+        );
+        let (status, _) = root.status.clone().expect("import summary");
+        assert_eq!(status.as_ref(), "2 selected → 1 already added, 1 failed");
+        for text in bulk
+            .items
+            .iter()
+            .flat_map(|i| [i.line.as_deref(), i.help.as_deref()])
+            .flatten()
+            .chain([status.as_ref()])
+        {
+            assert!(!text.contains(password), "a password leaked into: {text}");
+        }
+        bulk.items[0].outcome.clone()
+    });
+    assert!(
+        app.devices(None).unwrap().is_empty(),
+        "nothing may be saved"
+    );
+
+    // Retry runs only the device that failed and may be retried; the duplicate stays counted.
+    with_root(&view, vcx, |root, window, cx| {
+        root.start_bulk(window, cx);
+        let Some(Dialog::Device(w)) = &root.dialog else {
+            panic!("expected the Add device wizard");
+        };
+        let bulk = w.guided.as_deref().unwrap().bulk.as_ref().unwrap();
+        assert_eq!(bulk.items[1].outcome, ItemOutcome::Duplicate);
+        if crate::connect_rules::retries(&first) {
+            assert_eq!(bulk.items[0].outcome, ItemOutcome::Running);
+        } else {
+            assert_eq!(
+                bulk.items[0].outcome, first,
+                "a device that refused the password isn't sent it again"
+            );
+        }
+    });
+    assert!(wait_for(&view, vcx, 60, finished), "the retry didn't end");
+    vcx.simulate_keystrokes("escape");
+    redraw(vcx);
+    assert_eq!(wizard_step(&view, vcx), None);
+}
+
+#[gpui::test]
+async fn qa_cancelled_probe_spends_no_sign_in_and_retest_uses_a_new_draft(cx: &mut TestAppContext) {
+    let (_guard, _data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+    let camera = IsapiServer::start(IsapiConfig {
+        port: 0,
+        cameras: 1,
+        username: "viewer".into(),
+        password: "Sim-pass-123".into(),
+    })
+    .unwrap();
+    let (app, _site, view, vcx) = signed_in(cx, size(px(1280.), px(800.)));
+    let submit = |root: &mut Root, window: &mut gpui::Window, cx: &mut gpui::Context<Root>| {
+        let Some(Dialog::Device(w)) = &root.dialog else {
+            panic!("expected the device form");
+        };
+        w.host.update(cx, |t, cx| t.set_text("127.0.0.1", cx));
+        w.user.update(cx, |t, cx| t.set_text("viewer", cx));
+        w.pass
+            .update(cx, |t, cx| t.set_text("wrong-on-purpose", cx));
+        w.http_port
+            .update(cx, |t, cx| t.set_text(camera.port.to_string(), cx));
+        root.confirm_device_wizard(window, cx);
+        let Some(Dialog::Device(w)) = &root.dialog else {
+            panic!("expected a test");
+        };
+        let TestState::Running { tried, .. } = &w.test else {
+            panic!("test did not start");
+        };
+        tried.draft.id.clone()
+    };
+    with_root(&view, vcx, |root, window, cx| {
+        root.open_add_device(Some(Vendor::Hikvision), window, cx);
+        let first = submit(root, window, cx);
+        root.stop_test(cx);
+        assert_ne!(submit(root, window, cx), first);
+        root.cancel_dialog(window, cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(wizard_step(&view, vcx), None);
+    assert_eq!(camera.credentialed_requests(), 0);
+    assert!(app.devices(None).unwrap().is_empty());
+
+    with_root(&view, vcx, |root, window, cx| {
+        root.open_add_device(Some(Vendor::Hikvision), window, cx);
+        submit(root, window, cx);
+        root.wizard_back(window, cx);
+        root.cancel_dialog(window, cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(camera.credentialed_requests(), 0);
+
+    with_root(&view, vcx, |root, window, cx| {
+        root.open_add_device(Some(Vendor::Hikvision), window, cx);
+        submit(root, window, cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(camera.credentialed_requests(), 1);
+    assert!(app.devices(None).unwrap().is_empty());
+}
+
+#[gpui::test]
+async fn qa_changing_the_connection_target_requires_a_fresh_password(cx: &mut TestAppContext) {
+    use gpui::Focusable;
+    let (_guard, _data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+    let (app, _site, view, vcx) = signed_in(cx, size(px(1280.), px(800.)));
+    with_root(&view, vcx, |root, window, cx| {
+        root.open_add_device(Some(Vendor::Hikvision), window, cx);
+        let Some(Dialog::Device(w)) = &root.dialog else {
+            panic!("expected the Add device wizard");
+        };
+        w.host.update(cx, |t, cx| t.set_text("192.0.2.1", cx));
+        w.pass.update(cx, |t, cx| t.set_text("test-only", cx));
+        window.focus(&w.host.focus_handle(cx));
+    });
+    vcx.simulate_keystrokes("2");
+    redraw(vcx);
+    with_root(&view, vcx, |root, window, cx| {
+        let Some(Dialog::Device(w)) = &root.dialog else {
+            panic!("expected the Add device wizard");
+        };
+        assert_eq!(w.host.read(cx).text(), "192.0.2.12");
+        assert!(w.pass.read(cx).text().is_empty(), "address changed");
+        w.pass.update(cx, |t, cx| t.set_text("test-only", cx));
+        root.choose_brand(Vendor::Dahua, window, cx);
+        let Some(Dialog::Device(w)) = &root.dialog else {
+            panic!("expected a Dahua form");
+        };
+        assert!(w.pass.read(cx).text().is_empty(), "adapter changed");
+        w.pass.update(cx, |t, cx| t.set_text("test-only", cx));
+        root.wizard_back(window, cx);
+        let Some(Dialog::Device(w)) = &root.dialog else {
+            panic!("expected the wizard to stay open");
+        };
+        assert!(w.pass.read(cx).text().is_empty(), "left the form");
+    });
+    assert!(app.devices(None).unwrap().is_empty());
+}
+
+#[gpui::test]
+async fn qa_guided_review_checks_one_picture_then_opens_only_that_camera(cx: &mut TestAppContext) {
+    guided_recorder_review(cx, None);
+}
+
+#[gpui::test]
+async fn qa_account_video_uses_the_chosen_recorder_channel(cx: &mut TestAppContext) {
+    guided_recorder_review(cx, Some(2));
+}
+
+fn guided_recorder_review(cx: &mut TestAppContext, requested: Option<u32>) {
+    let (_guard, _data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+    let rtsp = SimServer::start(&SimConfig {
+        port: 0,
+        cameras: 3,
+        width: 320,
+        height: 240,
+        fps: 15,
+        credentials: Some(("viewer".into(), "Sim-pass-123".into())),
+        ..SimConfig::default()
+    })
+    .unwrap();
+    let isapi = IsapiServer::start(IsapiConfig {
+        port: 0,
+        cameras: 3,
+        username: "viewer".into(),
+        password: "Sim-pass-123".into(),
+    })
+    .unwrap();
+    let win_size = size(px(1440.), px(900.));
+    let (app, _site, view, vcx) = signed_in(cx, win_size);
+
+    with_root(&view, vcx, |root, window, cx| {
+        root.open_add_device(Some(Vendor::Hikvision), window, cx);
+        if let Some(channel) = requested {
+            let route = vms_domain::ImportRoute {
+                vendor: Vendor::Hikvision,
+                host: "127.0.0.1".into(),
+            };
+            root.check_account_camera(route, "Gate".into(), channel, window, cx);
+        }
+        let Some(Dialog::Device(w)) = &mut root.dialog else {
+            panic!("expected the Add device wizard");
+        };
+        assert_eq!(w.step, Step::Connect);
+        assert_eq!(w.base.vendor, Vendor::Hikvision);
+        w.host.update(cx, |t, cx| t.set_text("127.0.0.1", cx));
+        w.user.update(cx, |t, cx| t.set_text("viewer", cx));
+        w.pass.update(cx, |t, cx| t.set_text("Sim-pass-123", cx));
+        w.http_port
+            .update(cx, |t, cx| t.set_text(isapi.port.to_string(), cx));
+        w.rtsp_port
+            .update(cx, |t, cx| t.set_text(rtsp.port.to_string(), cx));
+        root.confirm_device_wizard(window, cx);
+    });
+    redraw(vcx);
+    assert_bounds_within(vcx, "guided-method-hikvision", win_size, 10.);
+    let picture_done = |root: &Root| match &root.dialog {
+        Some(Dialog::Device(w)) => w.guided.as_deref().is_some_and(|g| {
+            matches!(
+                g.picture.state,
+                PictureState::Shown(_) | PictureState::Failed { .. }
+            )
+        }),
+        _ => false,
+    };
+    assert!(
+        wait_for(&view, vcx, 60, picture_done),
+        "no picture check ended"
+    );
+    redraw(vcx);
+
+    let expected = requested.unwrap_or(1);
+    view.read_with(vcx, |root, _| {
+        let Some(Dialog::Device(w)) = &root.dialog else {
+            panic!("expected the Add device wizard");
+        };
+        assert_eq!(w.step, Step::Review);
+        let g = w.guided.as_deref().unwrap();
+        assert_eq!(g.picture.channel, Some(expected));
+        match &g.picture.state {
+            PictureState::Shown(_) => {}
+            PictureState::Failed { title, help, .. } => {
+                panic!("expected a picture from the simulator: {title}: {help}")
+            }
+            _ => unreachable!(),
+        }
+    });
+    assert_bounds_within(vcx, "guided-picture", win_size, 100.);
+    assert_bounds_within(vcx, "guided-picture-proof", win_size, 10.);
+
+    with_root(&view, vcx, |root, window, cx| {
+        root.confirm_device_wizard(window, cx)
+    });
+    assert!(
+        wait_for(&view, vcx, 30, |root| root.dialog.is_none()),
+        "the device wasn't saved"
+    );
+    let devices = app.devices(None).unwrap();
+    assert_eq!(devices.len(), 1);
+    let channels = app.channels(&devices[0].id).unwrap();
+    assert_eq!(channels.len(), 3, "every camera is saved");
+    let verified = channels.iter().find(|c| c.index == expected).unwrap();
+    view.read_with(vcx, |root, _| {
+        let open: Vec<&ChannelId> = root
+            .tiles
+            .iter()
+            .filter_map(|t| t.channel.as_ref().map(|(id, _)| id))
+            .collect();
+        assert_eq!(open, vec![&verified.id], "only the checked camera opens");
     });
 }

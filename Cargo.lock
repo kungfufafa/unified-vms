@@ -5686,12 +5686,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
+name = "rpassword"
+version = "7.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa2c5d9304b618df61ff17f3d3485c6e1854a3d94902a49abbb8d43dfbe0464"
+dependencies = [
+ "libc",
+ "rtoolbox",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rsqlite-vfs"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rtoolbox"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a1efe12a1469752d0e6ff5ebec0b6ef4924cc5c4c71046b0ec730040535819d"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7562,6 +7583,7 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "parking_lot",
  "qrcode",
  "quircs",
  "sentry",
@@ -7817,6 +7839,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "vms-application"
 version = "0.1.7"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "hex",
  "parking_lot",
@@ -7825,6 +7848,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tracing",
+ "uuid",
  "vms-diagnostics",
  "vms-domain",
  "vms-media",
@@ -7859,6 +7883,26 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vms-domain",
+]
+
+[[package]]
+name = "vms-doctor"
+version = "0.1.7"
+dependencies = [
+ "chrono",
+ "hex",
+ "rand 0.8.8",
+ "rpassword",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tracing-subscriber",
+ "vms-domain",
+ "vms-media",
+ "vms-security",
+ "vms-simulator",
+ "vms-vendors",
 ]
 
 [[package]]
@@ -7922,18 +7966,21 @@ dependencies = [
 name = "vms-simulator"
 version = "0.1.7"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "gstreamer",
  "gstreamer-rtsp",
  "gstreamer-rtsp-server",
  "hex",
  "md-5",
+ "serde_json",
  "tempfile",
  "vms-application",
  "vms-domain",
  "vms-media",
  "vms-security",
  "vms-storage",
+ "vms-vendors",
 ]
 
 [[package]]

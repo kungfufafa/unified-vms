@@ -29,7 +29,7 @@ export type AuthResult = { user: User; permissions: Permissions };
 export type Health = { authenticated: boolean; needs_bootstrap: boolean; user: User | null; permissions?: Permissions; version?: string };
 export type Site = { id: string; name: string; timezone: string; latitude: number | null; longitude: number | null };
 export type Device = {
-  id: string; name: string; site_id: string; brand: Brand; host: string; mode: 'local' | 'serial';
+  id: string; name: string; site_id: string; brand: Brand; host: string; mode: 'local' | 'serial' | 'account';
   http_port?: number; rtsp_port?: number; https?: boolean;
   live_path?: string | null; sub_path?: string | null;
 };
@@ -57,7 +57,7 @@ export type Channel = {
 export type Certificate = { fingerprint?: string; trusted: boolean; reason?: string };
 export type CertificatePin = { host: string; port: number; fingerprint: string };
 export class ApiError extends Error {
-  constructor(public status: number, message: string, public certificate?: { expected?: string; presented: string }) {
+  constructor(public status: number, message: string, public certificate?: { expected?: string; presented: string }, public deviceProblem?: string) {
     super(message);
   }
 }
@@ -73,7 +73,7 @@ export async function request(path: string, options: RequestInit = {}, auth = tr
   if (!response.ok) {
     if (response.status === 401 && auth && !options.signal?.aborted) onExpired?.();
     const detail = await response.json().catch(() => null);
-    throw new ApiError(response.status, detail?.error || `Request failed (${response.status}).`, detail?.certificate);
+    throw new ApiError(response.status, detail?.error || `Request failed (${response.status}).`, detail?.certificate, detail?.device_problem?.kind);
   }
   return response;
 }

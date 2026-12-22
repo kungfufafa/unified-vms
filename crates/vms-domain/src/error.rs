@@ -1,4 +1,4 @@
-use crate::{Action, CapabilityKind, TimeRange, Vendor};
+use crate::{AccountProblem, Action, CapabilityKind, TimeRange, Vendor};
 use chrono::{DateTime, Utc};
 use thiserror::Error;
 
@@ -6,7 +6,8 @@ use thiserror::Error;
 ///
 /// Vendor adapters and the application classify failures into these; the desktop turns
 /// them into friendly text. Never carries credentials.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DeviceProblem {
     /// No answer from the device: timeout, no route or host down.
     Unreachable,
@@ -144,6 +145,9 @@ pub enum VmsError {
         problem: DeviceProblem,
         detail: String,
     },
+    /// A vendor account step failed. Carries no vendor text, account name or secret.
+    #[error("{}", .0.message())]
+    VendorAccount(AccountProblem),
 }
 
 pub type VmsResult<T> = Result<T, VmsError>;
@@ -184,6 +188,15 @@ impl VmsError {
             Self::SecretStore(_) => DeviceProblem::SecretStoreUnavailable,
             Self::Unauthenticated => DeviceProblem::NotSignedIn,
             Self::PermissionDenied { .. } => DeviceProblem::NotAllowed,
+            Self::VendorAccount(problem) => match problem {
+                AccountProblem::CredentialsRejected => {
+                    DeviceProblem::CredentialsRejected { tries_left: None }
+                }
+                AccountProblem::Locked => DeviceProblem::Locked { unlock_in_s: None },
+                AccountProblem::AccessRevoked => DeviceProblem::AccessDenied,
+                AccountProblem::Unreachable => DeviceProblem::Unreachable,
+                _ => DeviceProblem::Other,
+            },
             Self::UnsupportedCapability { .. }
             | Self::NotFound { .. }
             | Self::Validation(_)
@@ -279,6 +292,18 @@ mod tests {
             ),
             (VmsError::Cancelled, DeviceProblem::Other),
             (VmsError::Internal("bug".into()), DeviceProblem::Other),
+            (
+                VmsError::VendorAccount(AccountProblem::CredentialsRejected),
+                DeviceProblem::CredentialsRejected { tries_left: None },
+            ),
+            (
+                VmsError::VendorAccount(AccountProblem::AccessRevoked),
+                DeviceProblem::AccessDenied,
+            ),
+            (
+                VmsError::VendorAccount(AccountProblem::LinkExpired),
+                DeviceProblem::Other,
+            ),
         ];
         for (error, problem) in cases {
             assert_eq!(error.device_problem(), problem, "{error:?}");

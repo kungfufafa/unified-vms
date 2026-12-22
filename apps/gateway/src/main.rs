@@ -87,7 +87,9 @@ fn run() -> Result<(), StartupError> {
     };
     tracing::info!(name: "gateway.started", address = %server.server_addr(), scheme, "gateway listening");
     Gateway::new(
-        AppService::new(db, secrets.clone()).with_diagnostics(diagnostics),
+        AppService::new(db, secrets.clone())
+            .with_vendor_accounts()
+            .with_diagnostics(diagnostics),
         secure_cookies,
         &data_dir,
         secrets.as_ref(),

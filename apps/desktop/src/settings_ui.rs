@@ -310,6 +310,51 @@ impl Root {
                 )
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(heading("Add device"))
+                                .child(hint(
+                                    "Classic starts with the brand list, as before. Saved \
+                                     devices are the same either way",
+                                )),
+                        )
+                        .child(segmented().children(
+                            [(false, "Guided"), (true, "Classic")].into_iter().map(
+                                |(classic, lbl)| {
+                                    toggle(
+                                        ("set-add-wizard", classic as usize),
+                                        lbl,
+                                        crate::device_wizard::classic_wizard() == classic,
+                                    )
+                                    .h(px(26.))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if crate::device_wizard::set_classic_wizard(classic)
+                                                .is_err()
+                                            {
+                                                this.set_status(
+                                                    "Add device changed, could not persist",
+                                                    true,
+                                                );
+                                            }
+                                            cx.notify();
+                                        },
+                                    ))
+                                },
+                            ),
+                        )),
+                )
+                .child(
+                    div()
                         .pt(px(10.))
                         .border_t_1()
                         .border_color(hairline())

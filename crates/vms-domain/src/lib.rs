@@ -17,6 +17,7 @@ mod permission;
 mod ptz;
 mod talk;
 mod time;
+mod vendor_account;
 
 pub use alarm::*;
 pub use capability::*;
@@ -29,3 +30,4 @@ pub use permission::*;
 pub use ptz::*;
 pub use talk::*;
 pub use time::*;
+pub use vendor_account::*;

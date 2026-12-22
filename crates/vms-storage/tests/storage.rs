@@ -507,7 +507,7 @@ fn migration_v3_preserves_layouts_and_supports_16_cells() {
     }
 
     let mut db = Database::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 8);
+    assert_eq!(db.schema_version().unwrap(), 10);
     let kept = db.layout(&old_layout.id).unwrap();
     assert_eq!(kept.grid, GridSize::Four);
     assert_eq!(kept.slots()[0], Some(ch.id.clone()));
@@ -589,7 +589,7 @@ fn migration_v8_adds_alarms_without_changing_v7_site_coordinates() {
         conn.pragma_update(None, "user_version", 7).unwrap();
     }
     let db = Database::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 8);
+    assert_eq!(db.schema_version().unwrap(), 10);
     let site = db.site(&SiteId::from_raw("hq")).unwrap();
     assert_eq!((site.latitude, site.longitude), (Some(-6.2), Some(106.84)));
     let (_, dev, channels) = seed(&db);

@@ -21,6 +21,37 @@ use crate::text_input::TextInput;
 use crate::theme::*;
 use crate::tile::Tile;
 
+fn workstation_timezone() -> Option<String> {
+    fn read() -> Option<String> {
+        iana_time_zone::get_timezone()
+            .ok()
+            .and_then(|tz| vms_application::normalize_timezone(&tz))
+    }
+
+    #[cfg(windows)]
+    {
+        // WinRT's Calendar factory can outlive its initializing thread. Cache
+        // the site default so later windows never call through a stale factory.
+        static ZONE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        ZONE.get_or_init(read).clone()
+    }
+    #[cfg(not(windows))]
+    read()
+}
+
+#[cfg(all(windows, test))]
+mod tests {
+    use super::workstation_timezone;
+
+    #[test]
+    fn site_default_survives_the_first_window_thread() -> std::thread::Result<()> {
+        let first = std::thread::spawn(workstation_timezone).join()?;
+        let next = std::thread::spawn(workstation_timezone).join()?;
+        assert_eq!(first, next);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Login,
@@ -359,11 +390,7 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let zone = cx
                 .background_executor()
-                .spawn(async {
-                    iana_time_zone::get_timezone()
-                        .ok()
-                        .and_then(|tz| vms_application::normalize_timezone(&tz))
-                })
+                .spawn(async { workstation_timezone() })
                 .await;
             let _ = this.update(cx, |root, _| root.local_tz = zone);
         })

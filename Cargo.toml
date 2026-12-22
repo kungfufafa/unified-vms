@@ -14,6 +14,7 @@ members = [
     "crates/vms-diagnostics",
     "tools/vms-simulator",
     "tools/vms-bench",
+    "tools/vms-doctor",
 ]
 default-members = [
     "crates/vms-domain",

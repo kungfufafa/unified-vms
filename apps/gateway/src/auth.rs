@@ -56,6 +56,7 @@ impl LoginLimit {
 pub(crate) struct Sessions(RwLock<HashMap<String, Arc<SessionInfo>>>);
 
 pub(crate) struct SessionInfo {
+    pub(crate) connections: crate::api::connections::Drafts,
     pub(crate) app: Arc<AppService>,
     pub(crate) alarms: crate::alarms::Hub,
     pub(crate) setup: Mutex<Option<crate::parity::SetupTicket>>,
@@ -71,6 +72,7 @@ impl SessionInfo {
 
     fn revoke(&self) {
         self.revoked.store(true, Ordering::Release);
+        self.connections.clear();
         self.alarms.stop();
         self.app.logout();
         if let Some(mut setup) = self.setup.try_lock() {
@@ -87,6 +89,7 @@ impl Sessions {
         self.0.write().insert(
             token.clone(),
             Arc::new(SessionInfo {
+                connections: Default::default(),
                 app: Arc::new(app),
                 alarms: crate::alarms::Hub::default(),
                 setup: Mutex::default(),
@@ -126,6 +129,7 @@ impl Sessions {
 
     pub(crate) fn reap(&self) {
         self.0.write().retain(|_, session| {
+            session.connections.reap();
             if let Some(mut setup) = session.setup.try_lock()
                 && setup
                     .as_ref()

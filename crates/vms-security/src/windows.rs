@@ -158,8 +158,10 @@ impl SecretStore for WindowsCredentialStore {
     }
 
     fn clear_app_credentials(&self) -> VmsResult<()> {
-        self.delete_matching(&format!("{}*", CredentialRef::DEVICE_PREFIX))?;
-        self.delete_matching(&format!("{}*", CredentialRef::AUTH_PREFIX))
+        for prefix in CredentialRef::APP_PREFIXES {
+            self.delete_matching(&format!("{prefix}*"))?;
+        }
+        Ok(())
     }
 
     fn backend_name(&self) -> &'static str {

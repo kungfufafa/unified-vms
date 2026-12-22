@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { api, message, onSessionExpired, type Health } from './api';
+import { api, ApiError, message, onSessionExpired, type Health } from './api';
 import { Auth } from './Auth';
 import { Workspace } from './Workspace';
 import { initBrowserTelemetry, reportReactError, reportUncaughtReactError } from './telemetry';
@@ -24,11 +24,26 @@ function App() {
     setNotice('Your session expired. Please sign in again.');
   }), []);
   useEffect(() => {
-    const controller = new AbortController();
-    api<Health>('/health', { signal: controller.signal }).then(setHealth).catch(err => {
-      if (!controller.signal.aborted) setNotice(message(err));
-    });
-    return () => controller.abort();
+    // Asked again until the gateway answers: a phone may open the app before its network is
+    // up, and an installed app has no reload button.
+    let stopped = false, timer = 0, attempt = new AbortController();
+    const connect = () => {
+      attempt = new AbortController();
+      timer = window.setTimeout(() => attempt.abort(), 10_000);
+      api<Health>('/health', { signal: attempt.signal }).then(found => {
+        clearTimeout(timer);
+        if (stopped) return;
+        setHealth(found);
+        setNotice('');
+      }, err => {
+        clearTimeout(timer);
+        if (stopped) return;
+        setNotice(`${err instanceof ApiError ? message(err) : 'The gateway doesn’t answer.'} Trying again…`);
+        timer = window.setTimeout(connect, 3_000);
+      });
+    };
+    connect();
+    return () => { stopped = true; clearTimeout(timer); attempt.abort(); };
   }, []);
   const toggleTheme = () => setTheme(previous => previous === 'dark' ? 'light' : 'dark');
   async function signOut() {

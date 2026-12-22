@@ -38,7 +38,7 @@ export function Auth({ health, notice, signedIn, theme, toggleTheme }: {
       <section className="login">
         <div className="login-content">
           <header className="login-heading"><p className="eyebrow accent">{setup ? 'FIRST RUN · WORKSTATION CLAIM' : 'SHIFT HANDOFF · LOCAL OPERATOR'}</p><h1>{!health ? 'Connecting to gateway' : setup ? 'Set up your control room' : 'Sign in'}</h1><p className="muted">{setup ? 'Create the local IT / System owner account for this workstation.' : 'Enter your local username and password to unlock workspace controls.'}</p></header>
-          {notice && <div className="notice" role="alert"><Icon name="triangle-alert" /><div><strong>Session ended</strong><p>{notice}</p></div></div>}
+          {health && notice && <div className="notice" role="alert"><Icon name="triangle-alert" /><div><strong>Session ended</strong><p>{notice}</p></div></div>}
           {health && <form className="login-form" onSubmit={submit}>
             <fieldset disabled={busy}>
               <label>Username<input name="username" placeholder="username" autoComplete="username" autoFocus required /></label>

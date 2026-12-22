@@ -16,6 +16,7 @@
 
 mod attempt;
 mod breaker;
+mod camera;
 mod fmp4;
 mod guard;
 mod mic;
@@ -27,6 +28,7 @@ pub use attempt::{Denied, Refused, RtspAttempt};
 pub use breaker::{
     clear_rejections, has_worked, is_rejected, note_acceptance, note_proven, note_rejection,
 };
+pub use camera::LabelCamera;
 pub use fmp4::{Fmp4Config, Fmp4Fragment, Fmp4Init, Fmp4Session, Fmp4Stats, FragmentWait};
 pub use guard::{AuthRefusal, RtspGuard};
 pub use mic::MicCapture;

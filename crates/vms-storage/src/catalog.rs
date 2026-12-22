@@ -117,6 +117,19 @@ impl Database {
 
     /// Fails if devices still belong to the site (RESTRICT) so cameras are never orphaned.
     pub fn delete_site(&self, id: &SiteId) -> VmsResult<()> {
+        let has_accounts: bool = self
+            .conn()
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM vendor_accounts WHERE site_id = ?1)",
+                [id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if has_accounts {
+            return Err(VmsError::Validation(
+                "unlink the site's vendor accounts before deleting it".into(),
+            ));
+        }
         self.conn()
             .execute("DELETE FROM sites WHERE id = ?1", [id.as_str()])
             .map_err(|e| restrict_err(e, "remove the site's devices before deleting it"))?;

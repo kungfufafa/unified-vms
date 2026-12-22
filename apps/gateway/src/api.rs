@@ -11,12 +11,24 @@ use vms_vendors::ProbeResult;
 
 use crate::{Gateway, auth, web};
 
-pub(crate) struct ApiError(u16, String, Option<Value>);
+pub(crate) mod connections;
+
+pub(crate) struct ApiError {
+    status: u16,
+    detail: String,
+    certificate: Option<Value>,
+    device_problem: Option<DeviceProblem>,
+}
 pub(crate) type Result<T> = std::result::Result<T, ApiError>;
 
 impl ApiError {
     pub(crate) fn new(status: u16, message: impl Into<String>) -> Self {
-        Self(status, message.into(), None)
+        Self {
+            status,
+            detail: message.into(),
+            certificate: None,
+            device_problem: None,
+        }
     }
 
     pub(crate) fn invalid(message: &'static str) -> Self {
@@ -24,11 +36,14 @@ impl ApiError {
     }
 
     pub(crate) fn response(self) -> ResponseBox {
-        let mut body = json!({ "error": self.1 });
-        if let Some(certificate) = self.2 {
+        let mut body = json!({ "error": self.detail });
+        if let Some(certificate) = self.certificate {
             body["certificate"] = certificate;
         }
-        json_response(self.0, body)
+        if let Some(problem) = self.device_problem {
+            body["device_problem"] = json!(problem);
+        }
+        json_response(self.status, body)
     }
 }
 
@@ -36,6 +51,21 @@ impl From<VmsError> for ApiError {
     fn from(error: VmsError) -> Self {
         let status = match &error {
             VmsError::Unauthenticated => 401,
+            VmsError::Cancelled => 409,
+            VmsError::VendorAccount(problem) => match problem {
+                AccountProblem::LinkExpired => 410,
+                AccountProblem::Locked => 429,
+                AccountProblem::NotAvailable
+                | AccountProblem::SignInRequired
+                | AccountProblem::VerifyInApp
+                | AccountProblem::DeviceLimit
+                | AccountProblem::AccessRevoked => 409,
+                AccountProblem::CredentialsRejected
+                | AccountProblem::CodeRejected
+                | AccountProblem::WrongRegion => 422,
+                AccountProblem::Unreachable => 503,
+                AccountProblem::UnexpectedResponse => 502,
+            },
             VmsError::PermissionDenied { .. } => 403,
             VmsError::NotFound { .. } | VmsError::RecordingGap { .. } => 404,
             VmsError::Device {
@@ -54,6 +84,11 @@ impl From<VmsError> for ApiError {
         } else {
             vms_security::redact_text(&error.to_string())
         };
+        let device_problem = matches!(
+            &error,
+            VmsError::Device { .. } | VmsError::AuthenticationFailed
+        )
+        .then(|| error.device_problem());
         let certificate = match error {
             VmsError::CertificateUntrusted { fingerprint } => {
                 Some(json!({ "presented": fingerprint }))
@@ -64,7 +99,12 @@ impl From<VmsError> for ApiError {
             } => Some(json!({ "expected": expected, "presented": presented })),
             _ => None,
         };
-        Self(status, detail, certificate)
+        Self {
+            status,
+            detail,
+            certificate,
+            device_problem,
+        }
     }
 }
 
@@ -244,6 +284,9 @@ impl Gateway {
             .get(request)
             .ok_or(VmsError::Unauthenticated)?;
         let app = &session.app;
+        if path.starts_with("/api/connections/") {
+            return connections::route(&self.streams, &session, request, &method, path);
+        }
         if let Some(response) = crate::parity::route(&session, request, &method, path, query) {
             return response;
         }
@@ -464,10 +507,13 @@ impl Gateway {
                         .map(|(main, sub)| (main.as_str(), sub.as_deref())),
                 )?;
                 if path == "/api/devices/test" {
+                    vms_vendors::discard_p2p_draft(&device);
                     return Ok(json_response(200, probe_view(&probe)));
                 }
                 let channels =
-                    app.add_device(new_site.as_ref(), &mut device, credential.as_ref(), &probe)?;
+                    app.add_device(new_site.as_ref(), &mut device, credential.as_ref(), &probe);
+                vms_vendors::discard_p2p_draft(&device);
+                let channels = channels?;
                 device.credential_ref = None;
                 Ok(json_response(
                     201,
@@ -846,7 +892,9 @@ fn catalog(app: &vms_application::AppService) -> Result<ResponseBox> {
     let user = app.current_user().ok_or(VmsError::Unauthenticated)?;
     Ok(json_response(
         200,
-        json!({ "user": user, "sites": sites, "devices": devices, "actions": actions }),
+        json!({ "user": user, "sites": sites, "devices": devices, "actions": actions,
+            "easy_connect": app.can(Action::ManageDevice),
+            "p2p_available": app.can(Action::ManageDevice) && vms_vendors::p2p_available() }),
     ))
 }
 
@@ -1095,7 +1143,11 @@ impl DeviceInput {
 
 fn default_username(vendor: Vendor) -> &'static str {
     match vendor {
-        Vendor::Ezviz | Vendor::DahuaEasy4ip | Vendor::Imou => "admin",
+        Vendor::Ezviz
+        | Vendor::EzvizAccount
+        | Vendor::HikConnectAccount
+        | Vendor::DahuaEasy4ip
+        | Vendor::Imou => "admin",
         Vendor::HikConnect => "isgp-team.hikcentralconnect.com",
         Vendor::EzvizCloud => "isgpopen.ezvizlife.com",
         _ => "",
@@ -1105,8 +1157,8 @@ fn default_username(vendor: Vendor) -> &'static str {
 fn brand(vendor: Vendor) -> Vendor {
     match vendor {
         Vendor::DahuaEasy4ip => Vendor::Dahua,
-        Vendor::HikConnect => Vendor::Hikvision,
-        Vendor::EzvizCloud => Vendor::Ezviz,
+        Vendor::HikConnect | Vendor::HikConnectAccount => Vendor::Hikvision,
+        Vendor::EzvizCloud | Vendor::EzvizAccount => Vendor::Ezviz,
         other => other,
     }
 }
@@ -1117,7 +1169,12 @@ fn can_search_recordings(status: CapabilityStatus, vendor: Vendor) -> bool {
         CapabilityStatus::Unsupported | CapabilityStatus::RequiresIntegration => false,
         CapabilityStatus::Unknown => !matches!(
             vendor,
-            Vendor::Ezviz | Vendor::GenericRtsp | Vendor::EzvizCloud | Vendor::HikConnect
+            Vendor::Ezviz
+                | Vendor::GenericRtsp
+                | Vendor::EzvizCloud
+                | Vendor::HikConnect
+                | Vendor::EzvizAccount
+                | Vendor::HikConnectAccount
         ),
     }
 }
@@ -1126,7 +1183,13 @@ fn device_view(device: &Device, channels: &[Channel]) -> Value {
     let mut view = json!({
         "id": device.id, "site_id": device.site_id, "name": device.name,
         "brand": brand(device.vendor), "vendor": device.vendor, "kind": device.kind,
-        "mode": if device.vendor.uses_serial() { "serial" } else { "local" },
+        "mode": if device.vendor.uses_account() {
+            "account"
+        } else if device.vendor.uses_serial() {
+            "serial"
+        } else {
+            "local"
+        },
         "host": device.host, "http_port": device.http_port, "rtsp_port": device.rtsp_port,
         "https": device.https, "model": device.model,
     });
@@ -1150,6 +1213,7 @@ fn probe_view(probe: &ProbeResult) -> Value {
         "firmware": probe.firmware, "serial": probe.serial, "device_time": probe.device_time, "probed_at": probe.probed_at,
         "capabilities": probe.capabilities.records(), "warnings": probe.warnings,
         "rtsp": format!("{:?}", probe.rtsp),
+        "management_refused": probe.management_refused,
     })
 }
 

@@ -5,7 +5,10 @@
 
 use std::thread::JoinHandle;
 
+pub mod account_service;
 pub mod isapi;
+mod stream_factory;
+pub mod vtm;
 
 use gstreamer as gst;
 use gstreamer::glib;
@@ -114,7 +117,7 @@ impl SimServer {
         // A shared factory serves every client the same running stream (live view); an
         // unshared one starts a stream per client (a replay).
         let factory = |launch: String, shared: bool| {
-            let factory = rtsp::RTSPMediaFactory::new();
+            let factory = stream_factory::StreamFactory::default();
             factory.set_launch(&launch);
             factory.set_shared(shared);
             if cfg.credentials.is_some() {
@@ -135,6 +138,11 @@ impl SimServer {
             ] {
                 let (w, h) = (w.max(160), h.max(90));
                 let live = factory(launch(pattern, w, h, cfg.fps, None), true);
+                // GStreamer resolves the mount before the query string. The CGI
+                // fixture exposes only camera 1 and uses one feed for both qualities.
+                if ch == 1 && !sub {
+                    mounts.add_factory("/cam/realmonitor", live.clone());
+                }
                 for p in mount_paths(ch, sub) {
                     mounts.add_factory(&p, live.clone());
                 }

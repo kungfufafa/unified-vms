@@ -433,6 +433,7 @@ impl VendorAdapter for HikvisionAdapter {
         result.device_time = device_time;
         result.warnings = warnings;
         result.rtsp = live.status;
+        result.management_refused = !rtsp_allowed;
         result.verified_stream = live.proven;
         Ok(result)
     }
@@ -931,6 +932,7 @@ mod tests {
         let r = probe(&http, rtsp.port, PASSWORD).unwrap();
         assert_eq!(r.warnings, [LIMITED_ACCOUNT]);
         assert_eq!(r.rtsp, RtspStatus::NotChecked);
+        assert!(r.management_refused);
         assert_eq!(r.channels, [ProbedChannel::new(1, "Camera 01")]);
         // deviceInfo and the channel list, nothing after the rejection.
         assert_eq!(http.credentialed(), 2);

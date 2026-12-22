@@ -104,7 +104,7 @@ impl Dialog {
             | Dialog::Location(_)
             | Dialog::Update
             | Dialog::Shortcuts => false,
-            Dialog::Device(w) => w.saving.is_some() || w.photo_scan.is_some(),
+            Dialog::Device(w) => w.busy(),
             Dialog::RemoveDevice(d) => d.removing.is_some(),
             Dialog::Setup(s) => s.busy(),
             Dialog::ResetWorkstation(d) => d.resetting.is_some(),
@@ -114,7 +114,12 @@ impl Dialog {
     /// Clears the password, code and passphrase fields, before the dialog goes away.
     pub fn forget_secrets(&self, cx: &mut App) {
         match self {
-            Dialog::Device(w) => w.pass.update(cx, |t, cx| t.set_text("", cx)),
+            Dialog::Device(w) => {
+                w.pass.update(cx, |t, cx| t.set_text("", cx));
+                if let Some(flow) = w.guided.as_ref().and_then(|g| g.accounts.as_ref()) {
+                    flow.forget_secrets(cx);
+                }
+            }
             Dialog::Setup(s) => s.forget_secrets(cx),
             Dialog::ResetWorkstation(d) => d.confirm.update(cx, |t, cx| t.set_text("", cx)),
             Dialog::EditSite(_)
@@ -419,6 +424,9 @@ impl Root {
     /// Closes the dialog (dropping it and its inputs) and restores the focus saved when
     /// it opened.
     pub fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A guided Add device lets go of its picture check and an unsaved passed test.
+        self.release_review();
+        self.release_accounts(cx);
         let Some(dialog) = self.dialog.take() else {
             return;
         };

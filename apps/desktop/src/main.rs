@@ -5,11 +5,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod account_panel;
 mod alarm_history;
 mod alarms;
 mod assets;
 mod audit_ui;
 mod backend;
+mod connect_rules;
 mod device_rules;
 mod device_tools;
 mod device_wizard;
@@ -241,6 +243,7 @@ fn main() {
             }
             Arc::new(
                 AppService::new(db, vms_security::platform_store(&dir))
+                    .with_vendor_accounts()
                     .with_diagnostics(diagnostics),
             )
             .into()

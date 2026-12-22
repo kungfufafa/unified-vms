@@ -12,10 +12,12 @@ use tiny_http::{Response, ResponseBox};
 use vms_application::AppService;
 use vms_domain::{
     Action, Channel, ChannelId, FailureKind, SessionState, StreamQuality, TimeRange, VmsError,
+    VmsResult,
 };
 use vms_media::{
     Fmp4Config, Fmp4Session, FragmentWait, Frame, LiveConfig, LiveSession, MediaSource,
 };
+use vms_vendors::StreamDescriptor;
 
 use crate::api::{ApiError, content, with_header};
 use crate::auth::SessionInfo;
@@ -55,7 +57,35 @@ pub(crate) struct Pool {
     disconnect_poll: Mutex<Option<Instant>>,
 }
 
+/// Why a camera's video could not be asked for at the last try, for viewers who only see an
+/// empty tile.
+#[derive(Default)]
+struct Refusal(Mutex<Option<String>>);
+
+impl Refusal {
+    fn live_stream(
+        &self,
+        app: &AppService,
+        id: &ChannelId,
+        quality: StreamQuality,
+    ) -> VmsResult<StreamDescriptor> {
+        let result = app.live_stream(id, quality);
+        match &result {
+            Ok(_) => *self.0.lock() = None,
+            Err(
+                e @ (VmsError::Device { .. }
+                | VmsError::AuthenticationFailed
+                | VmsError::VendorAccount(_)),
+            ) => *self.0.lock() = Some(vms_security::redact_text(&e.to_string())),
+            // Says something about the viewer or the gateway, not about the camera.
+            Err(_) => {}
+        }
+        result
+    }
+}
+
 pub(super) struct Fmp4Slot {
+    refusal: Refusal,
     stream: Mutex<Option<Arc<Fmp4Stream>>>,
     touched: Mutex<Instant>,
     evicted: AtomicBool,
@@ -71,6 +101,7 @@ struct Fmp4Stream {
 }
 
 pub(super) struct Slot {
+    refusal: Refusal,
     stream: Mutex<Option<Arc<Stream>>>,
     touched: Mutex<Instant>,
     evicted: AtomicBool,
@@ -111,6 +142,7 @@ impl Pool {
             slot.evict();
         }
         let slot = Arc::new(Slot {
+            refusal: Refusal::default(),
             stream: Mutex::new(None),
             touched: Mutex::new(now),
             evicted: AtomicBool::new(false),
@@ -142,6 +174,7 @@ impl Pool {
             slot.evict();
         }
         let slot = Arc::new(Fmp4Slot {
+            refusal: Refusal::default(),
             stream: Mutex::new(None),
             touched: Mutex::new(now),
             evicted: AtomicBool::new(false),
@@ -191,31 +224,34 @@ impl Slot {
         {
             return Ok(stream.clone());
         }
-        let (descriptor, requested_uri, using_main) = match app.live_stream(&key.0, key.1) {
-            Ok(requested) => {
-                let requested_uri = Some(requested.uri.clone());
-                if key.1 == StreamQuality::Sub
-                    && current.is_some_and(|stream| {
-                        (stream.requested_uri == requested_uri
-                            || (stream.uri.starts_with("https://")
-                                && requested.uri.starts_with("https://")))
-                            && (stream.using_main || stream.sub_missing())
-                    })
-                {
-                    (
-                        app.live_stream(&key.0, StreamQuality::Main)?,
-                        requested_uri,
-                        true,
-                    )
-                } else {
-                    (requested, requested_uri, key.1 == StreamQuality::Main)
+        let (descriptor, requested_uri, using_main) =
+            match self.refusal.live_stream(app, &key.0, key.1) {
+                Ok(requested) => {
+                    let requested_uri = Some(requested.uri.clone());
+                    if key.1 == StreamQuality::Sub
+                        && current.is_some_and(|stream| {
+                            (stream.requested_uri == requested_uri
+                                || (stream.uri.starts_with("https://")
+                                    && requested.uri.starts_with("https://")))
+                                && (stream.using_main || stream.sub_missing())
+                        })
+                    {
+                        (
+                            self.refusal.live_stream(app, &key.0, StreamQuality::Main)?,
+                            requested_uri,
+                            true,
+                        )
+                    } else {
+                        (requested, requested_uri, key.1 == StreamQuality::Main)
+                    }
                 }
-            }
-            Err(VmsError::Validation(_)) if key.1 == StreamQuality::Sub => {
-                (app.live_stream(&key.0, StreamQuality::Main)?, None, true)
-            }
-            Err(error) => return Err(error.into()),
-        };
+                Err(VmsError::Validation(_)) if key.1 == StreamQuality::Sub => (
+                    self.refusal.live_stream(app, &key.0, StreamQuality::Main)?,
+                    None,
+                    true,
+                ),
+                Err(error) => return Err(error.into()),
+            };
         if let Some(stream) = current
             && stream.uri == descriptor.uri
             && stream.requested_uri == requested_uri
@@ -348,7 +384,21 @@ impl Pool {
 
     /// The stream status of `id`: the H.264/fMP4 session when one is open, else MJPEG. With
     /// `mjpeg_only`, always the MJPEG session, for a viewer showing the MJPEG fallback.
+    /// `problem` says why the camera has no video to open, when the last try told.
     pub(crate) fn status(&self, id: &ChannelId, quality: StreamQuality, mjpeg_only: bool) -> Value {
+        let mut status = self.session_status(id, quality, mjpeg_only);
+        let key = (id.clone(), quality);
+        let refused = |refusal: &Refusal| refusal.0.lock().clone();
+        let mjpeg = self.entries.lock().get(&key).cloned();
+        let fmp4 = self.fmp4_entries.lock().get(&key).cloned();
+        status["problem"] = json!(match (mjpeg_only, fmp4) {
+            (false, Some(slot)) => refused(&slot.refusal),
+            _ => mjpeg.and_then(|slot| refused(&slot.refusal)),
+        });
+        status
+    }
+
+    fn session_status(&self, id: &ChannelId, quality: StreamQuality, mjpeg_only: bool) -> Value {
         let fmp4_slot = if mjpeg_only {
             None
         } else {
@@ -647,7 +697,7 @@ impl Pool {
         .boxed())
     }
 
-    fn claim_playback(&self, preview: bool) -> Result<Viewer> {
+    pub(crate) fn claim_playback(&self, preview: bool) -> Result<Viewer> {
         if preview {
             Viewer::claim(&self.preview_viewers, MAX_PREVIEW_VIEWERS)
         } else {
@@ -696,29 +746,32 @@ impl Fmp4Slot {
                     .as_ref()
                     .is_some_and(|s| s.state().is_terminal())
         };
-        let (descriptor, requested_uri, using_main) = match app.live_stream(&key.0, key.1) {
-            Ok(requested) => {
-                let requested_uri = Some(requested.uri.clone());
-                if key.1 == StreamQuality::Sub
-                    && current.is_some_and(|stream| {
-                        stream.requested_uri == requested_uri
-                            && (stream.using_main || stream.sub_missing())
-                    })
-                {
-                    (
-                        app.live_stream(&key.0, StreamQuality::Main)?,
-                        requested_uri,
-                        true,
-                    )
-                } else {
-                    (requested, requested_uri, key.1 == StreamQuality::Main)
+        let (descriptor, requested_uri, using_main) =
+            match self.refusal.live_stream(app, &key.0, key.1) {
+                Ok(requested) => {
+                    let requested_uri = Some(requested.uri.clone());
+                    if key.1 == StreamQuality::Sub
+                        && current.is_some_and(|stream| {
+                            stream.requested_uri == requested_uri
+                                && (stream.using_main || stream.sub_missing())
+                        })
+                    {
+                        (
+                            self.refusal.live_stream(app, &key.0, StreamQuality::Main)?,
+                            requested_uri,
+                            true,
+                        )
+                    } else {
+                        (requested, requested_uri, key.1 == StreamQuality::Main)
+                    }
                 }
-            }
-            Err(VmsError::Validation(_)) if key.1 == StreamQuality::Sub => {
-                (app.live_stream(&key.0, StreamQuality::Main)?, None, true)
-            }
-            Err(error) => return Err(error.into()),
-        };
+                Err(VmsError::Validation(_)) if key.1 == StreamQuality::Sub => (
+                    self.refusal.live_stream(app, &key.0, StreamQuality::Main)?,
+                    None,
+                    true,
+                ),
+                Err(error) => return Err(error.into()),
+            };
         if descriptor.uri.starts_with("https://") {
             return Err(unsupported_fmp4());
         }
@@ -1026,7 +1079,7 @@ impl Drop for Stream {
     }
 }
 
-struct Viewer(Arc<AtomicUsize>);
+pub(crate) struct Viewer(Arc<AtomicUsize>);
 
 impl Viewer {
     fn claim(viewers: &Arc<AtomicUsize>, limit: usize) -> Result<Self> {
@@ -1163,7 +1216,7 @@ impl Read for Playback {
     }
 }
 
-fn encode(frame: &Frame) -> Option<Vec<u8>> {
+pub(crate) fn encode(frame: &Frame) -> Option<Vec<u8>> {
     let pixels = (frame.width as usize).checked_mul(frame.height as usize)?;
     if pixels == 0 || frame.data.len() != pixels.checked_mul(4)? {
         return None;

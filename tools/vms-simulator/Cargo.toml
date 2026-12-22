@@ -10,9 +10,11 @@ publish.workspace = true
 gstreamer.workspace = true
 gstreamer-rtsp.workspace = true
 gstreamer-rtsp-server.workspace = true
+base64 = "0.22"
 chrono.workspace = true
 md-5.workspace = true
 hex.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 vms-domain.workspace = true
@@ -20,6 +22,7 @@ vms-media.workspace = true
 vms-security.workspace = true
 vms-application.workspace = true
 vms-storage.workspace = true
+vms-vendors.workspace = true
 tempfile.workspace = true
 
 [lints]
