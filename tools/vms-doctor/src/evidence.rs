@@ -16,7 +16,7 @@ use vms_domain::{
 use vms_vendors::{InstallationId, P2pRoute, P2pStage};
 
 use crate::cases::{CASES, Case, CaseRef, Run};
-use crate::scrub::{SafeText, scrub};
+use crate::scrub::{SafeText, is_clean, scrub};
 
 pub const SCHEMA: u32 = 1;
 pub const SUMMARY: &str = "summary.md";
@@ -548,10 +548,13 @@ impl Folder {
     /// folder. Refuses when a record fails to read back, `summary.md` holds text the
     /// filter would change, or the folder holds any other file.
     pub fn export(&self) -> Result<(Bundle, PathBuf), ExportError> {
+        let records = self.records()?;
+        // Seven to twelve hex digits often read like a serial number.
+        let commits: Vec<&str> = records.iter().map(|r| r.commit.as_str()).collect();
         for (name, path) in self.files()? {
             if name == SUMMARY {
                 let text = fs::read_to_string(&path)?;
-                if let Some(line) = text.lines().find(|l| scrub(l, &[]) != *l) {
+                if let Some(line) = text.lines().find(|l| !is_clean(l, &commits)) {
                     return Err(ExportError::Refused {
                         file: name,
                         reason: format!(
@@ -567,7 +570,6 @@ impl Folder {
                 });
             }
         }
-        let records = self.records()?;
         let exported_at = Utc::now();
         let bundle = Bundle {
             schema: SCHEMA,

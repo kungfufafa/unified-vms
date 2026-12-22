@@ -32,6 +32,19 @@ pub fn scrub(text: &str, known: &[&str]) -> String {
     for value in known.iter().map(|v| v.trim()).filter(|v| v.len() >= 3) {
         line = replace_word(&line, value, "[removed]");
     }
+    clean(&line)
+}
+
+/// Whether a line written earlier holds nothing [`scrub`] would hide, whatever its length.
+/// The values in `allowed` were checked elsewhere and are passed over as whole words.
+pub fn is_clean(line: &str, allowed: &[&str]) -> bool {
+    let rest = allowed.iter().fold(line.to_string(), |rest, value| {
+        replace_word(&rest, value, "-")
+    });
+    clean(&rest) == rest
+}
+
+fn clean(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     for chunk in line.split_inclusive(char::is_whitespace) {
         let body = chunk.trim_end_matches(char::is_whitespace);

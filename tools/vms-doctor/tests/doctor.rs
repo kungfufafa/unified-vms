@@ -11,9 +11,11 @@ use std::time::Duration;
 
 use vms_doctor::cases::find;
 use vms_doctor::evidence::{
-    Answer, Client, ExportError, Folder, Record, Status, Step, Verdict, VideoPath, is_done, status,
+    Answer, Client, Commit, ExportError, Folder, Record, Status, Step, Verdict, VideoPath, is_done,
+    status,
 };
 use vms_doctor::profile;
+use vms_doctor::scrub::SafeText;
 use vms_doctor::ui::Ui;
 use vms_doctor::{
     SIM_ACCOUNT, SIM_LABEL_CODE, SIM_PASSWORD, SIM_USER, Simulated, run_case, sim_account,
@@ -601,6 +603,37 @@ fn export_checks_every_file_and_leaves_the_salt_behind() {
     std::fs::write(dir.path().join("label.jpg"), b"photo").unwrap();
     assert_eq!(refused(&folder), "label.jpg");
     std::fs::remove_file(dir.path().join("label.jpg")).unwrap();
+    folder.export().unwrap();
+}
+
+/// The commit is checked as a commit when its record is read. Its digits must not pass for
+/// a serial number afterwards.
+#[test]
+fn a_build_whose_commit_looks_like_a_number_can_still_be_exported() {
+    for commit in ["a194297", "1942970-dirty", "5e02b4d45123"] {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::new(dir.path());
+        let mut record = account_run(&folder, "1", "p", true);
+        record.commit = Commit::parse(commit).unwrap();
+        folder.save(&record).unwrap();
+
+        let (bundle, _) = folder.export().unwrap();
+        assert!(bundle.summary.contains(commit));
+
+        let summary = dir.path().join("summary.md");
+        let clean = std::fs::read_to_string(&summary).unwrap();
+        std::fs::write(&summary, format!("{clean}\n{commit} serial 1942971\n")).unwrap();
+        assert!(folder.export().is_err(), "{commit}");
+    }
+}
+
+#[test]
+fn a_run_with_a_long_note_can_still_be_exported() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = Folder::new(dir.path());
+    let mut record = account_run(&folder, "1", "p", true);
+    record.note = Some(SafeText::new(&"the picture froze ".repeat(40)));
+    folder.save(&record).unwrap();
     folder.export().unwrap();
 }
 
