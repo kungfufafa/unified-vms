@@ -2146,21 +2146,21 @@ impl Root {
         if w.saving != Some(generation) {
             return;
         }
-        // Cameras whose live video check failed don't start on their own.
-        let (place, warnings, tried) = match &w.test {
-            TestState::Passed(tested) => (
-                w.show_on_grid && !live_check_failed(tested.probe.rtsp),
-                tested.probe.warnings.clone(),
-                tested.draft.clone(),
-            ),
-            _ => (false, Vec::new(), w.base.clone()),
-        };
         // Guided: only the channel whose picture showed opens.
         let opens: Option<Option<u32>> = w.guided.as_deref().filter(|g| g.guides()).map(|g| {
             matches!(g.picture.state, guided::PictureState::Shown(_))
                 .then_some(g.picture.channel)
                 .flatten()
         });
+        // Without that picture, cameras whose live video check failed don't start on their own.
+        let (place, warnings, tried) = match &w.test {
+            TestState::Passed(tested) => (
+                w.show_on_grid && (opens.is_some() || !live_check_failed(tested.probe.rtsp)),
+                tested.probe.warnings.clone(),
+                tested.draft.clone(),
+            ),
+            _ => (false, Vec::new(), w.base.clone()),
+        };
         let import = result.as_ref().ok().and_then(|_| w.import.take());
         match result {
             Ok((device, channels)) => {

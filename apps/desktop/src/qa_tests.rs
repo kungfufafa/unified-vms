@@ -7,6 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,6 +24,7 @@ use vms_security::{DeviceCredential, MemorySecretStore, SecretStore};
 use vms_simulator::isapi::{IsapiConfig, IsapiServer};
 use vms_simulator::{SimConfig, SimServer};
 use vms_storage::{AuditOutcome, Database, NewAuditEvent};
+use vms_vendors::RtspStatus;
 
 use crate::alarms::AlarmRow;
 use crate::audit_ui::ChainStatus;
@@ -1843,15 +1845,44 @@ async fn qa_changing_the_connection_target_requires_a_fresh_password(cx: &mut Te
 
 #[gpui::test]
 async fn qa_guided_review_checks_one_picture_then_opens_only_that_camera(cx: &mut TestAppContext) {
-    guided_recorder_review(cx, None);
+    guided_recorder_review(cx, None, false);
 }
 
 #[gpui::test]
 async fn qa_account_video_uses_the_chosen_recorder_channel(cx: &mut TestAppContext) {
-    guided_recorder_review(cx, Some(2));
+    guided_recorder_review(cx, Some(2), false);
 }
 
-fn guided_recorder_review(cx: &mut TestAppContext, requested: Option<u32>) {
+/// The picture on screen proves live video, whatever the test before it found.
+#[gpui::test]
+async fn qa_a_picture_after_an_unanswered_video_check_opens_the_camera(cx: &mut TestAppContext) {
+    guided_recorder_review(cx, None, true);
+}
+
+/// A video port in front of `to` that never answers its first caller.
+fn slow_to_wake(to: u16) -> u16 {
+    let front = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = front.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut callers = front.incoming().flatten();
+        let _unanswered = callers.next();
+        for caller in callers {
+            let device = TcpStream::connect(("127.0.0.1", to)).unwrap();
+            for (mut from, mut into) in [
+                (caller.try_clone().unwrap(), device.try_clone().unwrap()),
+                (device, caller),
+            ] {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut into);
+                    let _ = into.shutdown(Shutdown::Both);
+                });
+            }
+        }
+    });
+    port
+}
+
+fn guided_recorder_review(cx: &mut TestAppContext, requested: Option<u32>, slow_video: bool) {
     let (_guard, _data_dir) = TestDataGuard::new();
     init_app_context(cx);
     let rtsp = SimServer::start(&SimConfig {
@@ -1871,6 +1902,11 @@ fn guided_recorder_review(cx: &mut TestAppContext, requested: Option<u32>) {
         password: "Sim-pass-123".into(),
     })
     .unwrap();
+    let rtsp_port = if slow_video {
+        slow_to_wake(rtsp.port)
+    } else {
+        rtsp.port
+    };
     let win_size = size(px(1440.), px(900.));
     let (app, _site, view, vcx) = signed_in(cx, win_size);
 
@@ -1894,7 +1930,7 @@ fn guided_recorder_review(cx: &mut TestAppContext, requested: Option<u32>) {
         w.http_port
             .update(cx, |t, cx| t.set_text(isapi.port.to_string(), cx));
         w.rtsp_port
-            .update(cx, |t, cx| t.set_text(rtsp.port.to_string(), cx));
+            .update(cx, |t, cx| t.set_text(rtsp_port.to_string(), cx));
         root.confirm_device_wizard(window, cx);
     });
     redraw(vcx);
@@ -1920,6 +1956,12 @@ fn guided_recorder_review(cx: &mut TestAppContext, requested: Option<u32>) {
             panic!("expected the Add device wizard");
         };
         assert_eq!(w.step, Step::Review);
+        let TestState::Passed(tested) = &w.test else {
+            panic!("expected a passed test");
+        };
+        if slow_video {
+            assert_eq!(tested.probe.rtsp, RtspStatus::Unreachable);
+        }
         let g = w.guided.as_deref().unwrap();
         assert_eq!(g.picture.channel, Some(expected));
         match &g.picture.state {

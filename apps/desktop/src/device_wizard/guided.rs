@@ -2470,12 +2470,12 @@ impl Root {
                 )
             })
             .when(!channels.is_empty(), |d| {
-                let closed = if forced_off {
-                    Some("Live video didn't pass the check, so no camera opens on its own")
-                } else if !shown {
-                    Some("A camera opens on its own only once its picture showed")
-                } else {
+                let closed = if shown {
                     None
+                } else if forced_off {
+                    Some("Live video didn't pass the check, so no camera opens on its own")
+                } else {
+                    Some("A camera opens on its own only once its picture showed")
                 };
                 d.child(if let Some(why) = closed {
                     div()
