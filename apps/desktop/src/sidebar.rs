@@ -754,12 +754,11 @@ impl Root {
                                 crate::assets::ICON_SEARCH,
                                 "Scan local network",
                             )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.open_add_device(None, window, cx);
-                                    this.find_devices(cx);
-                                },
-                            )),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_find_devices(window, cx)
+                                }),
+                            ),
                         )
                         .child(
                             icon_label_button(

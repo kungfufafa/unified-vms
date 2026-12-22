@@ -13,6 +13,8 @@ use vms_domain::{DeviceKind, Vendor};
 pub const FILE_NAME: &str = "unified-vms-diagnostics.json";
 pub const MAX_BUNDLE_BYTES: usize = 256 * 1024;
 const LOG_LIMIT: usize = 512;
+/// Connections listed in one bundle, so it stays under [`MAX_BUNDLE_BYTES`].
+const CONNECTION_LIMIT: usize = 100;
 
 #[derive(Clone, Default)]
 pub struct Journal(Arc<Mutex<VecDeque<LogEntry>>>);
@@ -40,6 +42,7 @@ struct Bundle {
     generated_at: DateTime<Utc>,
     system: SystemInfo,
     devices: Vec<DeviceCount>,
+    connections: Vec<serde_json::Value>,
     logs: Vec<LogEntry>,
 }
 
@@ -66,10 +69,13 @@ impl Journal {
         JournalLayer(self.clone()).with_filter(LevelFilter::INFO)
     }
 
+    /// `connections` say how P2P and account video of single devices are doing. They go in
+    /// as they are, so they must name no device, account or address.
     pub fn bundle(
         &self,
         service: Service,
         devices: impl IntoIterator<Item = (Vendor, DeviceKind)>,
+        connections: impl IntoIterator<Item = serde_json::Value>,
     ) -> serde_json::Result<Vec<u8>> {
         let mut counts = BTreeMap::new();
         for (vendor, kind) in devices {
@@ -93,6 +99,7 @@ impl Journal {
                     count,
                 })
                 .collect(),
+            connections: connections.into_iter().take(CONNECTION_LIMIT).collect(),
             logs,
         })
     }
@@ -177,7 +184,11 @@ mod tests {
             line
         });
         let bytes = journal
-            .bundle(Service::Gateway, [(Vendor::Hikvision, DeviceKind::Nvr); 2])
+            .bundle(
+                Service::Gateway,
+                [(Vendor::Hikvision, DeviceKind::Nvr); 2],
+                vec![json!({ "vendor": "dahua_p2p" }); 2 * CONNECTION_LIMIT],
+            )
             .unwrap();
         let text = String::from_utf8(bytes).unwrap();
         for secret in [
@@ -206,6 +217,8 @@ mod tests {
             report["devices"],
             json!([{ "vendor": "hikvision", "kind": "nvr", "count": 2 }])
         );
+        let connections = report["connections"].as_array().unwrap();
+        assert_eq!(connections.len(), CONNECTION_LIMIT);
         let logs = report["logs"].as_array().unwrap();
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0]["module"], module_path!());
@@ -225,7 +238,7 @@ mod tests {
                 }
             },
         );
-        let bytes = journal.bundle(Service::Desktop, []).unwrap();
+        let bytes = journal.bundle(Service::Desktop, [], []).unwrap();
         assert!(bytes.len() <= MAX_BUNDLE_BYTES);
         let report: Value = serde_json::from_slice(&bytes).unwrap();
         let logs = report["logs"].as_array().unwrap();

@@ -1,7 +1,11 @@
 //! Read the device identifier from a label photo. Other fields in the QR, including
 //! verification codes, never leave this module. The one exception is an Imou camera's
-//! safety code: it is the password the camera is reached with, so it goes to the form's
-//! password field with the serial number.
+//! safety code: it is the password the camera is reached with over P2P, so it is handed over
+//! with the serial number, and only a P2P form the person chose fills it in.
+//!
+//! Reading a label decides nothing about how the device is reached: the brand picks which
+//! label layouts are read, whether the photo came for a local device (`Hikvision`), its
+//! legacy cloud connection (`HikConnect`) or P2P (`DahuaEasy4ip`).
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -16,17 +20,54 @@ const NO_SERIAL: &str = "No device serial number found. Choose a clearer photo o
 const MULTIPLE: &str = "More than one serial number found. Crop the photo to one device label.";
 
 /// What a label photo gave.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Label {
     pub serial: String,
     /// Imou only: the safety code in the same QR as the serial.
     pub code: Option<String>,
 }
 
+impl std::fmt::Debug for Label {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Label(***)")
+    }
+}
+
 /// Serial numbers found so far, each with the safety code of its QR.
 type Found = BTreeMap<String, Option<String>>;
 
+/// The label layouts of a brand family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    Hikvision,
+    Ezviz,
+    Dahua,
+    Imou,
+}
+
+/// The family whose labels a photo for `vendor` is read as: the brand, whatever connection
+/// it is added with. `None` for brands without a label to read.
+fn family(vendor: Vendor) -> Option<Family> {
+    match vendor {
+        Vendor::Hikvision | Vendor::HikConnect | Vendor::HikConnectAccount => {
+            Some(Family::Hikvision)
+        }
+        Vendor::Ezviz | Vendor::EzvizCloud | Vendor::EzvizAccount => Some(Family::Ezviz),
+        Vendor::Dahua | Vendor::DahuaEasy4ip => Some(Family::Dahua),
+        Vendor::Imou => Some(Family::Imou),
+        Vendor::Onvif | Vendor::GenericRtsp => None,
+    }
+}
+
+/// Whether a label photo can be read for `vendor`.
+pub fn reads_labels(vendor: Vendor) -> bool {
+    family(vendor).is_some()
+}
+
 pub fn scan(path: &Path, vendor: Vendor) -> Result<Label, &'static str> {
+    let Some(family) = family(vendor) else {
+        return Err(NO_SERIAL);
+    };
     let metadata = path.metadata().map_err(|_| UNREADABLE)?;
     if !metadata.is_file() {
         return Err(UNREADABLE);
@@ -57,13 +98,13 @@ pub fn scan(path: &Path, vendor: Vendor) -> Result<Label, &'static str> {
                 return Err(UNREADABLE);
             }
             let file = std::fs::File::open(png).map_err(|_| UNREADABLE)?;
-            return scan_image(BufReader::new(file), vendor);
+            return scan_image(BufReader::new(file), family);
         }
     }
-    scan_image(&mut reader, vendor)
+    scan_image(&mut reader, family)
 }
 
-fn scan_image(reader: impl BufRead + std::io::Seek, vendor: Vendor) -> Result<Label, &'static str> {
+fn scan_image(reader: impl BufRead + std::io::Seek, family: Family) -> Result<Label, &'static str> {
     let mut reader = ImageReader::new(reader)
         .with_guessed_format()
         .map_err(|_| UNREADABLE)?;
@@ -90,17 +131,81 @@ fn scan_image(reader: impl BufRead + std::io::Seek, vendor: Vendor) -> Result<La
         image
     }
     .into_luma8();
+    decode_plane(gray.width() as usize, gray.height() as usize, &gray, family)
+}
+
+pub fn scan_camera(vendor: Vendor, active: std::sync::Weak<()>) -> Result<Label, &'static str> {
+    use std::time::{Duration, Instant};
+    use vms_media::LabelCamera;
+    let family = family(vendor).ok_or(NO_SERIAL)?;
+    if active.strong_count() == 0 {
+        return Err(NO_SERIAL);
+    }
+    let camera = LabelCamera::open()
+        .ok_or("Camera unavailable. Check permission or choose a label photo.")?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while active.strong_count() > 0 && Instant::now() < deadline {
+        if let Some(pixels) = camera.poll()? {
+            match decode_plane(LabelCamera::WIDTH, LabelCamera::HEIGHT, &pixels, family) {
+                Err(NO_SERIAL) => std::thread::sleep(Duration::from_millis(90)),
+                other => return other,
+            }
+        }
+    }
+    Err(NO_SERIAL)
+}
+
+// Finder ordering makes a reflection a transpose of the sampled QR grid.
+// Retry each symbol separately so a readable neighbour cannot hide a second serial.
+fn decode_symbol(mut code: quircs::Code) -> Option<quircs::Data> {
+    if let Ok(data) = code.decode() {
+        return Some(data);
+    }
+    let side = usize::try_from(code.size).ok()?;
+    if !(21..=177).contains(&side) {
+        return None;
+    }
+    let original = code.cell_bitmap;
+    code.cell_bitmap.fill(0);
+    for y in 0..side {
+        for x in 0..side {
+            let src = y * side + x;
+            let dst = x * side + y;
+            let bit = (original[src / 8] >> (src % 8)) & 1;
+            code.cell_bitmap[dst / 8] |= bit << (dst % 8);
+        }
+    }
+    code.decode().ok()
+}
+
+fn decode_plane(
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+    family: Family,
+) -> Result<Label, &'static str> {
     let mut decoder = quircs::Quirc::default();
     let mut serials = Found::new();
-    for code in decoder
-        .identify(gray.width() as usize, gray.height() as usize, &gray)
-        .flatten()
-    {
-        if let Ok(data) = code.decode()
+    let mut others = Found::new();
+    for code in decoder.identify(width, height, pixels).flatten() {
+        if let Some(data) = decode_symbol(code)
             && let Ok(payload) = std::str::from_utf8(&data.payload)
         {
-            read_payload(payload, vendor, &mut serials);
+            read_payload(payload, family, &mut serials);
+            // Check for competing labels without taking a safety code from another family.
+            // Dahua and Imou use the same serial layouts.
+            for other in [Family::Hikvision, Family::Ezviz, Family::Dahua] {
+                if other != family && !(other == Family::Dahua && family == Family::Imou) {
+                    read_payload(payload, other, &mut others);
+                }
+            }
+            if serials.len() > 1 || others.len() > 1 {
+                return Err(MULTIPLE);
+            }
         }
+    }
+    if !serials.is_empty() && others.keys().any(|sn| !serials.contains_key(sn)) {
+        return Err(MULTIPLE);
     }
     match serials.len() {
         0 => Err(NO_SERIAL),
@@ -112,7 +217,7 @@ fn scan_image(reader: impl BufRead + std::io::Seek, vendor: Vendor) -> Result<La
     }
 }
 
-fn read_payload(text: &str, vendor: Vendor, serials: &mut Found) {
+fn read_payload(text: &str, family: Family, serials: &mut Found) {
     let text = text.trim();
     let mut add_with = |value: &str, code: Option<&str>| {
         let sn = value.trim();
@@ -126,7 +231,7 @@ fn read_payload(text: &str, vendor: Vendor, serials: &mut Found) {
     let mut add = |value: &str| add_with(value, None);
     // The device card DMSS shares ("Share device" › QR): gzip in base64 over a JSON list
     // whose "ip" holds the serial of a device added by serial number.
-    if vendor.uses_p2p()
+    if matches!(family, Family::Dahua | Family::Imou)
         && let Some(card) = dmss_card(text)
     {
         let devices = match card {
@@ -149,21 +254,19 @@ fn read_payload(text: &str, vendor: Vendor, serials: &mut Found) {
     // a hyphenated camera model on the same label is not a bare serial.
     if text.bytes().all(|b| b.is_ascii_alphanumeric())
         && text.bytes().any(|b| b.is_ascii_digit())
-        && match vendor {
-            Vendor::HikConnect | Vendor::EzvizCloud => text.len() == 9,
-            Vendor::DahuaEasy4ip | Vendor::Imou => (8..=32).contains(&text.len()),
-            _ => false,
+        && match family {
+            Family::Hikvision | Family::Ezviz => text.len() == 9,
+            Family::Dahua | Family::Imou => (8..=32).contains(&text.len()),
         }
     {
         add(text);
         return;
     }
 
-    let hosts: &[&str] = match vendor {
-        Vendor::HikConnect => &["hik-connect.com", "hikvision.com", "ys7.com"],
-        Vendor::EzvizCloud => &["ezvizlife.com", "ezviz.com", "ys7.com"],
-        Vendor::DahuaEasy4ip | Vendor::Imou => &["easy4ip.com", "imoulife.com", "lechange.com"],
-        _ => return,
+    let hosts: &[&str] = match family {
+        Family::Hikvision => &["hik-connect.com", "hikvision.com", "ys7.com"],
+        Family::Ezviz => &["ezvizlife.com", "ezviz.com", "ys7.com"],
+        Family::Dahua | Family::Imou => &["easy4ip.com", "imoulife.com", "lechange.com"],
     };
     let mut words = text.split_ascii_whitespace();
     let header = words.next().unwrap_or_default().trim_end_matches('/');
@@ -215,7 +318,7 @@ fn read_payload(text: &str, vendor: Vendor, serials: &mut Found) {
     };
     // An Imou camera's safety code ("SC") is its password.
     let code = fields()
-        .find(|(key, _)| vendor == Vendor::Imou && key.eq_ignore_ascii_case("sc"))
+        .find(|(key, _)| family == Family::Imou && key.eq_ignore_ascii_case("sc"))
         .map(|(_, code)| code)
         .filter(|code| {
             (4..=32).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -278,6 +381,39 @@ mod tests {
     }
 
     #[test]
+    fn mirrored_camera_label_is_read_and_competing_labels_are_rejected() {
+        let mut frame = GrayImage::from_pixel(960, 540, Luma([255]));
+        let label = imageops::flip_horizontal(&qr("www.hik-connect.com\r\nX12345678"));
+        imageops::overlay(&mut frame, &label, 30, 40);
+        let scan = |frame: &GrayImage| decode_plane(960, 540, frame, Family::Hikvision);
+        assert_eq!(scan(&frame).unwrap().serial, "X12345678");
+        imageops::overlay(&mut frame, &qr("www.hik-connect.com\r\nX12345679"), 500, 40);
+        assert_eq!(scan(&frame).unwrap_err(), MULTIPLE);
+    }
+
+    #[test]
+    fn camera_plane_recognizes_one_label_and_a_cancelled_scan_never_opens_hardware() {
+        use vms_media::LabelCamera;
+        let mut frame = GrayImage::from_pixel(
+            LabelCamera::WIDTH as u32,
+            LabelCamera::HEIGHT as u32,
+            Luma([255]),
+        );
+        let label = qr("www.hik-connect.com\r\nX12345678");
+        imageops::overlay(&mut frame, &label, 280, 200);
+        let found = decode_plane(
+            LabelCamera::WIDTH,
+            LabelCamera::HEIGHT,
+            &frame,
+            Family::Hikvision,
+        )
+        .unwrap();
+        assert_eq!(found.serial, "X12345678");
+        assert!(!format!("{found:?}").contains(&found.serial));
+        assert!(scan_camera(Vendor::Hikvision, std::sync::Weak::new()).is_err());
+    }
+
+    #[test]
     fn reads_rotated_label_photos_for_each_brand() {
         let temp = tempfile::tempdir().unwrap();
         for (vendor, payload, serial, code, filename) in [
@@ -326,6 +462,91 @@ mod tests {
         }
     }
 
+    /// The guided Add device reads labels by brand: the same layouts as the serial
+    /// connections, without choosing one of them.
+    #[test]
+    fn reads_labels_by_brand_without_a_transport() {
+        let temp = tempfile::tempdir().unwrap();
+        for (brand, legacy, payload, serial) in [
+            (
+                Vendor::Hikvision,
+                Vendor::HikConnect,
+                "www.hik-connect.com\r\nX12345678",
+                "X12345678",
+            ),
+            (
+                Vendor::Ezviz,
+                Vendor::EzvizCloud,
+                "www.ezvizlife.com\nY87654321\nABCDEF\nCS-CAMERA",
+                "Y87654321",
+            ),
+            (
+                Vendor::Dahua,
+                Vendor::DahuaEasy4ip,
+                "{SN:5TEST00ABC10042,DT:IPC-A22EP,SC:XX112233,NC:01}",
+                "5TEST00ABC10042",
+            ),
+        ] {
+            let path = temp.path().join(format!("{}.png", brand.as_str()));
+            qr(payload).save(&path).unwrap();
+            assert!(reads_labels(brand));
+            let read = scan(&path, brand);
+            assert_eq!(read, scan(&path, legacy), "{brand:?}");
+            assert_eq!(
+                read,
+                Ok(Label {
+                    serial: serial.into(),
+                    code: None,
+                })
+            );
+        }
+        assert!(!reads_labels(Vendor::Onvif));
+        assert!(!reads_labels(Vendor::GenericRtsp));
+    }
+
+    #[test]
+    fn a_label_of_another_brand_gives_no_serial() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("hik.png");
+        qr("www.hik-connect.com\r\nX12345678").save(&path).unwrap();
+        assert_eq!(scan(&path, Vendor::Dahua), Err(NO_SERIAL));
+        assert_eq!(scan(&path, Vendor::Imou), Err(NO_SERIAL));
+        assert_eq!(scan(&path, Vendor::Onvif), Err(NO_SERIAL));
+        let imou = temp.path().join("imou.png");
+        qr("{SN:7TEST00IMOU1042,SC:AB123456}").save(&imou).unwrap();
+        // The safety code is only ever read for Imou.
+        assert_eq!(
+            scan(&imou, Vendor::Dahua),
+            Ok(Label {
+                serial: "7TEST00IMOU1042".into(),
+                code: None,
+            })
+        );
+        assert_eq!(
+            scan(&imou, Vendor::Imou).map(|label| label.code),
+            Ok(Some("AB123456".into()))
+        );
+    }
+
+    #[test]
+    fn two_labels_in_one_photo_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("two.png");
+        let first = qr("{SN:5TEST00ABC10042,SC:XX112233}");
+        let second = qr("{SN:5TEST00ABC10043,SC:XX112234}");
+        let mut photo = GrayImage::from_pixel(
+            first.width() + second.width(),
+            first.height().max(second.height()),
+            Luma([255]),
+        );
+        imageops::replace(&mut photo, &first, 0, 0);
+        imageops::replace(&mut photo, &second, i64::from(first.width()), 0);
+        photo.save(&path).unwrap();
+        for brand in [Vendor::Dahua, Vendor::Imou] {
+            assert_eq!(scan(&path, brand), Err(MULTIPLE));
+        }
+    }
+
     #[test]
     fn skips_download_codes_and_rejects_ambiguous_photos() {
         let dir = tempfile::tempdir().unwrap();
@@ -341,6 +562,7 @@ mod tests {
             ("https://www.hik-connect.com/download", found()),
             ("www.hik-connect.com X12345678", found()),
             ("X12345679", Err(MULTIPLE)),
+            ("www.ezvizlife.com Y87654321", Err(MULTIPLE)),
         ] {
             let second = qr(second);
             let mut photo = GrayImage::from_pixel(
@@ -379,7 +601,7 @@ mod tests {
             (r#"{"sn":"5TEST00ABC10042"}"#, None),
         ] {
             let mut serials = Found::new();
-            read_payload(&card(json), Vendor::Imou, &mut serials);
+            read_payload(&card(json), Family::Imou, &mut serials);
             assert_eq!(
                 serials.into_keys().collect::<Vec<_>>(),
                 expected.into_iter().collect::<Vec<_>>(),
@@ -387,7 +609,7 @@ mod tests {
             );
         }
         let mut serials = Found::new();
-        read_payload("H4sIAAAA-not-a-card", Vendor::DahuaEasy4ip, &mut serials);
+        read_payload("H4sIAAAA-not-a-card", Family::Dahua, &mut serials);
         assert!(serials.is_empty());
     }
 
@@ -409,7 +631,7 @@ mod tests {
             ("ABCDEF", None),
         ] {
             let mut serials = Found::new();
-            read_payload(payload, Vendor::DahuaEasy4ip, &mut serials);
+            read_payload(payload, Family::Dahua, &mut serials);
             assert_eq!(
                 serials.into_iter().collect::<Vec<_>>(),
                 expected
@@ -443,7 +665,7 @@ mod tests {
             ),
         ] {
             let mut serials = Found::new();
-            read_payload(payload, vendor, &mut serials);
+            read_payload(payload, family(vendor).unwrap(), &mut serials);
             assert_eq!(
                 serials.into_iter().collect::<Vec<_>>(),
                 vec![("5TEST00ABC10042".to_string(), expected.map(str::to_string))],

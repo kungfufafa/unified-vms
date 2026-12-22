@@ -83,7 +83,7 @@ pub fn audit_matches_category(action: &str, category: AuditCategory) -> bool {
     match category {
         AuditCategory::All => true,
         AuditCategory::SignIn => action.starts_with("auth.") || action == "user.bootstrap",
-        AuditCategory::Device => ["device.", "site.", "channel.", "setup."]
+        AuditCategory::Device => ["device.", "site.", "channel.", "setup.", "vendor_account."]
             .into_iter()
             .any(|prefix| action.starts_with(prefix)),
         AuditCategory::Video => [

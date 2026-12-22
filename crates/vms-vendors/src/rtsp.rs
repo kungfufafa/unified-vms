@@ -11,6 +11,7 @@ use crate::auth::{self, Challenge};
 use crate::host_for_url;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use vms_domain::{DeviceProblem, VmsError, VmsResult, validate_rtsp_path};
@@ -42,6 +43,7 @@ pub(crate) struct RtspCheck {
 
 /// One RTSP connection to a device, reused for every path checked through it.
 pub(crate) struct RtspSession<'a> {
+    cancelled: Option<&'a AtomicBool>,
     host: &'a str,
     port: u16,
     credential: Option<&'a DeviceCredential>,
@@ -73,6 +75,7 @@ impl<'a> RtspSession<'a> {
         timeout: Duration,
     ) -> Self {
         Self {
+            cancelled: None,
             host,
             port,
             credential,
@@ -85,6 +88,11 @@ impl<'a> RtspSession<'a> {
             accepted: false,
             rejected: false,
         }
+    }
+
+    pub(crate) fn with_cancellation(mut self, cancelled: Option<&'a AtomicBool>) -> Self {
+        self.cancelled = cancelled;
+        self
     }
 
     /// Whether the device accepted the credentials for any path of this session.
@@ -212,11 +220,18 @@ impl<'a> RtspSession<'a> {
         uri: &str,
         authorization: Option<&str>,
     ) -> Result<Reply, Failure> {
+        let stop = self.cancelled;
+        let check_active = || match stop {
+            Some(flag) if flag.load(Ordering::Acquire) => Err(Failure::Error(VmsError::Cancelled)),
+            _ => Ok(()),
+        };
+        check_active()?;
         self.cseq = self.cseq.wrapping_add(1);
         let cseq = self.cseq;
         let deadline = self.deadline;
         let request = request_text(method, uri, cseq, authorization);
         let conn = self.connection()?;
+        check_active()?;
         write_all(conn.get_mut(), request.as_bytes(), deadline)?;
         read_reply(conn, cseq, deadline)
     }
@@ -684,6 +699,26 @@ mod tests {
             "WWW-Authenticate",
             &format!(r#"Digest realm="{REALM}", nonce="{NONCE}""#),
         )
+    }
+
+    #[test]
+    fn cancelled_probe_never_answers_a_late_video_challenge() {
+        use std::sync::Arc;
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = stop.clone();
+        let cam = FakeDevice::rtsp(move |req| {
+            if req.method == "OPTIONS" {
+                return Answer::ok("");
+            }
+            signal.store(true, Ordering::Release);
+            digest_challenge("")
+        });
+        let result = session(cam.port, Some(&cred()))
+            .with_cancellation(Some(&stop))
+            .describe("/live");
+        assert_eq!(cam.requests(), 2);
+        assert_eq!(cam.credentialed(), 0);
+        assert!(matches!(result, Err(VmsError::Cancelled)));
     }
 
     #[test]

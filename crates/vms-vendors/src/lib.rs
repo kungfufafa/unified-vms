@@ -12,6 +12,8 @@
 //! exercised against synthetic fixtures only. See `docs/COMPATIBILITY.md`.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod account_video;
+pub mod accounts;
 pub mod alarms;
 mod auth;
 mod backchannel;
@@ -24,22 +26,37 @@ mod ezviz;
 mod generic;
 mod hikvision;
 mod http;
+mod net;
 mod onvif;
 mod p2p;
 mod pins;
 mod probe;
+mod relay;
 mod rtsp;
 pub mod talk;
 #[cfg(test)]
 mod test_support;
 mod xml;
 
+pub use account_video::AccountSource;
+pub use accounts::{
+    AccountConnector, AccountLogin, CodePrompt, EzvizFamilyConnector, InstallationId,
+    LinkedAccount, ListedChannel, ListedDevice, PendingSignIn, PromptImage, SignInStep,
+};
 pub use dahua::DahuaAdapter;
 pub use ezviz::EzvizAdapter;
 pub use generic::GenericRtspAdapter;
 pub use hikvision::HikvisionAdapter;
 pub use http::{HttpClient, HttpResponse};
+pub use p2p::{
+    P2pPackets, P2pReport, P2pRoute, P2pStage, discard_p2p_draft, load_p2p_profile, p2p_available,
+    p2p_report, release_p2p, remove_p2p_profile, save_p2p_profile,
+};
 pub use pins::pin_endpoint;
+pub use relay::{
+    RelayKey, RelayReport, RelayState, RelayTicket, close_relays, open_relay, relay_report,
+    running_relay,
+};
 
 use chrono::{DateTime, Utc};
 use std::sync::Arc;
@@ -60,6 +77,9 @@ pub struct DeviceContext<'a> {
     /// Channels already saved for the device (empty for a device not saved yet), so a probe
     /// can try stream paths that are known to work first.
     pub channels: &'a [Channel],
+    /// The linked account that lists the device, for vendors reached through one
+    /// ([`Vendor::uses_account`]).
+    pub account: Option<&'a dyn AccountSource>,
 }
 
 impl<'a> DeviceContext<'a> {
@@ -74,12 +94,18 @@ impl<'a> DeviceContext<'a> {
             credential,
             http,
             channels: &[],
+            account: None,
         }
     }
 
     /// The same context with the device's saved channels.
     pub fn with_channels(self, channels: &'a [Channel]) -> Self {
         Self { channels, ..self }
+    }
+
+    /// The same context with the account the device is reached through.
+    pub fn with_account(self, account: Option<&'a dyn AccountSource>) -> Self {
+        Self { account, ..self }
     }
 
     /// `http(s)://host:port` of the device's web API.
@@ -176,6 +202,7 @@ impl<'a> DeviceContext<'a> {
             self.credential,
             self.http.timeout(),
         )
+        .with_cancellation(self.http.cancelled.as_deref())
     }
 
     fn clock(&self) -> DeviceClock {
@@ -340,6 +367,8 @@ pub struct ProbeResult {
     pub warnings: Vec<String>,
     /// Outcome of the live video check.
     pub rtsp: RtspStatus,
+    /// A management call refused the credentials. Do not try the video port.
+    pub management_refused: bool,
     /// The RTSP URI (no credentials) of the stream the live video check got described with
     /// these credentials, after the device asked for them. Video re-proves the password on it
     /// before it holds a password back that another stream refused (see
@@ -362,6 +391,7 @@ impl ProbeResult {
             probed_at,
             warnings: Vec::new(),
             rtsp: RtspStatus::NotChecked,
+            management_refused: false,
             verified_stream: None,
         }
     }
@@ -514,6 +544,9 @@ pub fn adapter_for(vendor: Vendor) -> Arc<dyn VendorAdapter> {
     match vendor {
         Vendor::EzvizCloud | Vendor::HikConnect => Arc::new(cloud::CloudAdapter(vendor)),
         Vendor::DahuaEasy4ip | Vendor::Imou => Arc::new(dahua_p2p::DahuaP2pAdapter(vendor)),
+        Vendor::EzvizAccount | Vendor::HikConnectAccount => {
+            Arc::new(account_video::AccountAdapter(vendor))
+        }
         Vendor::Dahua => Arc::new(DahuaAdapter),
         Vendor::Hikvision => Arc::new(HikvisionAdapter),
         Vendor::Ezviz => Arc::new(EzvizAdapter),
@@ -527,7 +560,7 @@ pub fn adapter_for(vendor: Vendor) -> Arc<dyn VendorAdapter> {
 /// this process. `vms-media` keeps what it knows about a device's sign-in under this address.
 pub fn media_endpoint(device: &Device) -> (String, u16) {
     if matches!(device.vendor, Vendor::DahuaEasy4ip | Vendor::Imou)
-        && let Some(port) = p2p::local_rtsp_port(&device.host)
+        && let Some(port) = p2p::local_rtsp_port(device)
     {
         return ("127.0.0.1".to_string(), port);
     }

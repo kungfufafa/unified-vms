@@ -288,7 +288,7 @@ pub fn edit_save(
 
 /// The line under the password field for an [`EditError`].
 pub fn edit_error_text(error: EditError, vendor: Vendor) -> &'static str {
-    let code = vendor == Vendor::Ezviz;
+    let code = asks_code(vendor);
     match error {
         EditError::NewAddressNeedsPassword if code => {
             "Enter the verification code to connect to the new address"
@@ -331,9 +331,15 @@ pub fn rejection_key(host: &str, user: &str) -> (String, String) {
     (host.trim().to_lowercase(), user.trim().to_string())
 }
 
-/// "{n} wrong passwords from this computer" ("codes" for EZVIZ).
+/// Whether the password of a `vendor` device is the verification code on its label, with no
+/// username next to it.
+pub fn asks_code(vendor: Vendor) -> bool {
+    vendor == Vendor::Ezviz || vendor.uses_account()
+}
+
+/// "{n} wrong passwords from this computer" ("codes" where the device has one).
 pub fn wrong_password_line(vendor: Vendor, n: u32) -> String {
-    let (one, many) = if vendor == Vendor::Ezviz {
+    let (one, many) = if asks_code(vendor) {
         ("wrong code", "wrong codes")
     } else {
         ("wrong password", "wrong passwords")
@@ -353,6 +359,10 @@ pub fn lockout_line(vendor: Vendor) -> &'static str {
         Vendor::HikConnect | Vendor::EzvizCloud => {
             "Check the access token and its device permissions."
         }
+        Vendor::HikConnectAccount | Vendor::EzvizAccount => {
+            "If you're sure the code is right, check in the vendor's app whether video \
+             encryption uses another password."
+        }
         Vendor::Hikvision | Vendor::GenericRtsp | Vendor::Onvif => {
             "If you're sure the password is right, this computer may be locked out. Wait 30 \
              minutes."
@@ -362,7 +372,7 @@ pub fn lockout_line(vendor: Vendor) -> &'static str {
 
 /// The hint while Connect waits for a changed password after a rejection.
 pub fn change_password_hint(vendor: Vendor) -> &'static str {
-    if vendor == Vendor::Ezviz {
+    if asks_code(vendor) {
         "Change the code to try again"
     } else {
         "Change the password to try again"
@@ -694,7 +704,7 @@ pub fn ezviz_code(typed: &str) -> String {
 
 /// After an EZVIZ code of 6 lowercase letters was rejected: the label's codes are capitals.
 pub fn lowercase_code_hint(vendor: Vendor, code: &str) -> Option<&'static str> {
-    (vendor == Vendor::Ezviz && code.len() == 6 && code.bytes().all(|b| b.is_ascii_lowercase()))
+    (asks_code(vendor) && code.len() == 6 && code.bytes().all(|b| b.is_ascii_lowercase()))
         .then_some("Codes on the label are capital letters")
 }
 
@@ -908,6 +918,17 @@ pub fn connect_copy(vendor: Vendor) -> ConnectCopy {
                 "Dahua locks the account after a few wrong passwords (usually 5), for every \
                  app and recorder that uses it.",
             ),
+        },
+        Vendor::HikConnectAccount | Vendor::EzvizAccount => ConnectCopy {
+            title: "Connect through an account",
+            help: None,
+            placeholder: "Serial number on the device",
+            address_hint: None,
+            password_label: "Verification code (only for encrypted video)",
+            password_hint: "6 capital letters on the camera label. If you changed the video \
+                            encryption password in the vendor's app, use that. It is never the \
+                            account's password",
+            footnote: None,
         },
         Vendor::HikConnect | Vendor::EzvizCloud => ConnectCopy {
             title: "Connect by serial number",

@@ -789,6 +789,7 @@ impl Root {
     }
 
     pub fn logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_review();
         for t in &mut self.tiles {
             t.clear(window);
         }

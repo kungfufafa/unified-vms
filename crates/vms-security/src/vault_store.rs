@@ -542,13 +542,16 @@ mod tests {
         let store = VaultSecretStore::new(dir.path());
         let dev = r("cam-1");
         let auth = CredentialRef::remembered_login();
+        let account = CredentialRef::for_vendor_account(&vms_domain::VendorAccountId::new());
         let cred = DeviceCredential::new("admin", "secret");
         store.put(&dev, &cred).unwrap();
         store.put(&auth, &cred).unwrap();
+        store.put(&account, &cred).unwrap();
 
         store.clear_app_credentials().unwrap();
         assert_eq!(store.get(&dev).unwrap(), None);
         assert_eq!(store.get(&auth).unwrap(), None);
+        assert_eq!(store.get(&account).unwrap(), None);
         assert!(!dir.path().join(VAULT_FILE).exists());
         assert!(!dir.path().join(KEY_FILE).exists());
 

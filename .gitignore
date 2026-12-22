@@ -7,3 +7,5 @@
 *.log
 __pycache__/
 /apps/gateway/web/node_modules/
+hardware-evidence/
+/apps/gateway/web/e2e/report/

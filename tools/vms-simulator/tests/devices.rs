@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::BTreeSet;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -126,6 +127,47 @@ fn wait_playing(session: &LiveSession) -> SessionState {
 }
 
 #[test]
+fn easy_connect_checks_each_recorder_once_and_saves_all_its_channels() {
+    vms_media::init().unwrap();
+    let video = video(2);
+    let store = Arc::new(ListedStore::default());
+    let app = signed_in(store.clone());
+    let site = Site::new("Test site", "Asia/Jakarta").unwrap();
+    app.save_site(&site).unwrap();
+    let mut pending = Vec::new();
+    for (vendor, count) in [(Vendor::Dahua, 1), (Vendor::Hikvision, 2)] {
+        let web = isapi(count);
+        let mut device = recorder(&site, &web, video.port);
+        device.vendor = vendor;
+        let checked = app
+            .check_connection(device, Some(credential()), None, Arc::default())
+            .unwrap();
+        let requests = web.credentialed_requests();
+        assert!(requests > 0);
+        assert_eq!(checked.probe().channels.len(), count as usize);
+        assert!(checked.duplicate(&app).unwrap().is_none());
+        let frame = checked
+            .preview(&app, count, &AtomicBool::new(false))
+            .unwrap();
+        assert!(frame.width > 0 && frame.height > 0);
+        assert_eq!(frame.data.len(), (frame.width * frame.height * 4) as usize);
+        pending.push((web, requests, checked));
+    }
+    assert!(store.keys().is_empty());
+    assert!(app.devices(None).unwrap().is_empty());
+    for (web, requests, checked) in pending {
+        let (device, channels) = checked.save(&app, None, None, None).unwrap();
+        assert!(device.credential_ref.is_none());
+        assert_eq!(channels.len(), checked.probe().channels.len());
+        assert!(checked.duplicate(&app).unwrap().is_some());
+        assert!(checked.save(&app, None, None, None).is_err());
+        assert_eq!(web.credentialed_requests(), requests);
+    }
+    assert_eq!(app.devices(None).unwrap().len(), 2);
+    assert_eq!(store.keys().len(), 2);
+}
+
+#[test]
 fn a_hikvision_recorder_is_tested_then_added_with_working_live_video() {
     vms_media::init().unwrap();
     let rtsp = video(2);
@@ -196,6 +238,7 @@ fn a_hikvision_recorder_is_tested_then_added_with_working_live_video() {
 
 #[test]
 fn an_ezviz_camera_is_found_on_its_video_port_alone() {
+    vms_media::init().unwrap();
     let rtsp = video(1);
     let store = Arc::new(ListedStore::default());
     let svc = signed_in(store.clone());
@@ -212,6 +255,11 @@ fn an_ezviz_camera_is_found_on_its_video_port_alone() {
     assert_eq!(probe.channels.len(), 1);
     assert_eq!(probe.channels[0].live_path.as_deref(), Some("/ch1/main"));
     assert_eq!(probe.channels[0].sub_path.as_deref(), Some("/ch1/sub"));
+    let preview = svc
+        .preview_device(&cam, Some(&code), &probe, 1, &AtomicBool::new(false))
+        .unwrap();
+    assert!(preview.width > 0 && preview.height > 0);
+    assert!(store.keys().is_empty());
 
     let channels = svc
         .add_device(Some(&site), &mut cam, Some(&code), &probe)

@@ -1,4 +1,4 @@
-//! Minimal Hikvision-style ISAPI recorder mock for synthetic search/playback tests.
+//! Loopback recorder for ISAPI playback and single-camera CGI onboarding tests.
 //!
 //! Loopback only, Digest (MD5, qop=auth) authentication, a handful of read-only
 //! endpoints. It is a test fixture, not a protocol-complete ISAPI implementation.
@@ -255,6 +255,19 @@ const DEVICE_INFO: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <DeviceInfo version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema"><deviceName>VMS Simulator NVR</deviceName><model>SIM-NVR</model><firmwareVersion>V0.0.0</firmwareVersion><firmwareReleasedDate>build 000000</firmwareReleasedDate><deviceType>NVR</deviceType></DeviceInfo>"#;
 
 fn route(req: &Request, cfg: &IsapiConfig) -> (u16, String) {
+    if req.method == "GET" && req.target.starts_with("/cgi-bin/") {
+        let reply = match req.target.as_str() {
+            "/cgi-bin/magicBox.cgi?action=getDeviceType" => "type=SIM-IPC",
+            "/cgi-bin/magicBox.cgi?action=getDeviceClass" => "class=IPC",
+            "/cgi-bin/magicBox.cgi?action=getSoftwareVersion" => "version=1.0",
+            "/cgi-bin/magicBox.cgi?action=getMachineName" => "name=Sim camera",
+            "/cgi-bin/configManager.cgi?action=getConfig&name=ChannelTitle" => {
+                "table.ChannelTitle[0].Name=Entry"
+            }
+            _ => return (404, String::new()),
+        };
+        return (200, format!("{reply}\r\n"));
+    }
     let path = req.target.split('?').next().unwrap_or_default();
     match (req.method.as_str(), path) {
         ("GET", "/ISAPI/System/deviceInfo") => (200, DEVICE_INFO.to_string()),

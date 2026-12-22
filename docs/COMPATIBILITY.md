@@ -7,8 +7,8 @@ Legend:
 - **Impl**: implemented and covered by unit tests against in-process mock devices.
 - **Sim**: also passes an automated end-to-end test against `tools/vms-simulator`, through
   `vms-application` or the media pipeline. The simulator is a test fixture, not a device: an RTSP server with synthetic cameras and a mock
-  Hikvision recorder. It never locks an account, never answers 403 and offers one sign-in variant per
-  port, so Sim says nothing about how real firmware behaves.
+  Hikvision recorder with selected Dahua CGI responses. The fixture exercises specific
+  responses. It cannot establish a camera firmware's lockout or access policy.
 - **HW**: verified on real hardware.
 - **Requires integration**: needs the EZVIZ Open Platform (cloud) with an AppKey and secret, which
   isn't configured. The app shows "requires EZVIZ Open Platform (cloud) integration, not configured".
@@ -17,24 +17,67 @@ Legend:
 No row is HW yet. Hardware evidence is required before pilot gate G1 (PRD §11). The checklist is in
 [`VERIFICATION.md`](VERIFICATION.md#hardware-checklist).
 
-Dahua and Imou devices can also be added by serial number, username and password over Dahua P2P,
-as in SmartPSS and DMSS (`crates/vms-vendors/src/p2p.rs`). The device's video and web ports are
-carried over the P2P session, so everything in the Dahua (CGI) column then applies to a device with
-the web API, and live view to a camera without it. Status: **Impl** against an in-process stand-in
-for the P2P service and a device; the handshake's first requests were also checked against the real
-service with a serial no device has. The protocol is unpublished and follows the reverse-engineering
-work `khoanguyen-3fc/dh-p2p`. Tried on one real recorder (Dahua DH-XVR1A08, firmware 3.218): the
-handshake, sign-in, device details and answers on the video and web ports worked, through the relay
-and, in about one attempt in four from the test network, over the direct (hole-punched) route.
-Not yet verified: live video on screen, recordings, a device that asks for sign-in at the P2P step,
-and behaviour under real packet loss (lost packets are resent, tested only against the stand-in).
+## Easy Connect v2
+
+| Brand | Account import | Local connection | Remote access |
+|---|---|---|---|
+| Hikvision, HiLook, HiWatch | Hik-Connect Personal, experimental, off until an administrator turns it on | SADP, ONVIF discovery, IP, ISAPI and RTSP | Site gateway, or the linked account (Sim) |
+| Dahua | DMSS unavailable | ONVIF discovery or IP, CGI and RTSP | Site gateway or a provisioned legacy P2P host |
+| EZVIZ | EZVIZ account, experimental, off until an administrator turns it on | IP and local RTSP when enabled | Site gateway, or the linked account (Sim) |
+| Imou | Imou Life unavailable | ONVIF or RTSP if available on that model | Site gateway or a provisioned legacy P2P host |
+
+[Account connectors](ACCOUNT_CONNECTORS.md) explains each account and its limits, and
+[Open blockers](BLOCKERS.md) lists what is still needed. No real account has been tried. A gateway needs a reachable HTTPS address and a network route
+to the camera. QR and serial entry never grant access or open ports. SADP may report
+a longer identifier than the label. A known brand must also match. If a photo contains
+different serial numbers, crop it to one device. Select an address yourself when there is no exact match.
+
+### Cloud video through an account
+
+EZVIZ and Hik-Connect cloud video comes from the vendor's relay (VTM). It is proven against a
+synthetic relay only (`tools/vms-simulator/src/vtm.rs`), which was written apart from the client.
+
+| Tested on loopback | Only a real camera and relay can prove |
+|---|---|
+| The stream request and one redirect with its stream key | The URL parameters the relay accepts |
+| Refusals for an offline camera (6106) and a camera without a free session (6103) | Other result codes |
+| MPEG-PS and RTP with H.264 and H.265 from GStreamer's encoders. MPEG-TS in unit tests | Which container and encryption layout each model uses |
+| Encrypted video with the right, a wrong and a missing code | Whether encrypted video contains start codes |
+| A relay that stalls or disconnects, keepalives, two players on one relay, lost data and malformed input | Long sessions on poor networks, and relays that encrypt their own channel |
+
+The check that tells decrypted H.265 from noise is weak. A wrong code passes it about 6 times in
+100, and the picture is then garbage instead of an error.
+
+### Existing P2P installations
+
+**Check before upgrading.** Earlier builds included a third-party client's Easy4IP
+credentials. This build no longer includes them. It preserves your saved records and
+device passwords. A standard installation cannot reconnect to a serial-only device
+through that service. Set up a local connection or a site gateway first.
+
+The experimental transport remains for hosts with their own authorized service profile.
+The host reads it from the OS secret store at startup only with
+`UVMS_ENABLE_LEGACY_P2P=1`. The service identity and device-info credential use
+separate `unified-vms/auth/easy4ip-service` and `unified-vms/auth/easy4ip-info`
+entries. `vms-doctor p2p-profile` stores an identity that Dahua or Imou issued to you, and
+`vms-doctor p2p-profile --remove` deletes it. The wizard never requests those credentials.
+The [P2P audit](P2P_AUDIT.md) lists what is implemented and what is unproven. The simulator checks the transport
+on loopback. A previous build reached a DH-XVR1A08 relay and read device information.
+That did not demonstrate live video or verify the current build on hardware.
+
+For supported devices, the owner may need to enable **Me → Settings → Account and Security →
+Third-Party Client Authorization** for that camera in Imou Life. See the
+[Imou notice](https://www.imou.com/en/isrc/39). Network and password errors can also block video.
+
+## Device functions
 
 | Capability | Hikvision (ISAPI) | Dahua (CGI) | EZVIZ (local RTSP) | Generic RTSP |
 |---|---|---|---|---|
-| Add with a connection test (nothing saved until it passes) | Impl + Sim | Impl | Impl + Sim | No add or edit UI; existing devices only |
-| Web API check | Impl + Sim (`/ISAPI/System/deviceInfo`) | Impl (`magicBox.cgi?action=getDeviceType`) | n/a (no local web API) | n/a |
-| Live video check (RTSP OPTIONS and DESCRIBE) | Impl + Sim (main and sub of the first camera) | Impl (main and sub of the first named channel) | Impl + Sim (stream path search) | None; checked on first play |
-| Check connection, edit connection, remove device | Impl; Sim for check and remove | Impl | Impl | Remove only |
+| Add with a connection test (nothing saved until it passes) | Impl + Sim | Impl + Sim | Impl + Sim | Impl + Sim |
+| Web API check | Impl + Sim (`/ISAPI/System/deviceInfo`) | Impl + Sim (`magicBox.cgi?action=getDeviceType`) | n/a (no local web API) | n/a |
+| Live video check (RTSP OPTIONS and DESCRIBE) | Impl + Sim (main and sub of the first camera) | Impl + Sim (first named channel) | Impl + Sim (stream path search) | Impl + Sim (explicit paths) |
+| Decoded preview before save | Sim | Sim, single camera | Sim | Sim |
+| Check connection, edit connection, remove device | Impl; Sim for check and remove | Impl | Impl | Impl |
 | Name, model, firmware, serial, kind | Impl + Sim (the simulator reports no serial) | Impl | None: an IP camera named by you | None |
 | Camera list | Impl + Sim for NVRs (`InputProxy/channels`); Impl for DVRs and cameras | Impl (`ChannelTitle`) | Channel 1 | Channel 1, path set by hand |
 | Live main and sub stream | Impl + Sim (`/Streaming/Channels/{N}01`, `{N}02`) | Impl (`/cam/realmonitor?channel=N&subtype=0`, `1`) | Impl + Sim (paths found by the check) | Impl + Sim (paths set per camera) |
@@ -61,7 +104,7 @@ and behaviour under real packet loss (lost packets are resent, tested only again
 | Play one time on all cameras | Impl: every tile of the view plays the same time; each tile then runs on its own clock, with no resync | Impl: same | Requires integration | Impl: same |
 | Main stream and digital zoom per tile | Impl: HD/SD switch and 2×/4× zoom of the picture as received | Impl | Impl | Impl |
 | Talk to a device | Impl, not tried on a device: a Talk button on the tile sends this computer's microphone as G.711 for at most 2 minutes (`TwoWayAudio/channels/{id}/open`, `audioData`, `close`). It is the device's own audio output: on a recorder, the recorder's speaker. Plain HTTP only | Impl, not tried on a device (`audio.cgi?action=postAudio`, G.711A); plain HTTP only, not over P2P. An Imou camera is talked to over P2P on its video port (ONVIF audio backchannel, G.711 as RTP). Tried on one Imou camera: the line opened and the talk was heard at the camera; the camera closes a second line asked for while one is open | Requires integration | Unsupported |
-| HTTPS | Impl: certificates from public authorities only (see below) | Impl: same | n/a | n/a |
+| HTTPS | Certificate validation and explicit pinning | Same | n/a | n/a |
 | LAN discovery | Impl, not tried on a device: answers to the SADP search (UDP 37020) and to ONVIF WS-Discovery (UDP 3702) | Impl, not tried on a device: ONVIF WS-Discovery only, so ONVIF must be on; no ConfigTool search | ONVIF WS-Discovery when the camera answers it | Found, but the brand has to be picked by hand |
 | Setup file (export and import, with passwords) | Impl + Sim | Impl | Impl | Impl |
 
@@ -70,6 +113,12 @@ and behaviour under real packet loss (lost packets are resent, tested only again
 `device.test` audit row (`vendor=… host=… result=ok` or the problem code). **Check connection** on a
 saved device runs the same test with the saved password (`probe_device`) and also saves what it
 found: new cameras, model, firmware, clock offset and capabilities. It never removes cameras.
+
+Easy Connect can then decode one frame from a selected channel. A successful RTSP
+description or a readable QR label alone does not prove playback. The preview audit
+records the channel index and outcome. Closing a preview releases its temporary stream.
+ONVIF was tested against a simulator with an unavailable first source and a working
+second source. The browser also rendered live H.264 from the loopback gateway.
 
 Hikvision and Dahua:
 1. Every HTTP request goes out first without a password. The device's challenge decides how to sign
@@ -151,8 +200,7 @@ password.
 - On the device:
   - It must be activated. There is no factory password.
   - Web and RTSP authentication: digest. Where the firmware offers a digest algorithm, choose MD5.
-  - Forced HTTPS (HTTP redirects to HTTPS): turn it off, or turn on **Use HTTPS** if the device has a
-    certificate from a public authority.
+  - If the device redirects to HTTPS, enable **Use HTTPS** and verify its certificate.
   - Use the admin account, or an account with remote live view (and playback for recordings).
 - Add the recorder, not each camera behind it. Its cameras come with it.
 
@@ -187,15 +235,19 @@ password.
 - Live view only. Recordings on the camera's memory card or in the cloud need the EZVIZ Open Platform.
 
 ### Generic RTSP
-Legacy devices only. There is no add or edit UI. Existing generic devices play the stream paths set
-per camera in the camera editor, and can be removed.
+
+Use **Manual connection** for a known stream. Desktop accepts an RTSP URL without
+embedded credentials. Web accepts a hostname, main path and optional substream path.
+Use the separate username and password fields. A generic stream does not enumerate
+the other channels on a recorder.
 
 ### HTTPS
-The app checks device certificates against the public certificate authorities built into it
-(webpki-roots), not the operating system's certificate store. Most devices use a self-signed
-certificate for their IP address, which fails with "Couldn't set up HTTPS with the device". Leave
-**Use HTTPS** off unless the device has a certificate from a public authority for the name you enter.
-Pinning a device's own certificate is a follow-up.
+
+If a device uses a private or self-signed certificate, choose **Inspect HTTPS
+certificate** in desktop setup or the classic web form. Confirm the SHA-256
+fingerprint with the administrator through a trusted channel before accepting it.
+Pins apply to the host and port. Stop on an unexpected change. Confirm the replacement
+independently before resetting a pin. A device pin does not establish trust in the gateway.
 
 ## EZVIZ stream path search
 - One RTSP connection with one 8-second deadline.
@@ -258,7 +310,6 @@ network) would get the password once in clear text.
 ## Known gaps
 These are follow-ups, not part of the current release:
 - SHA-256 digest sign-in.
-- HTTPS certificate pinning.
 - LAN discovery by Dahua's own search (ConfigTool), for devices with ONVIF switched off.
 - Talk: only G.711 devices, no echo cancelling (sound in live view of the same camera can feed back),
   and not over HTTPS or P2P.
@@ -270,8 +321,6 @@ These are follow-ups, not part of the current release:
   inputs aren't shown ("Some IP cameras on this recorder can't be shown yet").
 - Dahua: empty `ChannelTitle` slots are listed as cameras named "Channel N".
 - EZVIZ recorders and multi-lens cameras: only channel 1 is used.
-- A first-frame check: the test proves sign-in and that the stream exists, not that it decodes.
-- Adding and editing Generic RTSP devices.
 
 ## Notes
 - All storage and UI calculations use UTC half-open ranges `[start, end)`. When a Hikvision or Dahua

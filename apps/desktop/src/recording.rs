@@ -296,7 +296,12 @@ impl Root {
             // is saved as unsupported.
             CapabilityStatus::Unknown => !matches!(
                 dev.vendor,
-                Vendor::Ezviz | Vendor::GenericRtsp | Vendor::EzvizCloud | Vendor::HikConnect
+                Vendor::Ezviz
+                    | Vendor::GenericRtsp
+                    | Vendor::EzvizCloud
+                    | Vendor::HikConnect
+                    | Vendor::EzvizAccount
+                    | Vendor::HikConnectAccount
             ),
         }
     }

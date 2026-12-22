@@ -14,6 +14,7 @@ members = [
     "crates/vms-diagnostics",
     "tools/vms-simulator",
     "tools/vms-bench",
+    "tools/vms-doctor",
 ]
 default-members = [
     "crates/vms-domain",
@@ -100,3 +101,5 @@ debug = "line-tables-only"
 # xattr 0.2.3 (pulled in by gpui via zed-async-tar) does not build with libc >= 0.2.190 on Linux.
 [patch.crates-io]
 xattr = { path = "third_party/xattr" }
+# tiny_http 0.12.0 leaves a connection without a thread when several arrive at once.
+tiny_http = { path = "third_party/tiny_http" }

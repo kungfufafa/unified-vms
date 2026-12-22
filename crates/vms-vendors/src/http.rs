@@ -9,6 +9,8 @@ use crate::auth::{self, Challenge};
 use crate::xml;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use vms_domain::{DeviceProblem, Vendor, VmsError, VmsResult};
 use vms_security::{DeviceCredential, redact_text};
@@ -35,6 +37,7 @@ pub struct HttpResponse {
 /// failures are handled.
 #[derive(Clone)]
 pub struct HttpClient {
+    pub(crate) cancelled: Option<Arc<AtomicBool>>,
     pub(crate) agent: ureq::Agent,
     pinned_agent: Option<ureq::Agent>,
     pins: Option<crate::pins::PinLookup>,
@@ -58,11 +61,31 @@ impl HttpClient {
             .build()
             .into();
         Self {
+            cancelled: None,
             agent,
             pinned_agent: None,
             pins: None,
             timeout,
         }
+    }
+
+    /// Shares the agent and certificate pins. Only this probe sees the stop signal.
+    pub fn for_probe(&self, cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            cancelled: Some(cancelled),
+            ..self.clone()
+        }
+    }
+
+    pub fn check_active(&self) -> VmsResult<()> {
+        if self
+            .cancelled
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Acquire))
+        {
+            return Err(VmsError::Cancelled);
+        }
+        Ok(())
     }
 
     pub fn with_certificate_pins(
@@ -114,6 +137,7 @@ impl HttpClient {
     }
 
     pub(crate) fn soap(&self, url: &str, action: &str, body: &str) -> VmsResult<HttpResponse> {
+        self.check_active()?;
         let target = Target::parse(url);
         let mut response = self
             .device_agent(&target)
@@ -400,6 +424,7 @@ impl HttpClient {
         authorization: Option<&str>,
         target: &Target,
     ) -> VmsResult<RawResponse> {
+        self.check_active()?;
         let agent = self.device_agent(target);
         let result = match body {
             Some(b) => {
@@ -838,6 +863,25 @@ mod tests {
         assert_eq!(t.path, "/cgi-bin/x.cgi");
         assert_eq!(Target::parse("http://10.0.0.5/a").port, 80);
         assert_eq!(Target::parse("https://cam.local").port, 443);
+    }
+
+    #[test]
+    fn cancelled_probe_never_answers_a_late_http_challenge() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = stop.clone();
+        let dev = FakeDevice::http(move |_| {
+            signal.store(true, Ordering::Release);
+            challenge(&[DIGEST])
+        });
+        let http = client();
+        let result = http.for_probe(stop).get(&dev.base(), Some(&cred()));
+        assert_eq!(dev.requests(), 1);
+        assert_eq!(dev.credentialed(), 0);
+        assert!(matches!(result, Err(VmsError::Cancelled)));
+
+        let retry = digest_device(&[DIGEST], "<DeviceInfo/>");
+        assert!(http.get(&retry.base(), Some(&cred())).is_ok());
+        assert_eq!(retry.credentialed(), 1);
     }
 
     #[test]

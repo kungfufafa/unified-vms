@@ -13,13 +13,17 @@ pub enum Vendor {
     DahuaEasy4ip,
     Imou,
     EzvizCloud,
+    /// Video of a camera in a linked EZVIZ account, over the vendor's relay.
+    EzvizAccount,
+    /// Video of a camera in a linked Hik-Connect account, over the vendor's relay.
+    HikConnectAccount,
     /// Manually configured RTSP source; fallback when vendor discovery fails (PRD §4.4).
     GenericRtsp,
     Onvif,
 }
 
 impl Vendor {
-    pub const ALL: [Vendor; 9] = [
+    pub const ALL: [Vendor; 11] = [
         Self::Dahua,
         Self::Hikvision,
         Self::Ezviz,
@@ -29,17 +33,35 @@ impl Vendor {
         Self::DahuaEasy4ip,
         Self::Imou,
         Self::EzvizCloud,
+        Self::EzvizAccount,
+        Self::HikConnectAccount,
     ];
 
     pub fn uses_serial(self) -> bool {
         matches!(
             self,
-            Self::HikConnect | Self::DahuaEasy4ip | Self::Imou | Self::EzvizCloud
+            Self::HikConnect
+                | Self::DahuaEasy4ip
+                | Self::Imou
+                | Self::EzvizCloud
+                | Self::EzvizAccount
+                | Self::HikConnectAccount
         )
     }
 
+    /// Reached with a linked account's sign-in, never with a password of its own. The saved
+    /// password, if any, is the camera's verification code, which opens encrypted video.
+    pub fn uses_account(self) -> bool {
+        matches!(self, Self::EzvizAccount | Self::HikConnectAccount)
+    }
+
+    /// Reached over a vendor's cloud service with an access token of its developer platform.
+    pub fn uses_access_token(self) -> bool {
+        matches!(self, Self::HikConnect | Self::EzvizCloud)
+    }
+
     /// Reached by serial number with the device's own username and password, over Dahua
-    /// P2P as in SmartPSS (the other serial connections take a cloud access token).
+    /// P2P as in SmartPSS.
     pub fn uses_p2p(self) -> bool {
         matches!(self, Self::DahuaEasy4ip | Self::Imou)
     }
@@ -51,6 +73,8 @@ impl Vendor {
             Self::Ezviz => "ezviz",
             Self::HikConnect => "hik_connect",
             Self::EzvizCloud => "ezviz_cloud",
+            Self::EzvizAccount => "ezviz_account",
+            Self::HikConnectAccount => "hik_connect_account",
             Self::DahuaEasy4ip => "dahua_easy4ip",
             Self::Imou => "imou",
             Self::GenericRtsp => "generic_rtsp",
@@ -65,6 +89,8 @@ impl Vendor {
             Self::Ezviz => "EZVIZ",
             Self::HikConnect => "Hik-Connect Team",
             Self::EzvizCloud => "EZVIZ Cloud",
+            Self::EzvizAccount => "EZVIZ account",
+            Self::HikConnectAccount => "Hik-Connect account",
             Self::DahuaEasy4ip => "Dahua P2P",
             Self::Imou => "Imou",
             Self::GenericRtsp => "Generic RTSP",

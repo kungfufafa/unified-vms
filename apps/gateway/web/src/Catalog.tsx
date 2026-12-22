@@ -3,7 +3,7 @@ import { api, ApiError, brands, message, type Brand, type Certificate, type Cert
 import { BrandCard, BrandMark, Icon, nativeBrands } from './Chrome';
 import { SitePicker } from './SiteMap';
 
-export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+export function Modal({ title, onClose, children, className }: { title: string; onClose: () => void; children: ReactNode; className?: string }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = ref.current;
@@ -11,7 +11,7 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
     // React's autoFocus runs before showModal; opening the dialog otherwise focuses Close.
     dialog?.querySelector<HTMLElement>('[autofocus], input:not([type="hidden"]), select')?.focus();
   }, []);
-  return <dialog ref={ref} aria-label={title} onCancel={event => { event.preventDefault(); onClose(); }}>
+  return <dialog ref={ref} className={className} aria-label={title} onCancel={event => { event.preventDefault(); onClose(); }}>
     <header className="dialog-header"><h2>{title}</h2><button type="button" className="icon-button" aria-label={`Close ${title}`} onClick={onClose}><Icon name="x" /></button></header><div className="dialog-body">{children}</div>
   </dialog>;
 }
@@ -75,9 +75,10 @@ export function DeviceForm({ device, sites, close, saved, initialBrand, initialA
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState({ error: false, text: '' });
   const [certificate, setCertificate] = useState<(Certificate & { expected?: string }) | null>(null);
-  const serial = mode === 'serial';
+  const password = useRef<HTMLInputElement>(null);
+  const serial = mode === 'serial', account = mode === 'account';
   const generic = brand === 'generic_rtsp';
-  const web = !serial && (brand === 'hikvision' || brand === 'dahua' || brand === 'onvif');
+  const web = mode === 'local' && (brand === 'hikvision' || brand === 'dahua' || brand === 'onvif');
   const cloud = serial && (brand === 'hikvision' || brand === 'ezviz');
   function changeBrand(next: Brand) {
     setBrand(next);
@@ -147,7 +148,14 @@ export function DeviceForm({ device, sites, close, saved, initialBrand, initialA
   return <Modal title={device ? 'Edit device' : 'Add device'} onClose={close}>
     {!device && <div className="wizard-steps">{(['brand', 'connect', 'review'] as const).map((value, index) => <span key={value} className={step === value ? 'active' : ''}><span className="step-number">{index + 1}</span>{value[0].toUpperCase() + value.slice(1)}</span>)}</div>}
     {step === 'brand' && <><p className="muted">Choose the brand of your recorder or camera.</p><div className="brand-grid">{nativeBrands.map(value => <BrandCard key={value} brand={value} onClick={() => { changeBrand(value); setStep('connect'); }} />)}</div><div className="actions"><button onClick={() => { changeBrand('onvif'); setStep('connect'); }}>ONVIF</button><button onClick={() => { changeBrand('generic_rtsp'); setStep('connect'); }}>Generic RTSP</button><button onClick={close}>Cancel</button></div></>}
-    <form onSubmit={submit} hidden={step !== 'connect'} onChange={() => setCertificate(null)}>
+    <form onSubmit={submit} hidden={step !== 'connect'} onChange={event => {
+      setCertificate(null);
+      setReview(null);
+      const field = event.target.getAttribute('name') ?? '';
+      if (password.current && (['brand', 'mode', 'host', 'http_port', 'rtsp_port', 'https'].includes(field) || (cloud && field === 'username'))) {
+        password.current.value = '';
+      }
+    }}>
       <fieldset disabled={busy}>
       <label>Name<input name="name" defaultValue={device?.name} required maxLength={120} /></label>
       <div className="form-row">
@@ -159,13 +167,14 @@ export function DeviceForm({ device, sites, close, saved, initialBrand, initialA
       <label>Connection<select name="mode" value={mode} disabled={!!device} onChange={event => setMode(event.target.value as Device['mode'])}>
         {brand !== 'imou' && <option value="local">Local IP</option>}
         {!generic && brand !== 'onvif' && <option value="serial">Serial number / P2P</option>}
+        {account && <option value="account">Through the linked account</option>}
       </select></label>
-      <label>{serial ? 'Serial number' : 'Hostname or IP'}<input name="host" defaultValue={device?.host ?? initialAddress} required /></label>
-      {!serial && <div className="form-row">
+      <label>{serial || account ? 'Serial number' : 'Hostname or IP'}<input name="host" defaultValue={device?.host ?? initialAddress} readOnly={account} required /></label>
+      {mode === 'local' && <div className="form-row">
         {web && <label>Web port<input name="http_port" type="number" min="1" max="65535" defaultValue={device?.http_port} placeholder={https ? '443' : '80'} /></label>}
         <label>RTSP port<input name="rtsp_port" type="number" min="1" max="65535" defaultValue={device?.rtsp_port} placeholder="554" /></label>
       </div>}
-      {web && <label className="check"><input type="checkbox" checked={https} onChange={event => setHttps(event.target.checked)} /> Use HTTPS for the device web API</label>}
+      {web && <label className="check"><input type="checkbox" name="https" checked={https} onChange={event => setHttps(event.target.checked)} /> Use HTTPS for the device web API</label>}
       {web && https && <section aria-label="HTTPS certificate">
         <div className="actions">
           <button type="button" onClick={event => { if (event.currentTarget.form) void certificateOperation('inspect', event.currentTarget.form); }}>Inspect HTTPS certificate</button>
@@ -179,11 +188,12 @@ export function DeviceForm({ device, sites, close, saved, initialBrand, initialA
           {certificate.reason && ` System verification: ${certificate.reason}`}
         </p>}
       </section>}
-      <label>{cloud ? 'Regional API domain' : 'Device username'}<input name="username" autoComplete="off" disabled={clearCredential}
-        placeholder={cloud ? (brand === 'hikvision' ? 'isgp-team.hikcentralconnect.com' : 'isgpopen.ezvizlife.com') : generic ? '' : 'admin'} /></label>
-      <label>{cloud ? 'Cloud access token' : brand === 'imou' ? 'Safety code or device password' : brand === 'ezviz' ? 'Verification code' : generic ? 'Device password (optional)' : 'Device password'}
-        <input name="password" type="password" autoComplete="new-password" disabled={clearCredential}
-          required={!device && !generic} placeholder={device ? 'Leave blank to keep current password' : undefined} /></label>
+      {!account && <label>{cloud ? 'Regional API domain' : 'Device username'}<input name="username" autoComplete="off" disabled={clearCredential}
+        placeholder={cloud ? (brand === 'hikvision' ? 'isgp-team.hikcentralconnect.com' : 'isgpopen.ezvizlife.com') : generic ? '' : 'admin'} /></label>}
+      <label>{account ? 'Verification code (only for encrypted video)' : cloud ? 'Cloud access token' : brand === 'imou' ? 'Safety code or device password' : brand === 'ezviz' ? 'Verification code' : generic ? 'Device password (optional)' : 'Device password'}
+        <input ref={password} name="password" type="password" autoComplete="new-password" disabled={clearCredential}
+          required={!device && !generic} placeholder={account ? 'Leave blank to keep it as it is' : device ? 'Leave blank to keep current password' : undefined} /></label>
+      {account && <p className="muted">Use the 6 capital letters on the camera’s label, or the video encryption password if you changed it in the vendor’s app. It is never the account’s password.</p>}
       {device && <label className="check"><input type="checkbox" checked={clearCredential}
         onChange={event => setClearCredential(event.target.checked)} /> Clear saved credentials</label>}
       {generic && <div className="form-row"><label>Main RTSP path<input name="live_path" defaultValue={device?.live_path ?? ''} placeholder="/live/main" required /></label>
@@ -192,7 +202,11 @@ export function DeviceForm({ device, sites, close, saved, initialBrand, initialA
       {!device && <p className="muted">{cloud ? 'Use a vendor-issued access token.' : brand === 'imou' ? 'For compatible Imou LAN streams, choose RTSP.' : generic ? 'Use a path starting with /, without a hostname or credentials.' : serial ? 'The device must be online with P2P enabled.' : 'The gateway must be able to reach the device on your network.'}</p>}
       {feedback.text && <p className={feedback.error ? 'error' : 'muted'} role={feedback.error ? 'alert' : 'status'}>{feedback.text}</p>}
       <div className="actions">
-        {!device && <button type="button" disabled={busy} onClick={() => setStep('brand')}>Back</button>}
+        {!device && <button type="button" disabled={busy} onClick={() => {
+          setReview(null);
+          if (password.current) password.current.value = '';
+          setStep('brand');
+        }}>Back</button>}
         <button type="submit" className="primary" disabled={busy}>{device ? 'Save device' : busy ? 'Testing connection…' : 'Test connection & review'}</button>
         <button type="button" onClick={close}>Cancel</button>
       </div>

@@ -4,18 +4,22 @@
 //! for security-relevant outcomes. Device credentials go to the OS secret store; SQLite only
 //! keeps the opaque [`CredentialRef`].
 //!
-//! Locks: never hold the database lock while talking to a device, to the OS password store
-//! or while hashing a password, and take them in the order `device_passwords`,
-//! `session_checked`, `session`, `db`. `audit` locks the database itself, so it is never
-//! called with the database guard held (the locks are not re-entrant).
+//! Locks: never hold the database lock while talking to a device or vendor service, to the OS
+//! password store or while hashing a password, and take them in the order `device_passwords`,
+//! `account_sessions`, `session_checked`, `session`, then `db` or `account_links`. Release
+//! session and pending sign-in locks before calling the vendor or password store.
+//! `audit` locks the database itself, so never call it with the database guard held.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod account_panel;
 mod device_health;
 mod devices;
+pub mod easy_connect;
 mod events;
 mod setup;
 #[cfg(test)]
 mod test_support;
+mod vendor_accounts;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,6 +36,15 @@ use vms_storage::{AuditEvent, AuditOutcome, Database, NewAuditEvent};
 use vms_vendors::{DeviceContext, HttpClient, StreamDescriptor, adapter_for};
 
 pub use devices::{AlarmWatch, CredentialChange};
+pub use vendor_accounts::{
+    AccountCapabilities, AccountImportOutcome, AccountImportReport, AccountImportRequest,
+    AccountSummary, LinkProgress, LinkPrompt, LinkRequest,
+};
+pub use vms_storage::SyncCounts;
+pub use vms_vendors::{
+    AccountConnector, AccountLogin, CodePrompt, EzvizFamilyConnector, InstallationId,
+    LinkedAccount, ListedChannel, ListedDevice, PendingSignIn, PromptImage, SignInStep,
+};
 
 /// How long one talk to a device lasts at most.
 pub const TALK_LIMIT: Duration = Duration::from_secs(120);
@@ -80,6 +93,25 @@ pub struct Session {
     pub grants: Vec<Grant>,
 }
 
+/// Who is signed in to one [`AppService`], and which login this is.
+struct SignedIn {
+    login: LoginId,
+    user: User,
+    grants: Vec<Grant>,
+}
+
+/// One login of one [`AppService`], equal only to its own clones. Re-reading the grants
+/// keeps it; signing out or in again ends it, so work that outlives a vendor call can tell
+/// whether the login that started it still holds.
+#[derive(Clone, Debug)]
+pub(crate) struct LoginId(Arc<()>);
+
+impl PartialEq for LoginId {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// Login credentials kept in the OS secret store for the login screen's "Remember me" option.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RememberedLogin {
@@ -99,7 +131,7 @@ pub struct AppService {
     diagnostics: Journal,
     secrets: Arc<dyn SecretStore>,
     http: Arc<HttpClient>,
-    session: RwLock<Option<Session>>,
+    session: RwLock<Option<SignedIn>>,
     /// When the session's account and grants were last re-read; `None` forces a re-read.
     session_checked: Mutex<Option<Instant>>,
     /// Held by everything that saves, puts back or deletes device passwords (setup imports,
@@ -109,6 +141,19 @@ pub struct AppService {
     /// a time.
     device_passwords: Arc<Mutex<()>>,
     alarm_credential_versions: Arc<Mutex<HashMap<DeviceId, u64>>>,
+    /// Vendor account connectors, one per provider (see `vendor_accounts`).
+    account_connectors: Arc<Vec<Arc<dyn AccountConnector>>>,
+    /// Held while a vendor account session is saved, renewed, marked or deleted, so an
+    /// unlinked account's session never comes back and a renewal never overwrites a newer
+    /// sign-in.
+    account_sessions: Arc<Mutex<()>>,
+    /// Held while a vendor renews an account session: each renewal works once.
+    account_renewals: Arc<Mutex<()>>,
+    /// Account cameras whose video just failed, so retries don't reach the vendor.
+    account_video_holds: Arc<vendor_accounts::video::VideoHolds>,
+    /// Account sign-ins of this session waiting for a one-time code. Never shared with
+    /// another session.
+    account_links: Mutex<Vec<vendor_accounts::PendingLink>>,
 }
 
 /// How long a sign-in may run on cached grants before revocations are picked up.
@@ -121,6 +166,13 @@ const SESSION_REFRESH: Duration = if cfg!(test) {
 
 impl AppService {
     pub fn new(db: Database, secrets: Arc<dyn SecretStore>) -> Self {
+        if std::env::var("UVMS_ENABLE_LEGACY_P2P").as_deref() == Ok("1")
+            && secrets.is_persistent()
+            && !vms_vendors::p2p_available()
+            && vms_vendors::load_p2p_profile(secrets.as_ref()).is_err()
+        {
+            tracing::warn!("P2P disabled. The host service profile is unavailable.");
+        }
         let db = Arc::new(Mutex::new(db));
         let pins = Arc::clone(&db);
         let http = HttpClient::new(vms_vendors::DEFAULT_HTTP_TIMEOUT).with_certificate_pins(
@@ -135,6 +187,11 @@ impl AppService {
             session_checked: Mutex::new(None),
             device_passwords: Arc::new(Mutex::new(())),
             alarm_credential_versions: Arc::new(Mutex::new(HashMap::new())),
+            account_connectors: Arc::new(Vec::new()),
+            account_sessions: Arc::new(Mutex::new(())),
+            account_renewals: Arc::new(Mutex::new(())),
+            account_video_holds: Arc::default(),
+            account_links: Mutex::new(Vec::new()),
         }
     }
 
@@ -154,6 +211,11 @@ impl AppService {
             session_checked: Mutex::new(None),
             device_passwords: Arc::clone(&self.device_passwords),
             alarm_credential_versions: Arc::clone(&self.alarm_credential_versions),
+            account_connectors: Arc::clone(&self.account_connectors),
+            account_sessions: Arc::clone(&self.account_sessions),
+            account_renewals: Arc::clone(&self.account_renewals),
+            account_video_holds: Arc::clone(&self.account_video_holds),
+            account_links: Mutex::new(Vec::new()),
         }
     }
 
@@ -341,10 +403,26 @@ impl AppService {
                 let _ = self.secrets.delete(r);
             }
         }
+        let accounts = self.db.lock().vendor_accounts().unwrap_or_default();
+        for account in &accounts {
+            let _ = self.secrets.delete(&account.credential_ref);
+        }
         self.secrets.clear_app_credentials()?;
         *self.session_checked.lock() = None;
-        *self.session.write() = None;
+        self.replace_login(None);
         self.db.lock().reset()
+    }
+
+    fn replace_login(&self, next: Option<SignedIn>) -> Option<SignedIn> {
+        let (ended, pending) = {
+            let mut session = self.session.write();
+            let ended = std::mem::replace(&mut *session, next);
+            (ended, std::mem::take(&mut *self.account_links.lock()))
+        };
+        for link in pending {
+            self.cancel_pending(link);
+        }
+        ended
     }
 
     /// Signs `user` in: reads its grants, audits "auth.login" with `detail` and makes it the
@@ -359,13 +437,17 @@ impl AppService {
             AuditOutcome::Success,
             detail,
         );
-        *self.session.write() = Some(session.clone());
+        self.replace_login(Some(SignedIn {
+            login: LoginId(Arc::new(())),
+            user: session.user.clone(),
+            grants: session.grants.clone(),
+        }));
         *self.session_checked.lock() = Some(Instant::now());
         Ok(session)
     }
 
     pub fn logout(&self) {
-        if let Some(s) = self.session.write().take() {
+        if let Some(s) = self.replace_login(None) {
             self.audit(
                 Some(&s.user),
                 "auth.logout",
@@ -385,7 +467,12 @@ impl AppService {
         if last.is_some_and(|t| t.elapsed() < SESSION_REFRESH) {
             return;
         }
-        let Some(id) = self.session.read().as_ref().map(|s| s.user.id.clone()) else {
+        let Some((login, id)) = self
+            .session
+            .read()
+            .as_ref()
+            .map(|s| (s.login.clone(), s.user.id.clone()))
+        else {
             return;
         };
         let fresh = {
@@ -395,15 +482,16 @@ impl AppService {
                 .ok()
                 .and_then(|us| us.into_iter().map(|s| s.user).find(|u| u.id == id));
             match user {
-                Some(user) if !user.disabled => db
-                    .grants(&user.id)
-                    .ok()
-                    .map(|grants| Session { user, grants }),
+                Some(user) if !user.disabled => db.grants(&user.id).ok().map(|grants| SignedIn {
+                    login: login.clone(),
+                    user,
+                    grants,
+                }),
                 _ => None,
             }
         };
         let mut s = self.session.write();
-        if s.as_ref().is_some_and(|x| x.user.id == id) {
+        if s.as_ref().is_some_and(|x| x.login == login) {
             *s = fresh;
         }
         *last = Some(Instant::now());
@@ -412,6 +500,35 @@ impl AppService {
     pub fn current_user(&self) -> Option<User> {
         self.refresh_session();
         self.session.read().as_ref().map(|s| s.user.clone())
+    }
+
+    /// The login of this session, re-read like [`AppService::current_user`].
+    pub(crate) fn current_login(&self) -> VmsResult<LoginId> {
+        self.refresh_session();
+        self.session
+            .read()
+            .as_ref()
+            .map(|s| s.login.clone())
+            .ok_or(VmsError::Unauthenticated)
+    }
+
+    /// Holds the original login for one local change. No network, password store
+    /// or nested authorization calls while this guard is held.
+    fn login_guard(
+        &self,
+        login: &LoginId,
+    ) -> VmsResult<parking_lot::RwLockReadGuard<'_, Option<SignedIn>>> {
+        self.refresh_session();
+        let session = self.session.read();
+        match session.as_ref() {
+            Some(s) if s.login == *login => Ok(session),
+            Some(_) => Err(VmsError::Cancelled),
+            None => Err(VmsError::Unauthenticated),
+        }
+    }
+
+    fn check_login(&self, login: &LoginId) -> VmsResult<()> {
+        self.login_guard(login).map(drop)
     }
 
     /// Check permission for the signed-in user; denials are audited.
@@ -597,8 +714,17 @@ impl AppService {
         let user = self.authorize(Action::ManageDevice, &AccessTarget::global())?;
         let devices = self.db.lock().devices(None);
         let result = devices.and_then(|devices| {
+            // Both reports are counters and fixed names; neither names the device.
+            let connections = devices.iter().filter_map(|d| {
+                let p2p = vms_vendors::p2p_report(d);
+                let relay = vms_vendors::relay_report(&d.id);
+                (p2p.is_some() || relay.is_some()).then(
+                    || serde_json::json!({ "vendor": d.vendor, "p2p": p2p, "account_video": relay }),
+                )
+            });
+            let counted = devices.iter().map(|d| (d.vendor, d.kind));
             self.diagnostics
-                .bundle(service, devices.into_iter().map(|d| (d.vendor, d.kind)))
+                .bundle(service, counted, connections)
                 .map_err(|_| VmsError::Internal("Could not build diagnostics bundle.".into()))
         });
         self.audit(
@@ -852,7 +978,10 @@ impl AppService {
             return Err(VmsError::device(refusal.problem(), refusal.detail()));
         }
         let channels = self.db.lock().channels(&device.id)?;
-        let ctx = DeviceContext::new(device, credential, &self.http).with_channels(&channels);
+        let source = self.account_source(device, credential);
+        let ctx = DeviceContext::new(device, credential, &self.http)
+            .with_channels(&channels)
+            .with_account(source.as_ref().map(|s| s as _));
         let result = f(&ctx);
         if let (Err(e), Some(credential)) = (&result, credential)
             && refused_sign_in(e)
@@ -867,13 +996,15 @@ impl AppService {
     /// Only the device's own entry ([`CredentialRef::for_device`]) is ever read. A Hikvision,
     /// Dahua or EZVIZ device without a reference, a reference that isn't its own, and an
     /// entry missing from the store are `Device{PasswordMissing}`; a store that can't be read
-    /// is `Device{SecretStoreUnavailable}`. A Generic RTSP device may have no password
-    /// (`Ok(None)`). Never call it with the database lock held.
+    /// is `Device{SecretStoreUnavailable}`. A Generic RTSP device may have no password, and a
+    /// camera of a vendor account no verification code (`Ok(None)`). Never call it with the database lock held.
     fn saved_credential(&self, device: &Device) -> VmsResult<Option<DeviceCredential>> {
         let own = CredentialRef::for_device(&device.id);
         let missing = |detail: &str| VmsError::device(DeviceProblem::PasswordMissing, detail);
         match &device.credential_ref {
-            None if device.vendor == Vendor::GenericRtsp => Ok(None),
+            None if device.vendor == Vendor::GenericRtsp || device.vendor.uses_account() => {
+                Ok(None)
+            }
             None => Err(missing("no password is saved for this device")),
             Some(key) if *key != own => Err(missing(
                 "the saved password reference doesn't belong to this device",
@@ -883,6 +1014,22 @@ impl AppService {
                 None => Err(missing("the password store has no entry for this device")),
             },
         }
+    }
+
+    /// The linked accounts `device` is reached through, when its vendor needs one.
+    pub(crate) fn account_source<'a>(
+        &'a self,
+        device: &'a Device,
+        credential: Option<&'a DeviceCredential>,
+    ) -> Option<vendor_accounts::video::LinkedSource<'a>> {
+        device
+            .vendor
+            .uses_account()
+            .then(|| vendor_accounts::video::LinkedSource {
+                app: self,
+                device,
+                code: credential.map(|c| &c.password),
+            })
     }
 
     pub fn channels(&self, device: &DeviceId) -> VmsResult<Vec<Channel>> {

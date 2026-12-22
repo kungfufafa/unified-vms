@@ -127,6 +127,40 @@ impl Backend {
         }
     }
 
+    pub fn connection_options(
+        &self,
+        brand: Vendor,
+    ) -> vms_application::easy_connect::ConnectionOptions {
+        use vms_application::easy_connect::{Network, methods};
+        let network = match self {
+            Self::Local(_) => Network::Desktop,
+            Self::Remote(gateway) => Network::Gateway {
+                p2p_available: gateway.p2p_available(),
+            },
+        };
+        methods(brand, network)
+    }
+
+    pub fn create_site(&self, site: Site) -> VmsResult<Site> {
+        match self {
+            Self::Local(app) => {
+                app.save_site(&site)?;
+                Ok(site)
+            }
+            Self::Remote(gateway) => gateway.create_site(&site),
+        }
+    }
+
+    pub fn account_panel(
+        &self,
+        action: vms_application::account_panel::AccountAction,
+    ) -> VmsResult<vms_application::account_panel::AccountPanel> {
+        match self {
+            Self::Local(app) => app.account_panel(action),
+            Self::Remote(gateway) => gateway.account_panel(action),
+        }
+    }
+
     pub fn can_connect_devices(&self) -> bool {
         match self {
             Self::Local(app) => app.can(Action::ManageDevice),
@@ -370,13 +404,51 @@ impl Backend {
         device: &Device,
         credential: Option<&DeviceCredential>,
         existing: Option<&DeviceId>,
+        path: Option<&str>,
+        stop: Arc<AtomicBool>,
     ) -> VmsResult<ProbeResult> {
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(VmsError::Cancelled);
+        }
         match self {
-            Self::Local(app) => app.test_device(device, credential, existing),
-            Self::Remote(gateway) if existing.is_none() => gateway.test_device(device, credential),
+            Self::Local(app) => app.test_device_cancellable(
+                device,
+                credential,
+                existing,
+                path.map(|main| (main, None)),
+                Some(stop),
+            ),
+            Self::Remote(gateway) if existing.is_none() => match path {
+                Some(path) => gateway.test_rtsp_device(device, path, credential, &stop),
+                None => gateway.test_device(device, credential, &stop),
+            },
             Self::Remote(_) => Err(VmsError::Validation(
                 "Editing connections is not available in desktop gateway mode.".into(),
             )),
+        }
+    }
+
+    pub fn preview_device(
+        &self,
+        device: &Device,
+        credential: Option<&DeviceCredential>,
+        probe: &ProbeResult,
+        index: u32,
+        cancelled: &AtomicBool,
+    ) -> VmsResult<vms_media::Frame> {
+        match self {
+            Self::Local(app) => app.preview_device(device, credential, probe, index, cancelled),
+            Self::Remote(gateway) => gateway.preview_device(device, probe, index, cancelled),
+        }
+    }
+
+    pub fn discard_test(&self, device: &Device) {
+        if let Self::Remote(gateway) = self {
+            gateway.discard_test(&device.id);
+        } else if device.vendor.uses_p2p() {
+            let device = device.clone();
+            let _ =
+                std::thread::Builder::new().spawn(move || vms_vendors::discard_p2p_draft(&device));
         }
     }
 
@@ -386,22 +458,13 @@ impl Backend {
         device: &mut Device,
         credential: Option<&DeviceCredential>,
         probe: &ProbeResult,
+        inventory_only: bool,
     ) -> VmsResult<Vec<Channel>> {
         match self {
             Self::Local(app) => app.add_device(site, device, credential, probe),
-            Self::Remote(gateway) => gateway.add_device(site, device, credential, probe),
-        }
-    }
-
-    pub fn test_rtsp_device(
-        &self,
-        draft: &Device,
-        path: &str,
-        credential: Option<&DeviceCredential>,
-    ) -> VmsResult<ProbeResult> {
-        match self {
-            Self::Local(app) => app.test_rtsp_device(draft, path, credential),
-            Self::Remote(gateway) => gateway.test_rtsp_device(draft, path, credential),
+            Self::Remote(gateway) => {
+                gateway.add_device(site, device, credential, probe, inventory_only)
+            }
         }
     }
 

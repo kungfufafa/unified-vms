@@ -400,6 +400,7 @@ mod tests {
     #[test]
     fn found_devices_read_brand_then_model() {
         let dev = |model: Option<&str>, vendor| Discovered {
+            serial: None,
             address: "192.168.1.64".into(),
             model: model.map(str::to_string),
             vendor,

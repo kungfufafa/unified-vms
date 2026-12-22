@@ -10,6 +10,8 @@
 //! just saved.
 
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use vms_domain::*;
 use vms_security::{DeviceCredential, redact_text};
@@ -268,6 +270,18 @@ impl AppService {
         existing: Option<&DeviceId>,
         paths: Option<(&str, Option<&str>)>,
     ) -> VmsResult<ProbeResult> {
+        self.test_device_cancellable(draft, credential, existing, paths, None)
+    }
+
+    /// Each test shares the session's HTTP pool, but owns its cancellation signal.
+    pub fn test_device_cancellable(
+        &self,
+        draft: &Device,
+        credential: Option<&DeviceCredential>,
+        existing: Option<&DeviceId>,
+        paths: Option<(&str, Option<&str>)>,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> VmsResult<ProbeResult> {
         let (user, saved) = match existing {
             Some(id) => {
                 let found = self.db.lock().device(id);
@@ -293,15 +307,17 @@ impl AppService {
                 _ => {}
             }
         }
-        let result = self.probe_draft(&draft, credential, saved.as_ref(), paths);
+        let result = self.probe_draft(&draft, credential, saved.as_ref(), paths, cancelled);
         if result.is_ok() {
             lift_rejections(&draft);
+        } else if saved.is_none() {
+            vms_vendors::discard_p2p_draft(&draft);
         }
         let target = saved.as_ref().map_or(&draft.id, |d| &d.id);
         let detail = format!(
             "vendor={} host={} result={}",
             draft.vendor.as_str(),
-            draft.host,
+            audit_host(&draft),
             result_code(&result)
         );
         self.audit(
@@ -361,6 +377,7 @@ impl AppService {
         credential: Option<&DeviceCredential>,
         saved: Option<&Device>,
         paths: Option<(&str, Option<&str>)>,
+        cancelled: Option<Arc<AtomicBool>>,
     ) -> VmsResult<ProbeResult> {
         let stored;
         let credential = match (credential, saved) {
@@ -389,8 +406,17 @@ impl AppService {
         {
             return Err(VmsError::Validation("A main RTSP path is required.".into()));
         }
-        let ctx = DeviceContext::new(draft, credential, &self.http).with_channels(&channels);
-        let result = adapter_for(draft.vendor).probe(&ctx);
+        let scoped = cancelled.map(|stop| self.http.for_probe(stop));
+        let http = scoped.as_ref().unwrap_or(&self.http);
+        http.check_active()?;
+        let source = self.account_source(draft, credential);
+        let ctx = DeviceContext::new(draft, credential, http)
+            .with_channels(&channels)
+            .with_account(source.as_ref().map(|s| s as _));
+        let result = adapter_for(draft.vendor).probe(&ctx).and_then(|probe| {
+            http.check_active()?;
+            Ok(probe)
+        });
         if let Some(credential) = credential {
             match &result {
                 Ok(probe) => note_passed(draft, credential, probe),
@@ -483,7 +509,7 @@ impl AppService {
         let detail = format!(
             "vendor={} host={} http_port={} rtsp_port={} https={} channels={} credential={}",
             device.vendor.as_str(),
-            device.host,
+            audit_host(device),
             device.http_port,
             device.rtsp_port,
             device.https,
@@ -823,8 +849,10 @@ impl AppService {
             (device, credential)
         };
         let channels = self.db.lock().channels(id)?;
-        let ctx =
-            DeviceContext::new(&device, credential.as_ref(), &self.http).with_channels(&channels);
+        let source = self.account_source(&device, credential.as_ref());
+        let ctx = DeviceContext::new(&device, credential.as_ref(), &self.http)
+            .with_channels(&channels)
+            .with_account(source.as_ref().map(|s| s as _));
         // A refusal on an obsolete path says nothing about the other streams.
         let probe = adapter_for(device.vendor).probe(&ctx)?;
         let _passwords = self.device_passwords.lock();
@@ -1048,10 +1076,13 @@ impl AppService {
         } else if probe.is_some() {
             lift_rejections(&updated);
         }
+        if readdressed || !matches!(credential, CredentialChange::Keep) {
+            vms_vendors::release_p2p(&stored);
+        }
         let detail = format!(
             "host={}->{} http_port={}->{} rtsp_port={}->{} https={}->{} credential={}",
-            stored.host,
-            updated.host,
+            audit_host(&stored),
+            audit_host(&updated),
             stored.http_port,
             updated.http_port,
             stored.rtsp_port,
@@ -1102,6 +1133,8 @@ impl AppService {
             );
             return Err(e);
         }
+        vms_vendors::release_p2p(&device);
+        vms_vendors::close_relays(|k| k.device == *id);
         let credential = if self.forget_secret(&CredentialRef::for_device(id)) {
             "deleted"
         } else {
@@ -1162,7 +1195,7 @@ impl AppService {
 
     /// The name of the saved device `device` would duplicate: the same id, the same host and
     /// web port, or the same brand and serial number. `except` is the device being edited.
-    fn added_as(
+    pub(crate) fn added_as(
         db: &Database,
         device: &Device,
         serial: Option<&str>,
@@ -1171,7 +1204,8 @@ impl AppService {
         let serial = serial.map(str::trim).filter(|s| !s.is_empty());
         let same_serial = |d: &Device| {
             serial.is_some_and(|s| {
-                d.vendor == device.vendor
+                crate::easy_connect::connection_options(d.vendor).brand
+                    == crate::easy_connect::connection_options(device.vendor).brand
                     && d.serial
                         .as_deref()
                         .is_some_and(|x| x.trim().eq_ignore_ascii_case(s))
@@ -1246,6 +1280,14 @@ fn web_port(device: &Device) -> u16 {
         device.rtsp_port
     } else {
         device.http_port
+    }
+}
+
+fn audit_host(device: &Device) -> &str {
+    if device.vendor.uses_serial() {
+        "[serial]"
+    } else {
+        &device.host
     }
 }
 
@@ -1374,7 +1416,7 @@ fn path_after_probe(
 }
 
 /// A camera of the device that isn't saved yet, with the probed name and stream paths.
-fn new_channel(device: &DeviceId, found: &ProbedChannel) -> VmsResult<Channel> {
+pub(crate) fn new_channel(device: &DeviceId, found: &ProbedChannel) -> VmsResult<Channel> {
     let mut channel = Channel::new(device.clone(), found.index, camera_name(found))?;
     channel.onvif_source_token = found.onvif_source_token.clone();
     channel.live_path_override = valid_path(found.live_path.clone());
@@ -2102,7 +2144,10 @@ mod tests {
         let mut same_id = recorder(&site);
         same_id.id = d.id.clone();
         same_id.host = "192.168.1.40".into();
-        for mut dup in [same_place, same_serial, same_id] {
+        let mut other_transport = recorder(&site);
+        other_transport.vendor = Vendor::HikConnect;
+        other_transport.host = "DS7608-0001".into();
+        for mut dup in [same_place, same_serial, same_id, other_transport] {
             assert_eq!(
                 svc.add_device(None, &mut dup, Some(&cred()), &probe)
                     .unwrap_err(),

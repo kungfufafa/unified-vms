@@ -374,6 +374,7 @@ impl VendorAdapter for DahuaAdapter {
         result.device_time = device_time;
         result.warnings = warnings;
         result.rtsp = live.status;
+        result.management_refused = !rtsp_allowed;
         result.verified_stream = live.proven;
         Ok(result)
     }
@@ -903,6 +904,7 @@ mod tests {
         assert_eq!(r.kind, DeviceKind::IpCamera);
         assert_eq!(r.warnings, [LIMITED_ACCOUNT]);
         assert_eq!(r.rtsp, RtspStatus::NotChecked);
+        assert!(r.management_refused);
         assert_eq!(r.channels, [ProbedChannel::new(1, "Channel 1")]);
         assert_eq!(http.credentialed(), 2);
         assert_eq!(rtsp.connections(), 0);

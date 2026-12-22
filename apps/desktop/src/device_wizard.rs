@@ -1,11 +1,18 @@
 //! Adding, editing, checking and removing devices (spec §6.2).
 //!
-//! The wizard is a [`Dialog`]: Add goes Brand → Connect → Review, Edit is one form. Calls
-//! that talk to a device or the password store run on the background executor. Each task
-//! carries a number from [`Root::next_gen`]; its result counts only while the dialog still
-//! waits for that number and, for a connection test, while the form still holds exactly the
-//! values that were tested. The rules themselves live in [`crate::device_rules`].
+//! The wizard is a [`Dialog`]. Add starts with how to connect (the guided flow in
+//! [`guided`]: an account, a search, a label or an address), then Connect → Review; Advanced
+//! setup, or the classic wizard chosen in Settings, goes Brand → Connect → Review as before.
+//! Edit is one form. Calls that talk to a device or the password store run on the background
+//! executor. Each task carries a number from [`Root::next_gen`]; its result counts only while
+//! the dialog still waits for that number and, for a connection test, while the form still
+//! holds exactly the values that were tested. The rules themselves live in
+//! [`crate::device_rules`] and [`crate::connect_rules`].
+mod guided;
+
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -15,6 +22,9 @@ use vms_domain::{
     VmsError, VmsResult, validate_host, validate_name,
 };
 
+use crate::connect_rules::{
+    CLASSIC_FILE, Method, first_channel, label_brand, may_save, parse_classic, preview_allowed,
+};
 use crate::device_rules::*;
 use crate::dialog::{Dialog, DialogFrame};
 use crate::problem_text::{edit_problem_text, error_text, message, sentence};
@@ -22,9 +32,39 @@ use crate::root::{DeviceHealth, RecState, Root, SidebarRow, input};
 use crate::text_input::{Edited, TextInput};
 use crate::theme::*;
 use crate::tile::{LIVE_CHECK_FAILED, Tile, Want};
+#[cfg(test)]
+pub(crate) use guided::PictureState;
+use guided::{GUIDED_STEPS, Guided};
 
 /// Step labels of Add.
 const STEPS: [&str; 3] = ["Brand", "Connect", "Review"];
+
+thread_local! {
+    /// The choice of [`classic_wizard`], once read from its file.
+    static CLASSIC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether Add device opens the classic wizard (brand first) instead of the guided one.
+/// Settings switches it; saved devices are the same either way.
+pub fn classic_wizard() -> bool {
+    CLASSIC.get().unwrap_or_else(|| {
+        let classic = std::fs::read_to_string(crate::data_dir().join(CLASSIC_FILE))
+            .is_ok_and(|text| parse_classic(&text));
+        CLASSIC.set(Some(classic));
+        classic
+    })
+}
+
+/// Saves the choice of [`classic_wizard`]. It holds for this run even when the file can't be
+/// written.
+pub fn set_classic_wizard(classic: bool) -> std::io::Result<()> {
+    CLASSIC.set(Some(classic));
+    crate::setup_transfer::write_atomically(
+        &crate::data_dir().join(CLASSIC_FILE),
+        if classic { "classic" } else { "guided" }.as_bytes(),
+    )
+}
+
 const PORT_RANGE: &str = "Use a port from 1 to 65535";
 /// Site names longer than this (in characters) may not fit a chip and get a tooltip.
 const LONG_CHIP: usize = 32;
@@ -37,11 +77,41 @@ pub enum WizardMode {
 }
 
 /// Where Add is. Edit is a single form and stays on `Connect`.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
+    /// Guided: how to connect.
+    Method,
+    /// Guided: what each brand's account offers, with a route that works.
+    Account,
+    /// Guided: create a site before linking an account.
+    AccountSite,
+    /// Guided: the devices a search of the network found, to tick.
+    Find,
+    /// Guided: the serial number from a label photo or typed, and where it leads.
+    Label,
+    /// Guided: the addresses the password goes to, confirmed before it's asked.
+    Destinations,
+    /// Guided: one username and password for several confirmed devices.
+    Bulk,
     Brand,
     Connect,
     Review,
+}
+
+/// The dialog owns the stop signal while a worker is testing a device.
+#[derive(Default)]
+pub struct RunningProbe {
+    stop: Arc<AtomicBool>,
+    remote: Option<(Arc<crate::gateway::Gateway>, DeviceId)>,
+}
+
+impl Drop for RunningProbe {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some((gateway, draft)) = &self.remote {
+            gateway.discard_test(draft);
+        }
+    }
 }
 
 /// The connection test of the form.
@@ -51,6 +121,7 @@ pub enum TestState {
     Running {
         generation: u64,
         tried: Box<Snapshot>,
+        guard: RunningProbe,
     },
     Failed(Box<Failure>),
     Passed(Box<Tested>),
@@ -124,6 +195,7 @@ mod tests {
         let mut running = TestState::Running {
             generation: 3,
             tried: Box::new(tried.clone()),
+            guard: super::RunningProbe::default(),
         };
         running.clear_before(3, 2);
         assert!(matches!(running, TestState::Running { generation: 3, .. }));
@@ -172,6 +244,8 @@ enum Field {
     SiteTz,
     SiteLatitude,
     SiteLongitude,
+    /// The typed serial number of the guided label step.
+    Serial,
 }
 
 /// The device wizard (Add) and the Edit form.
@@ -228,6 +302,8 @@ pub struct DeviceWizard {
     opened: u64,
     /// The time zone of a new site started with this computer's.
     tz_prefilled: bool,
+    /// Add: the guided flow, `None` in the classic wizard.
+    pub guided: Option<Box<Guided>>,
     _edits: Vec<Subscription>,
 }
 
@@ -331,9 +407,9 @@ fn default_account(vendor: Vendor) -> &'static str {
 }
 
 fn keep_placeholder(vendor: Vendor) -> &'static str {
-    if vendor.uses_serial() && !vendor.uses_p2p() {
+    if vendor.uses_access_token() {
         "Leave empty to keep the saved token"
-    } else if matches!(vendor, Vendor::Ezviz | Vendor::Imou) {
+    } else if asks_code(vendor) || vendor == Vendor::Imou {
         "Leave empty to keep the saved code"
     } else {
         "Leave empty to keep the saved password"
@@ -347,6 +423,11 @@ fn watch(cx: &mut Context<Root>, input: &Entity<TextInput>, field: Field) -> Sub
 }
 
 impl DeviceWizard {
+    fn clear_typed_secret(&mut self, cx: &mut Context<Root>) {
+        self.pass.update(cx, |input, cx| input.set_text("", cx));
+        self.errors.remove(&Field::Pass);
+    }
+
     fn new(
         mode: WizardMode,
         base: Device,
@@ -358,7 +439,7 @@ impl DeviceWizard {
         let vendor = base.vendor;
         let has_password = edit && base.credential_ref.is_some();
         // A saved username is read in the background; until then the field is empty.
-        let user_text = if has_password && vendor != Vendor::Ezviz {
+        let user_text = if has_password && !asks_code(vendor) {
             ""
         } else {
             default_account(vendor)
@@ -434,6 +515,7 @@ impl DeviceWizard {
             has_password,
             opened: 0,
             tz_prefilled: local_tz.is_some(),
+            guided: None,
             _edits: edits,
         }
     }
@@ -442,15 +524,61 @@ impl DeviceWizard {
         matches!(self.test, TestState::Running { .. })
     }
 
+    fn invalidate_running_test(&mut self) {
+        self.stale = self.running();
+        if self.stale {
+            self.test = TestState::Idle;
+        }
+    }
+
+    /// Whether the wizard waits for a task it can't be dismissed during: a save, a label
+    /// photo being read or an import of several devices.
+    pub fn busy(&self) -> bool {
+        self.saving.is_some()
+            || self.photo_scan.is_some()
+            || self
+                .guided
+                .as_ref()
+                .and_then(|g| g.accounts.as_ref())
+                .is_some_and(|f| f.busy())
+            || self.guided.as_ref().is_some_and(|g| g.importing())
+    }
+
+    /// Connect and Review show the guided parts: the adapter choice and the picture.
+    fn guides(&self) -> bool {
+        self.mode == WizardMode::Add && self.guided.as_ref().is_some_and(|g| g.guides())
+    }
+
+    /// The step labels of the progress line and the index of `step` in them.
+    fn marks(&self, step: Step) -> (&'static [&'static str], usize) {
+        if self.guides() {
+            let at = match step {
+                Step::Method => 0,
+                Step::Connect | Step::Bulk => 2,
+                Step::Review => 3,
+                _ => 1,
+            };
+            (&GUIDED_STEPS, at)
+        } else {
+            let at = match step {
+                Step::Connect => 1,
+                Step::Review => 2,
+                _ => 0,
+            };
+            (&STEPS, at)
+        }
+    }
+
     fn ezviz(&self) -> bool {
         self.base.vendor == Vendor::Ezviz
     }
 
-    /// Whether the form asks for a username. EZVIZ cameras have one fixed account, and so
-    /// do Imou cameras ("admin"): theirs shows only when another one was saved.
+    /// Whether the form asks for a username. EZVIZ cameras have one fixed account, cameras of
+    /// a linked account have none, and Imou cameras have "admin": theirs shows only when
+    /// another one was saved.
     fn asks_username(&self, cx: &App) -> bool {
         match self.base.vendor {
-            Vendor::Ezviz => false,
+            vendor if asks_code(vendor) => false,
             Vendor::Imou => {
                 let user = self.user.read(cx).text();
                 !matches!(user.trim(), "" | "admin")
@@ -463,7 +591,9 @@ impl DeviceWizard {
     pub fn focus_order(&self, cx: &App) -> Vec<FocusHandle> {
         let mut order = Vec::new();
         let connection = |order: &mut Vec<FocusHandle>| {
-            order.push(self.host.focus_handle(cx));
+            if !self.base.vendor.uses_account() {
+                order.push(self.host.focus_handle(cx));
+            }
             if self.asks_username(cx) {
                 order.push(self.user.focus_handle(cx));
             }
@@ -479,7 +609,47 @@ impl DeviceWizard {
             }
         };
         match (self.mode, self.step) {
-            (WizardMode::Add, Step::Brand) => {}
+            (WizardMode::Add, Step::Brand | Step::Method | Step::Find | Step::Destinations) => {}
+            (WizardMode::Add, Step::Account) => {
+                if let Some(flow) = self.guided.as_ref().and_then(|g| g.accounts.as_ref()) {
+                    order.extend(flow.focus_order(cx));
+                }
+            }
+            (WizardMode::Add, Step::AccountSite) => {
+                order.push(self.site_name.focus_handle(cx));
+                order.push(self.site_tz.focus_handle(cx));
+            }
+            (WizardMode::Add, Step::Label) => {
+                if let Some(g) = self
+                    .guided
+                    .as_ref()
+                    .filter(|g| g.brand.is_some() && g.serial.is_none())
+                {
+                    order.push(g.serial_input.focus_handle(cx));
+                }
+            }
+            (WizardMode::Add, Step::Bulk) => {
+                // As the import step shows them: the account and site before it starts, then
+                // only the password, to change after a failure.
+                use crate::connect_rules::ItemOutcome;
+                let bulk = self.guided.as_ref().and_then(|g| g.bulk.as_ref());
+                let items = bulk.map_or(&[][..], |b| b.items.as_slice());
+                let started = items.iter().any(|i| i.outcome != ItemOutcome::Waiting);
+                let running = bulk.is_some_and(|b| b.running.is_some());
+                let failed = items
+                    .iter()
+                    .any(|i| matches!(i.outcome, ItemOutcome::Failed { .. }));
+                if !started {
+                    order.push(self.user.focus_handle(cx));
+                    order.push(self.pass.focus_handle(cx));
+                    if self.site_choice == Some(SiteChoice::New) {
+                        order.push(self.site_name.focus_handle(cx));
+                        order.push(self.site_tz.focus_handle(cx));
+                    }
+                } else if failed && !running {
+                    order.push(self.pass.focus_handle(cx));
+                }
+            }
             (WizardMode::Add, Step::Connect) => connection(&mut order),
             (WizardMode::Add, Step::Review) => {
                 order.push(self.name.focus_handle(cx));
@@ -510,6 +680,7 @@ impl DeviceWizard {
             Field::SiteTz => &self.site_tz,
             Field::SiteLatitude => &self.site_latitude,
             Field::SiteLongitude => &self.site_longitude,
+            Field::Serial => self.guided.as_ref().map_or(&self.host, |g| &g.serial_input),
         }
     }
 
@@ -604,13 +775,17 @@ impl DeviceWizard {
         let (Some(host), Some(video), true) = (host, video, errors.is_empty()) else {
             return Err(errors);
         };
-        let user = if ezviz {
+        let user = if asks_code(self.base.vendor) {
             EZVIZ_USER.to_string()
         } else {
             self.user.read(cx).text().trim().to_string()
         };
         let typed = self.pass.read(cx).text();
-        let pass = if ezviz { ezviz_code(&typed) } else { typed };
+        let pass = if asks_code(self.base.vendor) {
+            ezviz_code(&typed)
+        } else {
+            typed
+        };
         let mut draft = self.base.clone();
         draft.host = host;
         draft.rtsp_port = video;
@@ -654,7 +829,7 @@ impl DeviceWizard {
                 if !optional && !ezviz && user.trim().is_empty() {
                     errors.push((
                         Field::User,
-                        if self.base.vendor.uses_serial() && !self.base.vendor.uses_p2p() {
+                        if self.base.vendor.uses_access_token() {
                             "Enter the regional API domain"
                         } else {
                             "Enter the username"
@@ -663,7 +838,7 @@ impl DeviceWizard {
                     ));
                 }
                 if !optional && (if ezviz { ezviz_code(&typed) } else { typed }).is_empty() {
-                    let text = if self.base.vendor.uses_serial() && !self.base.vendor.uses_p2p() {
+                    let text = if self.base.vendor.uses_access_token() {
                         "Enter the cloud access token"
                     } else if ezviz {
                         "Enter the verification code"
@@ -715,6 +890,67 @@ impl DeviceWizard {
             self.errors.insert(field, text);
         }
         self.input(first).focus_handle(cx)
+    }
+}
+
+/// The site Add saves to: an existing one, or a new one with its fields checked (`Some`
+/// site to create). What is wrong goes to `errors`.
+fn site_for_add(
+    sites: &[Site],
+    w: &DeviceWizard,
+    errors: &mut Vec<(Field, SharedString)>,
+    cx: &App,
+) -> Option<(SiteId, Option<Site>)> {
+    match &w.site_choice {
+        Some(SiteChoice::Existing(id)) => Some((id.clone(), None)),
+        Some(SiteChoice::New) => {
+            let name = w.site_name.read(cx).text().trim().to_string();
+            let typed = w.site_tz.read(cx).text();
+            let zone = normalize_timezone(&typed);
+            if name.is_empty() {
+                errors.push((Field::SiteName, "Enter the site name".into()));
+            } else if site_name_taken(sites.iter().map(|s| s.name.as_str()), &name) {
+                errors.push((
+                    Field::SiteName,
+                    "A site with this name already exists".into(),
+                ));
+            }
+            if zone.is_none() {
+                let text = if typed.trim().is_empty() {
+                    "Enter the time zone"
+                } else {
+                    "Unknown time zone"
+                };
+                errors.push((Field::SiteTz, text.into()));
+            }
+            let zone = zone.filter(|_| !name.is_empty())?;
+            match Site::new(name, zone) {
+                Ok(mut site) => {
+                    if let Err(e) = crate::dialog::set_site_coordinates(
+                        &mut site,
+                        &w.site_latitude.read(cx).text(),
+                        &w.site_longitude.read(cx).text(),
+                    ) {
+                        let field = match &e {
+                            VmsError::Validation(message) if message.starts_with("longitude") => {
+                                Field::SiteLongitude
+                            }
+                            _ => Field::SiteLatitude,
+                        };
+                        errors.push((field, message(&e).into()));
+                    }
+                    Some((site.id.clone(), Some(site)))
+                }
+                Err(e) => {
+                    errors.push((Field::SiteName, message(&e).into()));
+                    None
+                }
+            }
+        }
+        None => {
+            errors.push((Field::Site, "Choose a site".into()));
+            None
+        }
     }
 }
 
@@ -862,7 +1098,10 @@ fn vendor_identity_bar(vendor: Vendor, tag_text: impl Into<SharedString>) -> Div
 }
 
 impl Root {
-    /// Opens the device wizard at the Brand step or, with a brand, at Connect.
+    /// Opens Add device: the guided wizard at how to connect or, with a brand, at the way that
+    /// brand is added (the label for Imou, the address for the others). With the classic
+    /// wizard chosen in Settings, the Brand step or, with a brand, Connect. A serial
+    /// connection whose P2P isn't offered opens the label step instead.
     pub fn open_add_device(
         &mut self,
         vendor: Option<Vendor>,
@@ -871,6 +1110,22 @@ impl Root {
     ) {
         if !self.app.can_connect_devices() {
             return;
+        }
+        let unsupported_p2p = vendor.filter(|v| v.uses_p2p() && !self.offers_p2p(*v));
+        if let Some(adapter) = unsupported_p2p {
+            return self.open_guided(Step::Label, label_brand(adapter), window, cx);
+        }
+        if !classic_wizard() {
+            match vendor {
+                None => return self.open_guided(Step::Method, None, window, cx),
+                Some(Vendor::Imou) => {
+                    return self.open_guided(Step::Label, Some(Vendor::Imou), window, cx);
+                }
+                Some(v @ (Vendor::Hikvision | Vendor::Dahua | Vendor::Ezviz)) => {
+                    return self.open_guided(Step::Connect, Some(v), window, cx);
+                }
+                Some(_) => {}
+            }
         }
         let brand = vendor.unwrap_or(Vendor::Hikvision);
         // The site and name are placeholders until Review: the test doesn't use them.
@@ -956,6 +1211,27 @@ impl Root {
             return self.close_dialog(window, cx);
         }
         let entry = entries.remove(0);
+        let import = Import {
+            name: entry.name,
+            index: done + 1,
+            total,
+            rest: entries,
+        };
+        // A device SmartPSS reaches by serial number, while P2P isn't offered: look for that
+        // serial number on the network.
+        if entry.vendor.uses_p2p() && !self.offers_p2p(entry.vendor) {
+            let brand = label_brand(entry.vendor);
+            self.open_guided(Step::Method, brand, window, cx);
+            if let Some(Dialog::Device(w)) = &mut self.dialog {
+                w.import = Some(import);
+                w.user.update(cx, |t, cx| t.set_text(entry.username, cx));
+                if let Some(g) = w.guided.as_deref_mut() {
+                    g.serial = Some(entry.host.to_ascii_uppercase());
+                    g.connect_from = Step::Label;
+                }
+            }
+            return self.choose_method(Method::Label, window, cx);
+        }
         let base = Device::new(SiteId::new(), entry.vendor.label(), entry.vendor, "");
         let mut wizard = DeviceWizard::new(
             WizardMode::Add,
@@ -968,12 +1244,7 @@ impl Root {
         wizard
             .user
             .update(cx, |t, cx| t.set_text(entry.username, cx));
-        wizard.import = Some(Import {
-            name: entry.name,
-            index: done + 1,
-            total,
-            rest: entries,
-        });
+        wizard.import = Some(import);
         let pass = wizard.pass.focus_handle(cx);
         self.open_dialog(Dialog::Device(Box::new(wizard)), window, cx);
         // The password is the one thing SmartPSS doesn't hand over.
@@ -1030,7 +1301,7 @@ impl Root {
             Some(DeviceHealth::Warn(warnings)) => wizard.warnings = warnings.clone(),
             Some(DeviceHealth::Ok | DeviceHealth::Checking) | None => {}
         }
-        let read_user = wizard.has_password && !wizard.ezviz();
+        let read_user = wizard.has_password && !asks_code(wizard.base.vendor);
         let pass = wizard.pass.focus_handle(cx);
         self.open_dialog(Dialog::Device(Box::new(wizard)), window, cx);
         if focus_password {
@@ -1144,7 +1415,12 @@ impl Root {
             (WizardMode::Edit, _) => self.save_edit(window, cx),
             (WizardMode::Add, Step::Connect) => self.connect(window, cx),
             (WizardMode::Add, Step::Review) => self.save_add(window, cx),
-            (WizardMode::Add, Step::Brand) => {}
+            (WizardMode::Add, Step::Label | Step::Find | Step::Destinations | Step::Bulk) => {
+                self.confirm_guided(window, cx)
+            }
+            (WizardMode::Add, Step::Account) => self.confirm_accounts(window, cx),
+            (WizardMode::Add, Step::AccountSite) => self.save_account_site(window, cx),
+            (WizardMode::Add, Step::Brand | Step::Method) => {}
         }
     }
 
@@ -1157,10 +1433,15 @@ impl Root {
         let w = w.as_mut();
         w.errors.remove(&field);
         w.error = None;
-        w.stale = false;
+        w.invalidate_running_test();
         if matches!(field, Field::Host | Field::WebPort) {
             w.certificate = None;
             w.certificate_check = None;
+        }
+        if matches!(field, Field::Host | Field::WebPort | Field::VideoPort)
+            || (field == Field::User && w.base.vendor.uses_access_token())
+        {
+            w.clear_typed_secret(cx);
         }
         match field {
             Field::Host => w.photo_scan = None,
@@ -1169,7 +1450,22 @@ impl Root {
                 w.blocked = false;
             }
             Field::Pass => w.blocked = false,
+            Field::Serial => {
+                if let Some(g) = w.guided.as_deref_mut() {
+                    g.serial_error = None;
+                }
+            }
             _ => {}
+        }
+        // A changed account may go to the devices of an import that refused the last one.
+        if matches!(field, Field::User | Field::Pass)
+            && let Some(bulk) = w.guided.as_deref_mut().and_then(|g| g.bulk.as_mut())
+        {
+            for item in &mut bulk.items {
+                if item.outcome == (crate::connect_rules::ItemOutcome::Failed { blocked: true }) {
+                    item.outcome = crate::connect_rules::ItemOutcome::Failed { blocked: false };
+                }
+            }
         }
         cx.notify();
     }
@@ -1233,6 +1529,7 @@ impl Root {
                 {
                     match result {
                         Ok(Some(label)) => {
+                            w.clear_typed_secret(cx);
                             w.host
                                 .update(cx, |field, cx| field.set_text(label.serial, cx));
                             // An Imou label's QR holds the safety code too.
@@ -1265,11 +1562,40 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let offered = self.offers_p2p(vendor);
         let Some(Dialog::Device(w)) = &mut self.dialog else {
             return;
         };
         let w = w.as_mut();
         w.photo_scan = None;
+        if w.base.vendor != vendor {
+            w.clear_typed_secret(cx);
+        }
+        // P2P by serial number isn't offered for this brand: its label leads to a search of
+        // the network instead.
+        if vendor.uses_p2p() && !offered {
+            if w.guided.is_none() {
+                let mut guided = Guided::new(cx);
+                guided.advanced = true;
+                w.guided = Some(Box::new(guided));
+            }
+            if let Some(g) = w.guided.as_deref_mut() {
+                g.brand = label_brand(vendor);
+                g.serial = None;
+                g.code = None;
+                g.label_from = if w.step == Step::Brand {
+                    Step::Brand
+                } else {
+                    Step::Method
+                };
+            }
+            w.step = Step::Label;
+            w.errors.clear();
+            w.test = TestState::Idle;
+            self.refocus_dialog(window, cx);
+            cx.notify();
+            return;
+        }
         if w.base.vendor != vendor {
             if vendor.uses_serial()
                 || w.base.vendor.uses_serial()
@@ -1278,7 +1604,6 @@ impl Root {
             {
                 w.advanced_open = false;
                 w.host.update(cx, |t, cx| t.set_text(String::new(), cx));
-                w.pass.update(cx, |t, cx| t.set_text(String::new(), cx));
                 let account = default_account(vendor);
                 w.user
                     .update(cx, |t, cx| t.set_text(account.to_owned(), cx));
@@ -1306,20 +1631,64 @@ impl Root {
         cx.notify();
     }
 
-    /// "Back": Review → Connect (the passed test no longer counts), Connect → Brand.
-    fn wizard_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// "Back": Review → Connect (the passed test no longer counts, and the gateway's copy of
+    /// it is discarded), Connect → where it was reached from (Brand in the classic wizard),
+    /// a guided step → the one before it.
+    pub(crate) fn wizard_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(&self.dialog, Some(Dialog::Device(w)) if w.step == Step::AccountSite && !w.busy())
+        {
+            self.close_account_sign_in(window, cx);
+        }
+        if matches!(&self.dialog, Some(Dialog::Device(w)) if w.step == Step::Account && !w.busy()) {
+            self.release_accounts(cx);
+            if let Some(Dialog::Device(w)) = &mut self.dialog
+                && let Some(flow) = w.guided.as_mut().and_then(|g| g.accounts.take())
+            {
+                flow.forget_secrets(cx);
+            }
+        }
+        if matches!(&self.dialog, Some(Dialog::Device(w)) if w.step == Step::Review && w.saving.is_none())
+        {
+            self.release_review();
+        }
         let Some(Dialog::Device(w)) = &mut self.dialog else {
             return;
         };
         let w = w.as_mut();
-        if w.mode != WizardMode::Add || w.saving.is_some() {
+        if w.mode != WizardMode::Add || w.busy() {
             return;
         }
+        if matches!(w.step, Step::Connect | Step::Bulk) {
+            w.clear_typed_secret(cx);
+            if let Some(g) = &mut w.guided {
+                g.account_channel = None;
+            }
+        }
         w.photo_scan = None;
+        if let Some(g) = &mut w.guided {
+            g.camera = None;
+        }
+        let guided = w.guided.as_deref();
+        let advanced = guided.is_none_or(|g| g.advanced);
+        let from_serial = guided.is_some_and(|g| g.by_serial);
         w.step = match w.step {
             Step::Review => Step::Connect,
-            Step::Connect | Step::Brand => Step::Brand,
+            Step::Connect if !advanced => guided.map_or(Step::Method, |g| g.connect_from),
+            Step::Connect => Step::Brand,
+            Step::Brand if guided.is_some() => Step::Method,
+            Step::Brand => Step::Brand,
+            Step::Find if from_serial => Step::Label,
+            Step::Label => guided.map_or(Step::Method, |g| g.label_from),
+            Step::Destinations => Step::Find,
+            Step::Bulk => Step::Destinations,
+            Step::AccountSite => Step::Account,
+            Step::Method | Step::Account | Step::Find => Step::Method,
         };
+        if w.step == Step::Method
+            && let Some(g) = w.guided.as_deref_mut()
+        {
+            g.advanced = false;
+        }
         w.test = TestState::Idle;
         w.errors.clear();
         w.error = None;
@@ -1349,13 +1718,14 @@ impl Root {
             return;
         };
         w.https = !w.https;
+        w.clear_typed_secret(cx);
         w.certificate = None;
         w.certificate_check = None;
         if let Some(port) = https_port_swap(&w.http_port.read(cx).text(), w.https) {
             w.http_port
                 .update(cx, |t, cx| t.set_text(port.to_string(), cx));
         }
-        w.stale = false;
+        w.invalidate_running_test();
         cx.notify();
     }
 
@@ -1420,7 +1790,7 @@ impl Root {
 
     /// Tests `tried` in the background. A result counts only while the form still holds
     /// exactly these values; closing the dialog drops it.
-    fn start_test(&mut self, tried: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_test(&mut self, mut tried: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
         let generation = self.next_gen();
         let session = self.session_gen;
         let app = self.app.clone();
@@ -1430,6 +1800,11 @@ impl Root {
         let w = w.as_mut();
         w.photo_scan = None;
         let existing = (w.mode == WizardMode::Edit).then(|| w.base.id.clone());
+        if existing.is_none() {
+            // A late result can only discard its own gateway ticket or P2P tunnel.
+            w.base.id = DeviceId::new();
+            tried.draft.id = w.base.id.clone();
+        }
         let user = tried
             .credential
             .as_ref()
@@ -1437,10 +1812,22 @@ impl Root {
         let (draft, credential) = (tried.draft.clone(), tried.credential.clone());
         let rtsp_path = tried.rtsp_path.clone();
         let at = (draft.host.clone(), draft.rtsp_port, user, draft.vendor);
+        let sent = draft.clone();
+        let guard = RunningProbe {
+            remote: match &app {
+                crate::backend::Backend::Remote(gateway) => {
+                    Some((gateway.clone(), draft.id.clone()))
+                }
+                crate::backend::Backend::Local(_) => None,
+            },
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let stop = guard.stop.clone();
         w.test_generation = generation;
         w.test = TestState::Running {
             generation,
             tried: Box::new(tried),
+            guard,
         };
         w.error = None;
         w.stale = false;
@@ -1449,27 +1836,32 @@ impl Root {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    if let Some(path) = rtsp_path {
-                        app.test_rtsp_device(&draft, &path, credential.as_ref())
-                    } else {
-                        app.test_device(&draft, credential.as_ref(), existing.as_ref())
-                    }
+                    app.test_device(
+                        &draft,
+                        credential.as_ref(),
+                        existing.as_ref(),
+                        rtsp_path.as_deref(),
+                        stop,
+                    )
                 })
                 .await;
             let _ = this.update_in(cx, |root, window, cx| {
-                root.finish_test(session, generation, at, result, window, cx)
+                root.finish_test(session, generation, at, &sent, result, window, cx)
             });
         })
         .detach();
         cx.notify();
     }
 
-    /// A test of the values at `at` (host, video port and username) ended.
+    /// A test of the values at `at` (host, video port and username) ended. A passed test whose
+    /// result is dropped is discarded, so a gateway doesn't keep it.
+    #[allow(clippy::too_many_arguments)]
     fn finish_test(
         &mut self,
         session: u64,
         generation: u64,
         at: (String, u16, String, Vendor),
+        sent: &Device,
         result: VmsResult<ProbeResult>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1492,23 +1884,47 @@ impl Root {
         if !vendor.uses_serial() && check_outcome(&result) == CheckOutcome::Lifted {
             self.refusals.lift_address(&self.devices, &host, rtsp_port);
         }
+        let app = self.app.clone();
+        let passed = result.is_ok();
+        let dropped = || {
+            if passed {
+                app.discard_test(sent);
+            }
+        };
         if session != self.session_gen {
-            return;
+            return dropped();
         }
         let Some(Dialog::Device(w)) = &mut self.dialog else {
-            return;
+            return dropped();
         };
         let w = w.as_mut();
         if !matches!(&w.test, TestState::Running { generation: running, .. } if *running == generation)
         {
+            return dropped();
+        }
+        let TestState::Running {
+            tried, mut guard, ..
+        } = std::mem::replace(&mut w.test, TestState::Idle)
+        else {
+            return dropped();
+        };
+        guard.remote = None;
+        if w.current(cx).as_ref() != Some(tried.as_ref()) {
+            dropped();
+            w.stale = true;
+            cx.notify();
             return;
         }
-        let TestState::Running { tried, .. } = std::mem::replace(&mut w.test, TestState::Idle)
-        else {
-            return;
-        };
-        if w.current(cx).as_ref() != Some(tried.as_ref()) {
-            w.stale = true;
+        if let Some(channel) = w.guided.as_ref().and_then(|g| g.account_channel)
+            && result
+                .as_ref()
+                .is_ok_and(|p| !p.channels.iter().any(|c| c.index == channel))
+        {
+            dropped();
+            w.error = Some((
+                format!("Channel {channel} was not found").into(),
+                "Check the recorder address or select another camera from the account.".into(),
+            ));
             cx.notify();
             return;
         }
@@ -1613,12 +2029,28 @@ impl Root {
         w.errors.clear();
         w.error = None;
         w.step = Step::Review;
+        let picture = match w.guided.as_deref_mut().filter(|g| g.guides()) {
+            Some(g) => {
+                g.picture.reset(&mut self.rec.stale_thumbs);
+                g.picture.channel = g
+                    .account_channel
+                    .or_else(|| first_channel(probe.channels.iter().map(|c| c.index)));
+                g.inventory_only = false;
+                g.picture
+                    .channel
+                    .filter(|_| !probe.management_refused && preview_allowed(probe.rtsp))
+            }
+            None => None,
+        };
         w.test = TestState::Passed(Box::new(Tested::new(tried, probe)));
         let name_input = w.name.clone();
         self.refocus_dialog(window, cx);
         // No real name: select the suggestion so typing replaces it.
         if !real {
             name_input.update(cx, |t, cx| t.select_all_text(cx));
+        }
+        if let Some(channel) = picture {
+            self.start_picture(channel, window, cx);
         }
         cx.notify();
     }
@@ -1642,6 +2074,13 @@ impl Root {
         if !self.secrets_ok && tested.credential.is_some() {
             return;
         }
+        let guided = w.guided.as_ref().filter(|g| g.guides());
+        let picture =
+            guided.is_some_and(|g| matches!(g.picture.state, guided::PictureState::Shown(_)));
+        let inventory_only = !picture && guided.is_none_or(|g| g.inventory_only);
+        if !may_save(picture, inventory_only) {
+            return;
+        }
         w.errors.clear();
         w.error = None;
         let mut errors: Vec<(Field, SharedString)> = Vec::new();
@@ -1650,64 +2089,12 @@ impl Root {
         if let Some(e) = name_error(&device.name) {
             errors.push((Field::Name, e));
         }
-        let new_site = match &w.site_choice {
-            Some(SiteChoice::Existing(id)) => {
-                device.site_id = id.clone();
-                None
+        let new_site = match site_for_add(&self.sites, w, &mut errors, cx) {
+            Some((id, site)) => {
+                device.site_id = id;
+                site
             }
-            Some(SiteChoice::New) => {
-                let name = w.site_name.read(cx).text().trim().to_string();
-                let typed = w.site_tz.read(cx).text();
-                let zone = normalize_timezone(&typed);
-                if name.is_empty() {
-                    errors.push((Field::SiteName, "Enter the site name".into()));
-                } else if site_name_taken(self.sites.iter().map(|s| s.name.as_str()), &name) {
-                    errors.push((
-                        Field::SiteName,
-                        "A site with this name already exists".into(),
-                    ));
-                }
-                if zone.is_none() {
-                    let text = if typed.trim().is_empty() {
-                        "Enter the time zone"
-                    } else {
-                        "Unknown time zone"
-                    };
-                    errors.push((Field::SiteTz, text.into()));
-                }
-                match zone {
-                    Some(zone) if !name.is_empty() => match Site::new(name, zone) {
-                        Ok(mut site) => {
-                            if let Err(e) = crate::dialog::set_site_coordinates(
-                                &mut site,
-                                &w.site_latitude.read(cx).text(),
-                                &w.site_longitude.read(cx).text(),
-                            ) {
-                                let field = match &e {
-                                    VmsError::Validation(message)
-                                        if message.starts_with("longitude") =>
-                                    {
-                                        Field::SiteLongitude
-                                    }
-                                    _ => Field::SiteLatitude,
-                                };
-                                errors.push((field, message(&e).into()));
-                            }
-                            device.site_id = site.id.clone();
-                            Some(site)
-                        }
-                        Err(e) => {
-                            errors.push((Field::SiteName, message(&e).into()));
-                            None
-                        }
-                    },
-                    _ => None,
-                }
-            }
-            None => {
-                errors.push((Field::Site, "Choose a site".into()));
-                None
-            }
+            None => None,
         };
         if !errors.is_empty() {
             let focus = w.show_errors(errors, cx);
@@ -1723,8 +2110,14 @@ impl Root {
                 .background_executor()
                 .spawn(async move {
                     let mut device = device;
-                    app.add_device(new_site.as_ref(), &mut device, credential.as_ref(), &probe)
-                        .map(|channels| (device, channels))
+                    app.add_device(
+                        new_site.as_ref(),
+                        &mut device,
+                        credential.as_ref(),
+                        &probe,
+                        inventory_only,
+                    )
+                    .map(|channels| (device, channels))
                 })
                 .await;
             let _ = this.update_in(cx, |root, window, cx| {
@@ -1753,10 +2146,16 @@ impl Root {
         if w.saving != Some(generation) {
             return;
         }
-        // Cameras whose live video check failed don't start on their own.
+        // Guided: only the channel whose picture showed opens.
+        let opens: Option<Option<u32>> = w.guided.as_deref().filter(|g| g.guides()).map(|g| {
+            matches!(g.picture.state, guided::PictureState::Shown(_))
+                .then_some(g.picture.channel)
+                .flatten()
+        });
+        // Without that picture, cameras whose live video check failed don't start on their own.
         let (place, warnings, tried) = match &w.test {
             TestState::Passed(tested) => (
-                w.show_on_grid && !live_check_failed(tested.probe.rtsp),
+                w.show_on_grid && (opens.is_some() || !live_check_failed(tested.probe.rtsp)),
                 tested.probe.warnings.clone(),
                 tested.draft.clone(),
             ),
@@ -1765,6 +2164,16 @@ impl Root {
         let import = result.as_ref().ok().and_then(|_| w.import.take());
         match result {
             Ok((device, channels)) => {
+                // Saved: the test is the device's now, not one to discard on close.
+                w.test = TestState::Idle;
+                let channels_to_open: Vec<Channel> = match opens {
+                    Some(index) => channels
+                        .iter()
+                        .filter(|c| Some(c.index) == index)
+                        .cloned()
+                        .collect(),
+                    None => channels.clone(),
+                };
                 self.close_dialog(window, cx);
                 self.reload();
                 self.last_site = Some(device.site_id.clone());
@@ -1774,8 +2183,8 @@ impl Root {
                     DeviceHealth::Warn(warnings)
                 };
                 self.device_health.insert(device.id.clone(), health);
-                if place {
-                    self.place_new_cameras(&channels, window, cx);
+                if place && !channels_to_open.is_empty() {
+                    self.place_new_cameras(&channels_to_open, window, cx);
                 }
                 self.set_status(
                     format!("Added {}: {}", device.name, cameras_text(channels.len())),
@@ -2304,18 +2713,34 @@ impl Root {
 
     /// The wizard's current step (or the Edit form).
     pub fn device_wizard_frame(&self, w: &DeviceWizard, cx: &mut Context<Self>) -> DialogFrame {
-        match (w.mode, w.step) {
-            (WizardMode::Add, Step::Brand) => self.brand_frame(cx),
-            (WizardMode::Add, Step::Connect) => self.connect_frame(w, cx),
-            (WizardMode::Add, Step::Review) => match &w.test {
+        let guided = w.guided.as_deref();
+        match (w.mode, w.step, guided) {
+            (WizardMode::Add, Step::Method, _) => self.method_frame(cx),
+            (WizardMode::Add, Step::Account, _) => self.account_frame(w, cx),
+            (WizardMode::Add, Step::AccountSite, _) => self.account_site_frame(w, cx),
+            (WizardMode::Add, Step::Find, Some(g)) => self.find_frame(g, cx),
+            (WizardMode::Add, Step::Label, Some(g)) => self.label_frame(w, g, cx),
+            (WizardMode::Add, Step::Destinations, Some(g)) => self.destinations_frame(g, cx),
+            (WizardMode::Add, Step::Bulk, Some(g)) => match g.bulk.as_ref() {
+                Some(bulk) => self.bulk_frame(w, bulk, cx),
+                None => self.destinations_frame(g, cx),
+            },
+            (
+                WizardMode::Add,
+                Step::Find | Step::Label | Step::Destinations | Step::Bulk | Step::Brand,
+                _,
+            ) => self.brand_frame(w, cx),
+            (WizardMode::Add, Step::Connect, _) => self.connect_frame(w, cx),
+            (WizardMode::Add, Step::Review, _) => match &w.test {
                 TestState::Passed(tested) => self.review_frame(w, tested, cx),
                 _ => self.connect_frame(w, cx),
             },
-            (WizardMode::Edit, _) => self.edit_frame(w, cx),
+            (WizardMode::Edit, _, _) => self.edit_frame(w, cx),
         }
     }
 
-    fn brand_frame(&self, cx: &mut Context<Self>) -> DialogFrame {
+    fn brand_frame(&self, w: &DeviceWizard, cx: &mut Context<Self>) -> DialogFrame {
+        let (marks, at) = w.marks(Step::Brand);
         let brands = div()
             .w_full()
             .grid()
@@ -2335,7 +2760,7 @@ impl Root {
             }));
         DialogFrame::new("Add device")
             .width(560.)
-            .steps(&STEPS, 0)
+            .steps(marks, at)
             .body_id(("wizard-body", 0usize))
             .when_some(self.secrets_notice(), |f, n| f.child(n))
             .child(brands)
@@ -2369,6 +2794,13 @@ impl Root {
                             })),
                     ),
             )
+            .when(w.guided.is_some(), |f| {
+                f.footer_left(
+                    button("wizard-back", "Back").on_click(
+                        cx.listener(|this, _, window, cx| this.wizard_back(window, cx)),
+                    ),
+                )
+            })
             .footer_right(cancel_button(false, cx))
     }
 
@@ -2386,35 +2818,23 @@ impl Root {
             primary("wizard-primary", "Connect")
                 .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx)))
         };
+        let (marks, at) = w.marks(Step::Connect);
+        let guided = w.guided.as_deref().filter(|g| g.guides());
+        // The cloud forms by serial number stay in Advanced setup; Dahua's P2P one only while
+        // the brand offers it.
+        let by_serial = match vendor {
+            _ if guided.is_some() => None,
+            Vendor::Hikvision => Some(Vendor::HikConnect),
+            Vendor::Dahua => Some(Vendor::DahuaEasy4ip).filter(|v| self.offers_p2p(*v)),
+            Vendor::Ezviz => Some(Vendor::EzvizCloud),
+            _ => None,
+        };
         DialogFrame::new(copy.title)
             .width(480.)
-            .steps(&STEPS, 1)
+            .steps(marks, at)
             .body_id(("wizard-body", 1usize))
             .when_some(self.secrets_notice(), |f, n| f.child(n))
-            .when_some(w.import.as_ref(), |f, import| {
-                let name = if import.name.is_empty() {
-                    "this device"
-                } else {
-                    import.name.as_str()
-                };
-                f.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(div().flex_1().min_w_0().child(notice(
-                            NoticeKind::Info,
-                            format!(
-                                "SmartPSS device {} of {}: {name}",
-                                import.index, import.total
-                            ),
-                            "SmartPSS keeps passwords to itself. Type this device's password.",
-                        )))
-                        .child(button("smartpss-skip", "Skip").on_click(cx.listener(
-                            |this, _, window, cx| this.skip_smartpss_device(window, cx),
-                        ))),
-                )
-            })
+            .when_some(self.import_notice(w, cx), |f, n| f.child(n))
             .child(vendor_identity_bar(
                 vendor,
                 if vendor.uses_p2p() {
@@ -2425,23 +2845,16 @@ impl Root {
                     "Local network"
                 },
             ))
-            .when_some(
-                match vendor {
-                    Vendor::Hikvision => Some(Vendor::HikConnect),
-                    Vendor::Dahua => Some(Vendor::DahuaEasy4ip),
-                    Vendor::Ezviz => Some(Vendor::EzvizCloud),
-                    _ => None,
-                },
-                |f, cloud| {
-                    f.child(
-                        button("wizard-by-serial", "Connect by serial number").on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.choose_brand(cloud, window, cx)
-                            }),
-                        ),
-                    )
-                },
-            )
+            .when_some(guided, |f, g| f.child(self.guided_connect_header(w, g, cx)))
+            .when_some(by_serial, |f, cloud| {
+                f.child(
+                    button("wizard-by-serial", "Connect by serial number").on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.choose_brand(cloud, window, cx)
+                        }),
+                    ),
+                )
+            })
             .when_some(copy.help, |f, help| {
                 f.child(div().text_color(rgb(colors().text_2)).child(help))
             })
@@ -2451,6 +2864,10 @@ impl Root {
                 f.child(controls)
             })
             .when_some(self.wizard_status(w, cx), |f, s| f.child(s))
+            .when_some(
+                guided.and_then(|_| self.guided_test_line(w, cx)),
+                |f, line| f.child(line),
+            )
             .when_some(footnote(vendor), |f, n| f.child(n))
             .footer_left(
                 button("wizard-back", "Back")
@@ -2508,12 +2925,25 @@ impl Root {
                     .child(found_summary(probe.kind, cameras)),
             )
             .child(meta(meta_line));
+        let (marks, at) = w.marks(Step::Review);
+        let guiding = w.guided.as_deref().filter(|g| g.guides());
+        let may_add = guiding.is_none_or(|g| {
+            may_save(
+                matches!(g.picture.state, guided::PictureState::Shown(_)),
+                g.inventory_only,
+            )
+        });
         let mut frame = DialogFrame::new("Add device")
             .width(480.)
-            .steps(&STEPS, 2)
+            .steps(marks, at)
             .body_id(("wizard-body", 2usize))
             .when_some(self.secrets_notice(), |f, n| f.child(n))
-            .child(found);
+            .child(found)
+            .when(guiding.is_none(), |frame| {
+                frame.child(meta(
+                    "Classic setup saves the device without a video preview.",
+                ))
+            });
         for warning in &probe.warnings {
             let (title, body) = split_warning(warning);
             frame = frame.child(notice(
@@ -2613,7 +3043,12 @@ impl Root {
                     err(Field::SiteLongitude),
                 ))
             })
-            .when(cameras > 0, |f| f.child(camera_names).child(show))
+            .when_some(guiding, |f, g| {
+                f.child(self.picture_section(w, g, tested, cx))
+            })
+            .when(cameras > 0 && guiding.is_none(), |f| {
+                f.child(camera_names).child(show)
+            })
             .when_some(w.error.clone(), |f, (title, help)| {
                 f.child(notice(NoticeKind::Error, title, help))
             })
@@ -2625,7 +3060,7 @@ impl Root {
             .footer_right(cancel_button(busy, cx))
             .footer_right(if busy {
                 primary_busy("wizard-primary", "Adding…")
-            } else if !self.secrets_ok && tested.credential.is_some() {
+            } else if (!self.secrets_ok && tested.credential.is_some()) || !may_add {
                 primary_disabled("wizard-primary", "Add device")
             } else {
                 primary("wizard-primary", "Add device")
@@ -2697,6 +3132,20 @@ impl Root {
                 .gap(px(16.))
                 .child(form_field("RTSP stream URL", &w.host, err(Field::Host)))
                 .child(form_field("Username (optional)", &w.user, err(Field::User)))
+                .child(
+                    form_field(copy.password_label, &w.pass, err(Field::Pass))
+                        .child(hint(copy.password_hint)),
+                );
+        }
+        if vendor.uses_account() {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(hint(format!(
+                    "Video comes through the linked account. Serial number {}.",
+                    w.base.host
+                )))
                 .child(
                     form_field(copy.password_label, &w.pass, err(Field::Pass))
                         .child(hint(copy.password_hint)),
