@@ -16,6 +16,20 @@ Unified VMS checks GitHub Releases in the background a few seconds after startup
 
 Downloads are verified against `SHA256SUMS.txt` (and macOS code-signature checks) before replacing the app and restarting. Cameras, locations, layouts, and saved passwords stay intact across updates. On air-gapped computers, set `VMS_UPDATE_DISABLE=1` to skip automatic checks.
 
+## Before upgrading an existing installation
+
+Back up the data directory and retain a protected setup export from the current
+version. Stop the application or service before copying the directory. Opening
+the catalog applies SQLite schema v10. Older builds reject a v10 database and a
+setup file created with a newer schema. Keep the earlier backup for a binary
+rollback. Device secrets stay in the platform credential store.
+
+If you rely on serial-only Dahua or Imou P2P, test another route before upgrading.
+See [existing P2P installations](COMPATIBILITY.md#existing-p2p-installations).
+To go back to the previous wizard on this version, use **Settings → Add device →
+Classic** on desktop or **Settings → Device setup → Use the classic form** in
+the browser. This only changes the form. It leaves the catalog and access rules intact.
+
 ## First start
 
 Create the first account with **Create administrator**. It becomes the system owner. To bring the
@@ -24,29 +38,61 @@ screen instead.
 
 ## Add a device
 
-For Imou, choose **Add device → Imou**, then use **Scan QR from photo…** with a photo of the
-camera's label: it fills in the serial number (SN) and the safety code, and no username or password
-is asked. Both can be typed too; if you set a device password in the Imou Life app, type it in place
-of the safety code. Dahua devices connect with **Connect by serial number**, the SN and the device's
-own username and password, as in SmartPSS or DMSS. Hikvision and EZVIZ offer **Connect by serial number**
-for their cloud services, with a regional API domain and access token.
+Sign in to Unified VMS as an administrator. On the web, create a site first.
+For a remote location, use a [reachable HTTPS gateway](REMOTE_ACCESS.md) at the site.
+Discovery runs on the gateway's network, even when you use your phone. Local desktop
+searches the PC's network. You do not need to expose a camera port.
+Windows reads the suggested site time zone once per app session. When the
+workstation time zone changes, restart the app for a new suggestion or select
+the site's own time zone during setup.
 
-For a local network connection, use the device's IP address and password. The app tests the
-connection before saving it.
+1. Choose **Add device**. Search the network or enter the camera's address.
+   If the camera is on a different VLAN, multicast discovery can return an empty list.
+   Use its reachable address instead.
+2. To identify a camera, select its brand and scan a label or type its serial number.
+   On a phone, allow camera access on HTTPS or choose a photo. Desktop can use
+   a local camera for up to 20 seconds or read a photo. Images are processed on
+   the client. If the photo contains two different serial numbers, crop it to
+   one device or type the number. A different reported brand rules out a match.
+3. Confirm the destination address and brand before sending any credentials.
+   Use the recorder or camera password. For EZVIZ, use the verification code on the label.
+   For Imou, use the current device password if you changed the safety code.
+   Select ONVIF or RTSP only if the camera offers that service.
+4. Check the name, site, and channels. Preview one channel. If a recorder's first camera
+   is offline, try another. A channel list alone does not prove that video works.
+5. Save the device and open a camera in Live View. A recorder keeps its full channel list.
+   Cancel before saving to discard the check. An unused gateway check expires after five minutes.
 
-1. Pick the brand: Hikvision (also HiLook and HiWatch), Dahua or EZVIZ. Later devices are added with
-   **Add device** at the bottom of the sidebar.
-2. Enter the IP address and password and click **Connect**. For EZVIZ, enter the verification code:
-   the 6 capital letters on the camera label. Ports other than 80 (web) and 554 (video) go under
-   **Advanced**.
-3. Check the device name, pick or create a site, and save.
+For bulk setup, select devices in discovery and confirm each destination. Only share
+credentials across devices you administer with the same login. If a device rejects
+the login, verify the credentials before retrying. Desktop checks the first camera on
+each recorder in sequence. To check a different camera, add the recorder individually.
+In the browser, preview one camera per recorder on the review screen.
+You can explicitly save inventory without a picture. Video still needs a separate check.
+After guided setup in a browser, select **Open live view** for a checked camera.
+The free wall keeps new cameras off screen until you choose one in the drawer or
+select **Show new cameras**. This choice applies to the current tab. A new browser
+session uses the usual wall behavior.
+
+In the same browser tab, a setup draft can restore the step, site, local targets,
+ports and HTTPS setting for up to 30 minutes. Changing the destination clears the
+typed password. Re-enter passwords, custom stream paths and labels when prompted.
+An expired test requires a new check. Do not put credentials in a device name or address.
+
+**Vendor accounts.** Sign-in with an existing EZVIZ or Hik-Connect account is experimental and
+off. An administrator can turn it on per vendor after reading the vendor's terms. Read
+[Account connectors](ACCOUNT_CONNECTORS.md) first. DMSS and Imou Life show the available
+alternatives.
+Do not paste an account password or a cloud token into the device password field.
+Existing cloud records keep their regional domain and token. See the
+[compatibility guide](COMPATIBILITY.md#easy-connect-v2) before upgrading a P2P installation.
 
 Before you connect:
 - Hikvision: the device is activated, and web and RTSP authentication are set to digest.
 - Dahua: the device is initialized, CGI is on under Network › Basic services, and Extra stream 1 is on.
 - EZVIZ: the camera is on the same network. In the EZVIZ app, go to Profile › Settings › LAN Live View,
   tap Start scanning, pick the camera, open its settings › Local service settings and turn on RTSP.
-  Turn off Video encryption under Privacy settings. EZVIZ cameras are live view only.
+  Check whether your model supports local video with its current security settings.
 
 Wrong passwords can lock you out. Hikvision devices block this computer after a few wrong passwords
 (5 on many models), usually for 30 minutes. Dahua locks the account after a few wrong passwords

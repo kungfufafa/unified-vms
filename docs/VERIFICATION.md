@@ -5,6 +5,103 @@ in-process mock devices), **Sim** (automated tests against `tools/vms-simulator`
 hardware). Nothing has been verified on real hardware yet. Pilot gate G1 (PRD §11) needs the hardware
 checklist below.
 
+## Easy Connect v2
+
+See the [execution record](EASY_CONNECT_PROGRESS.md) for the exact baseline, test
+counts, vendor evidence and remaining checks. Run `cargo test --locked --workspace`
+with GStreamer available. To repeat the focused checks run
+`cargo test --locked --workspace -- easy_connect remote_desktop_uses_gateway an_ezviz_camera`.
+The simulator serves loopback video, recorder metadata and management requests.
+These tests decode a frame before saving. They exercise the selected channel,
+including a second ONVIF source while the first is unavailable, check isolation
+between sessions, cancel a pending device, import once and read saved video.
+Synthetic P2P tests cover protocol behavior and listener cleanup. The [P2P audit](P2P_AUDIT.md)
+lists each function with its test. Live service
+checks require separate authorization and a [provisioned host](COMPATIBILITY.md#existing-p2p-installations).
+The opt-in applies to the ignored hardware tests too. Run one hardware scenario
+at a time. Some tests move a camera or use its speaker. Keep the relevant device
+and owner present. The transport trace reports packet counters and lengths only.
+
+To run every browser and desktop check in one command, use `npm run e2e` in
+`apps/gateway/web`. It starts its own simulators, runs Chrome, Edge and WebKit headless with
+desktop and phone layouts, then the GPUI cases and the real window. The report in
+`e2e/report/summary.md` labels every row as headless, emulation or real window. The same browser tests also run in
+Android's own Chrome on a running Android emulator, labelled virtual phone. See
+[the end-to-end guide](../apps/gateway/web/e2e/README.md) for setup and for what it does not prove.
+
+To test your own cameras, recorders and accounts, use `vms-doctor`. See
+[Hardware validation](HARDWARE_VALIDATION.md).
+
+For the client tests, run `npm ci` and `npm run build` in `apps/gateway/web`.
+The build runs TypeScript and the Node test suite and regenerates the embedded
+assets. Rebuild the gateway before testing a browser. On desktop run
+`cargo test --locked -p unified-vms --bin unified-vms -- qa_tests::` to exercise
+headless GPUI windows, including the keyboard workflow for a synthetic account.
+
+Run `cargo test --locked --workspace -- cancelled_probe easy_connect_cancelled_attempt easy_connect_test_answer_lost`
+to check cancellation. The HTTP and RTSP fixtures hold a sign-in challenge while
+the operator stops a test. Check that the device receives no credentials after
+Stop, the old ticket cannot preview or save, and a later test can complete.
+On the browser, repeat with **Stop testing** during a slow response, then close
+the tab during another test. Verify that the cancel request carries only the
+attempt ID while the ticket is unknown. With a disconnected network the gateway
+must expire abandoned results. Never record cookies or tickets in evidence.
+Run `cargo test --locked -p unified-vms --bin unified-vms -- qa_account_lists_stay_separate easy_connect_account_challenges`
+to check two sites and the four provider fixtures on desktop. The first test starts
+with no sites and creates both from the wizard. The second uses a gateway on
+loopback and checks that another authorized session can open a linked camera
+list but cannot use the original session's one-time code.
+On Windows repeat with `cargo test --locked -p unified-vms --bin unified-vms -- qa_tests:: site_default_survives --test-threads=1`.
+This also checks the new-site time zone after the first window thread exits.
+Run `cargo test --locked -p vms-media -- camera::tests` to check aspect ratio and
+camera source release with GStreamer test video.
+
+The same lab can be used by hand. It is available only in the desktop test binary via
+`cargo test --locked -p unified-vms --bin unified-vms -- --ignored --exact gateway::tests::easy_connect_browser_lab --nocapture`.
+It prints one JSON line with its addresses and synthetic sign-ins.
+Use a new local test identity and the synthetic providers in the test fixture.
+Never enter a real vendor login. The production gateway has no simulated provider.
+
+For A9, open the lab on `127.0.0.1` in a fresh Chromium tab. Choose **Scan a QR
+code**, select or create a site and choose **Hikvision**. Run
+[`qrScanner.browser.js`](../apps/gateway/web/qrScanner.browser.js) as a DevTools
+snippet in that tab. The script supplies a canvas stream and controls when the
+camera and QR detector answer. It returns six passing cases or throws on the
+first failure. Check the real decoder separately with a synthetic QR image.
+After a denial, **Choose a photo** and typing the serial should still work.
+Confirm the chosen site survives and no image or full serial is stored in the tab.
+
+For A10, run `cargo test --locked -p vms-application --lib a10_`. The tests
+hold a vendor response or a credential write until the same operator has signed
+out and back in. The old login must not create a link, import cameras or trigger
+a second vendor call after a stale list. An already rotated credential belongs
+to the shared account. The new login must still be able to sync it.
+
+Use this lab to repeat the mobile recovery checks at 375 × 667. Pick two allowed
+cameras, scroll the list and reload the same tab. Confirm both selections and the
+scroll position return. Verify that restricted cameras remain unavailable. Check
+that tab storage contains no sign-in data, codes, stream URLs or connection tickets.
+Test a two-channel recorder, change the password while the picture loads and confirm
+the old preview cannot be saved. Repeat after changing the address and port. Check
+that the gateway rejects a save without a picture unless the operator explicitly
+accepts unverified video. Save inventory on an empty wall, reload the tab and check
+that no new video request starts until you select **Show new cameras**. Add a camera
+while two others are playing. Both should continue until you choose another view.
+Try a photo of two different vendor labels. It must ask
+for a crop. Run the [field checks](EASY_CONNECT_PROGRESS.md#remaining-field-checks)
+separately from the simulated scenarios.
+
+On an authorized installation, record the model, firmware, region, client and
+network for each run. Verify the discovery network shown by the wizard. Test a
+wrong password once, stop on rejection and check the device sign-in history.
+Choose a working channel, verify a moving picture after save, restart and
+reconnect after a network interruption. Repeat through a trusted HTTPS site
+gateway from a cellular network. Test camera permission denial, a photo from
+the gallery, cancel and resume on Android Chrome and iOS Safari. Check the
+catalog and host credential store after cancellation. Redact label images,
+account details, serials, codes and signed links from evidence. Real account
+validation requires a permitted login mechanism and consent for each vendor.
+
 ## Offline 16-tile decode benchmark (Sim)
 
 See [16-tile decode benchmark](DECODE_BENCHMARK.md) for setup, run instructions and sample

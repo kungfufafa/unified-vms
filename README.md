@@ -15,10 +15,9 @@ optional gateway to share access through a browser on a computer or phone.
    The [installation guide](docs/INSTALL.md#install) tells you which file to choose and what Linux needs.
 2. **Open the app.** Select **Create administrator** to create the owner account. If you're moving
    from another computer, choose **Import a setup file** instead.
-3. **Add a camera or recorder.** Choose the brand, enter the device's address and credentials (or
-   use a serial number where supported), then select **Connect**. Review the device, choose or
-   create a site, and save. Follow the [device setup guide](docs/INSTALL.md#add-a-device) if you
-   don't know what to enter.
+3. **Add a camera or recorder.** Open **Add device**. Search the network, read a QR label,
+   enter a serial number, or enter an address. Confirm the device and site. Test with the
+   device's own credentials, preview one channel, then save. See [device setup](docs/INSTALL.md#add-a-device).
 4. **Start watching.** Open cameras in the live grid. Select a camera on a compatible recorder
    to [find and play earlier footage](docs/INSTALL.md#playback) or export a clip as MP4.
 
@@ -29,9 +28,26 @@ give operators access to just the sites or cameras they need.
 
 - **Hikvision (including HiLook and HiWatch) and Dahua:** live view, plus recording search,
   playback, and MP4 export on compatible recorders.
-- **EZVIZ and Imou:** live view. EZVIZ supports local setup or a vendor cloud connection; Imou
-  can connect using the serial number and safety code on its label.
-- **Other cameras:** the gateway supports a generic RTSP video stream if you know the stream path.
+- **EZVIZ and Imou.** Use local RTSP on compatible EZVIZ cameras. For Imou, choose ONVIF
+  or RTSP if the camera offers that service. Check the label for the device code.
+- **Other cameras.** Choose ONVIF or enter a generic RTSP stream path.
+
+Easy Connect needs no developer registration, manual token, or VPN. The PC or gateway
+must be able to reach the camera. A serial number helps identify a device. It does not
+grant access. Sign-in with an existing EZVIZ or Hik-Connect account is
+**experimental and off by default**. No real account has confirmed it yet. See
+[Account connectors](docs/ACCOUNT_CONNECTORS.md). DMSS and Imou Life accounts are unavailable.
+Existing token records remain readable. Experimental Dahua and Imou P2P is unavailable
+on a standard installation. **If you depend on serial-only P2P, verify another route
+before upgrading.** See the [connection matrix](docs/COMPATIBILITY.md#easy-connect-v2)
+and [open blockers](docs/BLOCKERS.md). To test your own devices, follow
+[Hardware validation](docs/HARDWARE_VALIDATION.md).
+
+Search runs on the local PC or on the selected gateway. Review the destinations before
+testing multiple devices together. The wizard shows a decoded frame from a chosen
+channel before saving. Devices saved with the inventory-only option still need a
+video check. To switch back to the previous setup form, choose **Classic**
+in desktop Settings or **Use the classic form** in the web app.
 
 Features vary by model, connection type, and client. See the [compatibility guide](docs/COMPATIBILITY.md)
 for model and connection details, required settings, and limitations. The project is in pre-release:
@@ -78,7 +94,8 @@ Gateway clients can query `POST /api/alarms/history` with `filter`, `limit` and 
 To use the desktop app as a gateway client, set `UVMS_GATEWAY_URL` to the gateway's HTTPS address
 (`http://127.0.0.1:8080` also works on the same computer), then launch the app and sign in with a
 gateway account. The browser and connected desktop use the same catalog and permissions. Use the
-web app to manage the shared setup or export clips; connected desktop is for viewing and camera controls.
+web app to manage the shared setup or export clips. Administrators can also discover and
+add cameras from connected desktop. The gateway searches its own network.
 
 ## Common questions
 
