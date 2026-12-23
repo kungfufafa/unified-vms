@@ -68,8 +68,12 @@ center speaks HTTP over its side; the hub moves bytes and knows nothing of HTTP.
 - The pairing code proves the site once. The hub then issues a long-lived site token
   the agent keeps in its secret store. A leaked code expires fast and is single-use.
 - The agent-to-hub channel is TLS. The hub authenticates the agent by its site token.
-  The center authenticates to the hub with the gateway auth it already uses, scoped to
-  the site.
+- The center authenticates every request to the hub with one owner token, the secret
+  the owner configures on the hub (`Hub::bind`). The data plane (`SITE`, a site's byte
+  stream) and the control plane (`MINT` a pairing code, read a site's `STATUS`) are the
+  same principal, the owner, so they share it. A missing or wrong token is refused
+  `unauthorized` before the hub reads the rest of the request. The hub compares it in
+  time that does not depend on the guess.
 - No device credential ever reaches the hub. Device passwords stay at the agent, as
   they do in the gateway today.
 
@@ -82,7 +86,9 @@ center speaks HTTP over its side; the hub moves bytes and knows nothing of HTTP.
 2. Serve the real gateway API over the tunnel: the agent copies each spliced stream
    to the gateway's local address (`proxy_to`), so the gateway runs unchanged.
 3. Center "Add site": generate code and QR, show status, point the remote-site origin
-   at the hub, cameras auto-appear.
+   at the hub, cameras auto-appear. The hub's side is a control plane on its center
+   listener: `request_code` and `site_status`, authenticated by the owner token like
+   `dial_site` and `forward_site`.
 4. Agent packaging (Windows, macOS, Linux) and the shop installer with the code baked
    in; a hub deployment guide.
 5. Reconnect, liveness, many sites, auth hardening, agent auto-update.

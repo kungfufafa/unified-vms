@@ -1,6 +1,6 @@
-use crate::code::{Code, Token};
+use crate::code::{Code, OwnerToken, Token};
 use crate::proxy::splice;
-use crate::wire::{self, Hello, Refusal};
+use crate::wire::{self, Hello, Refusal, Request};
 use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
 use std::io;
@@ -24,9 +24,9 @@ pub enum LinkState {
 }
 
 /// A reverse TCP proxy keyed by site. Agents dial `agent_addr` and pair with a code.
-/// The center dials `center_addr`, names a site, and gets a raw byte stream to that
-/// site's agent. Dropping it stops both listeners and closes every agent session and
-/// parked connection it holds.
+/// The center dials `center_addr` with the owner token, and names a site to get a raw
+/// byte stream to its agent, a pairing code for it, or its link state. Dropping it
+/// stops both listeners and closes every agent session and parked connection it holds.
 pub struct Hub {
     agent_addr: SocketAddr,
     center_addr: SocketAddr,
@@ -34,8 +34,8 @@ pub struct Hub {
     accepting: Vec<JoinHandle<()>>,
 }
 
-#[derive(Default)]
 struct Shared {
+    owner: OwnerToken,
     registry: Mutex<Registry>,
     pooled: Condvar,
     closed: AtomicBool,
@@ -83,9 +83,11 @@ impl Link {
 }
 
 impl Hub {
+    /// Every request on `center_addr` must present `owner`.
     pub fn bind(
         agent_addr: impl ToSocketAddrs,
         center_addr: impl ToSocketAddrs,
+        owner: OwnerToken,
     ) -> io::Result<Self> {
         let agents = TcpListener::bind(agent_addr)?;
         let centers = TcpListener::bind(center_addr)?;
@@ -93,7 +95,12 @@ impl Hub {
         let center_addr = centers.local_addr()?;
         agents.set_nonblocking(true)?;
         centers.set_nonblocking(true)?;
-        let shared = Arc::<Shared>::default();
+        let shared = Arc::new(Shared {
+            owner,
+            registry: Mutex::default(),
+            pooled: Condvar::new(),
+            closed: AtomicBool::new(false),
+        });
         let accepting = vec![
             serve_each(agents, &shared, serve_agent),
             serve_each(centers, &shared, serve_center),
@@ -114,9 +121,30 @@ impl Hub {
         self.center_addr
     }
 
-    /// Issues a one-time code that pairs the next agent presenting it with `site`.
+    /// Issues a one-time code that pairs the next agent presenting it with `site`. The
+    /// owner's app asks for one over the wire with `request_code`.
     pub fn pair(&self, site: SiteId, ttl: Duration) -> Code {
-        let mut registry = self.shared.registry.lock();
+        self.shared.pair(site, ttl)
+    }
+
+    /// `None` for a site the hub never issued a code for.
+    pub fn link_state(&self, site: &SiteId) -> Option<LinkState> {
+        self.shared.link_state(site)
+    }
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        self.shared.close();
+        for accepting in self.accepting.drain(..) {
+            let _ = accepting.join();
+        }
+    }
+}
+
+impl Shared {
+    fn pair(&self, site: SiteId, ttl: Duration) -> Code {
+        let mut registry = self.registry.lock();
         let code = loop {
             let code = Code::generate();
             if !registry.pairings.contains_key(&code) {
@@ -131,22 +159,10 @@ impl Hub {
         code
     }
 
-    /// `None` for a site the hub never issued a code for.
-    pub fn link_state(&self, site: &SiteId) -> Option<LinkState> {
-        self.shared.registry.lock().links.get(site).map(Link::state)
+    fn link_state(&self, site: &SiteId) -> Option<LinkState> {
+        self.registry.lock().links.get(site).map(Link::state)
     }
-}
 
-impl Drop for Hub {
-    fn drop(&mut self) {
-        self.shared.close();
-        for accepting in self.accepting.drain(..) {
-            let _ = accepting.join();
-        }
-    }
-}
-
-impl Shared {
     fn redeem(&self, code: &Code, session: TcpStream) -> Result<(SiteId, Token), Refusal> {
         let mut registry = self.registry.lock();
         let pairing = registry.pairings.remove(code).ok_or(Refusal::UnknownCode)?;
@@ -278,12 +294,23 @@ fn serve_agent(shared: &Shared, mut conn: TcpStream) -> io::Result<()> {
 }
 
 fn serve_center(shared: &Shared, mut center: TcpStream) -> io::Result<()> {
-    let request = wire::read_line_within(&mut center, wire::HANDSHAKE_TIMEOUT)?;
-    let Some(site) = wire::parse_site_request(&request) else {
-        return wire::refuse(&mut center, Refusal::BadRequest);
-    };
+    let line = wire::read_line_within(&mut center, wire::HANDSHAKE_TIMEOUT)?;
+    match Request::parse(&line, &shared.owner) {
+        Ok(Request::Site(site)) => open_site(shared, &site, center),
+        Ok(Request::Mint { site, ttl }) => {
+            wire::grant(&mut center, shared.pair(site, ttl).as_str())
+        }
+        Ok(Request::Status(site)) => {
+            let state = shared.link_state(&site).unwrap_or(LinkState::Offline);
+            wire::grant(&mut center, state.as_wire())
+        }
+        Err(refusal) => wire::refuse(&mut center, refusal),
+    }
+}
+
+fn open_site(shared: &Shared, site: &SiteId, mut center: TcpStream) -> io::Result<()> {
     let deadline = Instant::now() + wire::POOL_WAIT;
-    while let Some(mut agent) = shared.take(&site, deadline) {
+    while let Some(mut agent) = shared.take(site, deadline) {
         if acknowledges_go(&mut agent) {
             wire::grant(&mut center, "")?;
             return splice(center, agent);

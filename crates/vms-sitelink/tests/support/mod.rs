@@ -11,10 +11,15 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use vms_domain::SiteId;
-use vms_sitelink::{Agent, Hub, proxy_to};
+use vms_sitelink::{Agent, Hub, OwnerToken, proxy_to};
 
 const TTL: Duration = Duration::from_secs(600);
 pub const PATIENCE: Duration = Duration::from_secs(5);
+
+/// The owner token every hub in these tests is bound with.
+pub fn owner() -> OwnerToken {
+    OwnerToken::parse("site-link-test-owner-token").expect("valid owner token")
+}
 
 type Respond = dyn Fn(&str, &mut TcpStream) -> io::Result<()> + Send + Sync;
 
@@ -197,7 +202,7 @@ impl Head {
 
 /// A hub with a site whose agent proxies every tunnel connection to `gateway`.
 pub fn link(gateway: SocketAddr) -> (Hub, Agent, SiteId) {
-    let hub = Hub::bind("127.0.0.1:0", "127.0.0.1:0").expect("bind hub on loopback");
+    let hub = Hub::bind("127.0.0.1:0", "127.0.0.1:0", owner()).expect("bind hub on loopback");
     let site = SiteId::new();
     let agent = pair_agent(&hub, &site, gateway);
     (hub, agent, site)

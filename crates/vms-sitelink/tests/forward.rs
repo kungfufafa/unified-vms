@@ -6,7 +6,8 @@ mod support;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use support::{
-    Center, Gateway, PATIENCE, camera_list, frames, link, pair_agent, send_json, video_gateway,
+    Center, Gateway, PATIENCE, camera_list, frames, link, owner, pair_agent, send_json,
+    video_gateway,
 };
 use vms_domain::SiteId;
 use vms_sitelink::{Hub, SiteForward, forward_site};
@@ -19,7 +20,7 @@ fn open(forward: &SiteForward) -> Center {
 fn a_request_through_the_forward_returns_the_gateways_response_intact() {
     let gateway = Gateway::serve(|path, out| send_json(out, &camera_list(path)));
     let (hub, _agent, site) = link(gateway.addr);
-    let forward = forward_site(hub.center_addr(), site).expect("open forward");
+    let forward = forward_site(hub.center_addr(), owner(), site).expect("open forward");
     let mut center = open(&forward);
 
     let head = center.get("/api/cameras");
@@ -37,7 +38,7 @@ fn a_request_through_the_forward_returns_the_gateways_response_intact() {
 fn a_chunked_stream_through_the_forward_arrives_complete_and_in_order() {
     let (gateway, center_has_frame) = video_gateway();
     let (hub, _agent, site) = link(gateway.addr);
-    let forward = forward_site(hub.center_addr(), site).expect("open forward");
+    let forward = forward_site(hub.center_addr(), owner(), site).expect("open forward");
     let mut center = open(&forward);
 
     let head = center.get("/api/cameras/1/live");
@@ -52,7 +53,7 @@ fn a_chunked_stream_through_the_forward_arrives_complete_and_in_order() {
 fn sequential_requests_on_one_forward_connection_are_both_served() {
     let gateway = Gateway::serve(|path, out| send_json(out, &camera_list(path)));
     let (hub, _agent, site) = link(gateway.addr);
-    let forward = forward_site(hub.center_addr(), site).expect("open forward");
+    let forward = forward_site(hub.center_addr(), owner(), site).expect("open forward");
     let mut center = open(&forward);
 
     for path in ["/api/sites", "/api/cameras"] {
@@ -72,7 +73,7 @@ fn sequential_requests_on_one_forward_connection_are_both_served() {
 fn dropping_the_forward_closes_its_port() {
     let gateway = Gateway::serve(|path, out| send_json(out, &camera_list(path)));
     let (hub, _agent, site) = link(gateway.addr);
-    let forward = forward_site(hub.center_addr(), site).expect("open forward");
+    let forward = forward_site(hub.center_addr(), owner(), site).expect("open forward");
     let addr = forward.local_addr();
     assert_eq!(open(&forward).get("/api/sites").status, 200);
 
@@ -85,9 +86,9 @@ fn dropping_the_forward_closes_its_port() {
 #[test]
 fn a_forward_ends_streams_while_its_site_is_offline_and_serves_once_it_pairs() {
     let gateway = Gateway::serve(|path, out| send_json(out, &camera_list(path)));
-    let hub = Hub::bind("127.0.0.1:0", "127.0.0.1:0").expect("bind hub on loopback");
+    let hub = Hub::bind("127.0.0.1:0", "127.0.0.1:0", owner()).expect("bind hub on loopback");
     let site = SiteId::new();
-    let forward = forward_site(hub.center_addr(), site.clone()).expect("open forward");
+    let forward = forward_site(hub.center_addr(), owner(), site.clone()).expect("open forward");
 
     let mut refused = TcpStream::connect(forward.local_addr()).expect("forward accepts");
     refused

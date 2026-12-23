@@ -1,4 +1,5 @@
-use crate::code::{Code, Token};
+use crate::LinkState;
+use crate::code::{Code, OwnerToken, Token};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -29,6 +30,8 @@ pub enum Refusal {
     Offline,
     #[error("the hub could not read the request")]
     BadRequest,
+    #[error("the owner token was missing or wrong")]
+    Unauthorized,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -48,6 +51,7 @@ impl Refusal {
             Self::Expired => "expired",
             Self::Offline => "offline",
             Self::BadRequest => "bad-request",
+            Self::Unauthorized => "unauthorized",
         }
     }
 
@@ -57,6 +61,7 @@ impl Refusal {
             "expired" => Some(Self::Expired),
             "offline" => Some(Self::Offline),
             "bad-request" => Some(Self::BadRequest),
+            "unauthorized" => Some(Self::Unauthorized),
             _ => None,
         }
     }
@@ -87,12 +92,74 @@ impl fmt::Display for Hello {
     }
 }
 
-pub(crate) fn site_request(site: &SiteId) -> String {
-    format!("SITE {site}")
+/// The first line on a connection the center dials to the hub.
+pub(crate) enum Request {
+    /// A raw byte stream to the site's agent.
+    Site(SiteId),
+    /// A one-time code that pairs the next agent presenting it with the site.
+    Mint { site: SiteId, ttl: Duration },
+    /// The site's link state.
+    Status(SiteId),
 }
 
-pub(crate) fn parse_site_request(line: &str) -> Option<SiteId> {
-    SiteId::parse(line.strip_prefix("SITE ")?).ok()
+impl Request {
+    /// `<VERB> <owner-token> <args>`. A TTL goes in whole seconds, at most `u32::MAX`,
+    /// so the hub can add any TTL it reads to the clock.
+    pub(crate) fn line(&self, owner: &OwnerToken) -> String {
+        let owner = owner.as_str();
+        match self {
+            Self::Site(site) => format!("SITE {owner} {site}"),
+            Self::Mint { site, ttl } => {
+                let secs = u32::try_from(ttl.as_secs()).unwrap_or(u32::MAX);
+                format!("MINT {owner} {site} {secs}")
+            }
+            Self::Status(site) => format!("STATUS {owner} {site}"),
+        }
+    }
+
+    /// Checks the owner token before it reads anything else, so a peer without the
+    /// token learns only that it is unauthorized.
+    pub(crate) fn parse(line: &str, owner: &OwnerToken) -> Result<Self, Refusal> {
+        let words: Vec<&str> = line.split(' ').collect();
+        match words.as_slice() {
+            [verb, token, args @ ..] if owner.matches(token) => {
+                Self::parse_signed(verb, args).ok_or(Refusal::BadRequest)
+            }
+            _ => Err(Refusal::Unauthorized),
+        }
+    }
+
+    fn parse_signed(verb: &str, args: &[&str]) -> Option<Self> {
+        let site = |s: &str| SiteId::parse(s).ok();
+        match (verb, args) {
+            ("SITE", [s]) => site(s).map(Self::Site),
+            ("STATUS", [s]) => site(s).map(Self::Status),
+            ("MINT", [s, secs]) => Some(Self::Mint {
+                site: site(s)?,
+                ttl: Duration::from_secs(secs.parse::<u32>().ok()?.into()),
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl LinkState {
+    pub(crate) fn as_wire(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Online => "online",
+            Self::Offline => "offline",
+        }
+    }
+
+    pub(crate) fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "pending" => Some(Self::Pending),
+            "online" => Some(Self::Online),
+            "offline" => Some(Self::Offline),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn grant(stream: &mut impl Write, detail: &str) -> io::Result<()> {
@@ -151,6 +218,7 @@ mod tests {
             Refusal::Expired,
             Refusal::Offline,
             Refusal::BadRequest,
+            Refusal::Unauthorized,
         ] {
             assert_eq!(Refusal::from_wire(refusal.as_wire()), Some(refusal));
         }

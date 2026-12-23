@@ -66,6 +66,59 @@ impl Token {
     }
 }
 
+/// The secret the owner configures on the hub and presents on every center request,
+/// for a site's byte stream as well as for codes and status. It never prints: its
+/// `Debug` is redacted, and it has no `Display`.
+#[derive(Clone)]
+pub struct OwnerToken(String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "an owner token is {OWNER_TOKEN_MIN} to {OWNER_TOKEN_MAX} visible ASCII characters without spaces"
+)]
+pub struct InvalidOwnerToken;
+
+const OWNER_TOKEN_MIN: usize = 16;
+const OWNER_TOKEN_MAX: usize = 64;
+
+impl OwnerToken {
+    /// Parses a configured token. Surrounding whitespace, such as a config file's
+    /// trailing newline, is ignored.
+    pub fn parse(s: &str) -> Result<Self, InvalidOwnerToken> {
+        let token = s.trim();
+        if (OWNER_TOKEN_MIN..=OWNER_TOKEN_MAX).contains(&token.len())
+            && token.bytes().all(|b| b.is_ascii_graphic())
+        {
+            Ok(Self(token.to_owned()))
+        } else {
+            Err(InvalidOwnerToken)
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether `presented` is this token. The time it takes depends only on this
+    /// token's length, never on how much of a guess was right.
+    pub(crate) fn matches(&self, presented: &str) -> bool {
+        let (ours, theirs) = (self.0.as_bytes(), presented.as_bytes());
+        let mismatched = ours
+            .iter()
+            .enumerate()
+            .fold(ours.len() ^ theirs.len(), |bits, (i, byte)| {
+                bits | usize::from(byte ^ theirs.get(i).copied().unwrap_or(0))
+            });
+        mismatched == 0
+    }
+}
+
+impl fmt::Debug for OwnerToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OwnerToken(..)")
+    }
+}
+
 fn random_word(len: usize) -> String {
     let mut rng = rand::thread_rng();
     (0..len)
@@ -96,6 +149,51 @@ mod tests {
         ] {
             assert_eq!(Code::parse(bad), Err(InvalidCode), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn an_owner_token_is_sixteen_to_sixty_four_visible_characters() {
+        for good in [
+            "a".repeat(16),
+            "Z".repeat(64),
+            format!(" {}\n", "k".repeat(20)),
+        ] {
+            assert!(OwnerToken::parse(&good).is_ok(), "{good:?}");
+        }
+        for bad in [
+            "a".repeat(15),
+            "a".repeat(65),
+            format!("{} {}", "a".repeat(10), "b".repeat(10)),
+            format!("{}\u{e9}", "a".repeat(20)),
+            String::new(),
+        ] {
+            assert_eq!(
+                OwnerToken::parse(&bad).err(),
+                Some(InvalidOwnerToken),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_owner_token_matches_only_itself() {
+        let owner = OwnerToken::parse("correct-horse-battery").expect("valid token");
+        assert!(owner.matches("correct-horse-battery"));
+        for wrong in [
+            "",
+            "correct-horse-batter",
+            "correct-horse-battery!",
+            "correct-horse-batterz",
+            "Correct-horse-battery",
+        ] {
+            assert!(!owner.matches(wrong), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn an_owner_token_does_not_print() {
+        let owner = OwnerToken::parse("correct-horse-battery").expect("valid token");
+        assert!(!format!("{owner:?}").contains("horse"));
     }
 
     #[test]

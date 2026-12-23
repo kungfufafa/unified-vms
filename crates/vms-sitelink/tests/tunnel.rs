@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use vms_domain::SiteId;
-use vms_sitelink::{Agent, Code, Hub, LinkError, LinkState, Refusal, dial_site};
+use vms_sitelink::{Agent, Code, Hub, LinkError, LinkState, OwnerToken, Refusal, dial_site};
 
 const TTL: Duration = Duration::from_secs(600);
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -13,8 +13,12 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// wait for the hub's reply.
 const REFILL_PATIENCE: Duration = Duration::from_secs(10);
 
+fn owner() -> OwnerToken {
+    OwnerToken::parse("site-link-test-owner-token").expect("valid owner token")
+}
+
 fn hub() -> Hub {
-    Hub::bind("127.0.0.1:0", "127.0.0.1:0").expect("bind hub on loopback")
+    Hub::bind("127.0.0.1:0", "127.0.0.1:0", owner()).expect("bind hub on loopback")
 }
 
 fn echo(mut stream: TcpStream) {
@@ -23,7 +27,7 @@ fn echo(mut stream: TcpStream) {
 }
 
 fn round_trip(hub: &Hub, site: &SiteId, request: &[u8]) -> Vec<u8> {
-    let mut stream = dial_site(hub.center_addr(), site).expect("site is online");
+    let mut stream = dial_site(hub.center_addr(), &owner(), site).expect("site is online");
     stream
         .set_read_timeout(Some(PATIENCE))
         .expect("read timeout");
@@ -53,7 +57,7 @@ fn other_code(code: &Code) -> Code {
 
 fn assert_offline_promptly(hub: &Hub, site: &SiteId) {
     let started = Instant::now();
-    let refused = dial_site(hub.center_addr(), site);
+    let refused = dial_site(hub.center_addr(), &owner(), site);
     assert!(
         matches!(refused, Err(LinkError::Refused(Refusal::Offline))),
         "{refused:?}"
@@ -309,7 +313,7 @@ fn a_site_whose_pooled_connections_are_all_dead_is_refused_without_hanging() {
     let _silent = join(&hub, &token);
 
     let started = Instant::now();
-    let refused = dial_site(hub.center_addr(), &site);
+    let refused = dial_site(hub.center_addr(), &owner(), &site);
 
     assert!(
         matches!(refused, Err(LinkError::Refused(Refusal::Offline))),

@@ -8,11 +8,21 @@
 //!   `OK <token>` and holds this connection as the site's session. When it closes,
 //!   the site goes Offline.
 //! - An agent sends `JOIN <token>` to park an idle connection in the site's pool.
-//! - The center sends `SITE <site-id>`. The hub takes a parked connection and writes
-//!   `GO` on it. The agent answers `ACK` on that connection, which proves it is still
-//!   there. Only then does the hub answer the center `OK`, and from then on it only
-//!   copies bytes. A parked connection that does not answer is dropped and the next
-//!   one is tried.
+//!
+//! The center's requests are `<VERB> <owner-token> <args>`, with the [`OwnerToken`] the
+//! hub was bound with. The hub checks the token before it reads anything else and
+//! answers `ERR unauthorized` to a missing or wrong one.
+//!
+//! - `MINT <owner-token> <site-id> <ttl-seconds>` issues a one-time code for the site.
+//!   The hub answers `OK <code>`.
+//! - `STATUS <owner-token> <site-id>` reads the site's link state. The hub answers
+//!   `OK pending`, `OK online` or `OK offline`, and offline for a site it never issued
+//!   a code for.
+//! - `SITE <owner-token> <site-id>` asks for a byte stream to the site's agent. The hub
+//!   takes a parked connection and writes `GO` on it. The agent answers `ACK` on that
+//!   connection, which proves it is still there. Only then does the hub answer the
+//!   center `OK`, and from then on it only copies bytes. A parked connection that does
+//!   not answer is dropped and the next one is tried.
 
 mod agent;
 mod center;
@@ -23,8 +33,8 @@ mod proxy;
 mod wire;
 
 pub use agent::Agent;
-pub use center::dial_site;
-pub use code::{Code, InvalidCode};
+pub use center::{dial_site, request_code, site_status};
+pub use code::{Code, InvalidCode, InvalidOwnerToken, OwnerToken};
 pub use forward::{SiteForward, forward_site};
 pub use hub::{Hub, LinkState};
 pub use proxy::proxy_to;

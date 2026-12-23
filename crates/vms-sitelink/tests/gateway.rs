@@ -5,12 +5,14 @@ mod support;
 
 use std::io::Read;
 use std::net::TcpListener;
-use support::{Center, Gateway, PATIENCE, camera_list, frames, link, send_json, video_gateway};
+use support::{
+    Center, Gateway, PATIENCE, camera_list, frames, link, owner, send_json, video_gateway,
+};
 use vms_domain::SiteId;
 use vms_sitelink::{Hub, dial_site};
 
 fn dial(hub: &Hub, site: &SiteId) -> Center {
-    Center::over(dial_site(hub.center_addr(), site).expect("site is online"))
+    Center::over(dial_site(hub.center_addr(), &owner(), site).expect("site is online"))
 }
 
 #[test]
@@ -69,7 +71,7 @@ fn a_gateway_that_is_down_closes_the_center_stream() {
         .and_then(|listener| listener.local_addr())
         .expect("a free port");
     let (hub, _agent, site) = link(down);
-    let mut center = dial_site(hub.center_addr(), &site).expect("site is online");
+    let mut center = dial_site(hub.center_addr(), &owner(), &site).expect("site is online");
     center
         .set_read_timeout(Some(PATIENCE))
         .expect("read timeout");

@@ -1,4 +1,5 @@
 use crate::center::dial_site;
+use crate::code::OwnerToken;
 use crate::hub::{Listening, serve_each};
 use crate::proxy::splice;
 use std::io;
@@ -23,18 +24,24 @@ pub struct SiteForward {
 #[derive(Debug)]
 struct Route {
     center_addr: SocketAddr,
+    owner: OwnerToken,
     site: SiteId,
     closed: AtomicBool,
 }
 
 /// Opens a [`SiteForward`] to `site` through the hub's center listener at
-/// `center_addr`.
-pub fn forward_site(center_addr: SocketAddr, site: SiteId) -> io::Result<SiteForward> {
+/// `center_addr`, presenting `owner` on every connection it forwards.
+pub fn forward_site(
+    center_addr: SocketAddr,
+    owner: OwnerToken,
+    site: SiteId,
+) -> io::Result<SiteForward> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let local_addr = listener.local_addr()?;
     listener.set_nonblocking(true)?;
     let route = Arc::new(Route {
         center_addr,
+        owner,
         site,
         closed: AtomicBool::new(false),
     });
@@ -68,7 +75,7 @@ impl Listening for Route {
 }
 
 fn forward(route: &Route, local: TcpStream) -> io::Result<()> {
-    match dial_site(route.center_addr, &route.site) {
+    match dial_site(route.center_addr, &route.owner, &route.site) {
         Ok(tunnel) => splice(local, tunnel),
         Err(_) => Ok(()),
     }
