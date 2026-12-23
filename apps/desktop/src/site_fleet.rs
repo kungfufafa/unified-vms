@@ -4,10 +4,13 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use vms_domain::{ChannelId, SiteId, VmsError, VmsResult};
-use vms_sitelink::{LinkState, OwnerToken, SiteForward, forward_site};
+use vms_sitelink::{
+    Code, LinkError, LinkState, OwnerToken, SiteForward, forward_site, request_code, site_status,
+};
 
 use crate::gateway::{Catalog, Gateway};
 
@@ -71,10 +74,23 @@ impl Fleet {
         Ok(())
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the add-shop flow removes a link next")
-    )]
+    /// The hub's center address, saved with the shops.
+    pub fn hub(&self) -> SocketAddr {
+        self.hub
+    }
+
+    /// A new site and a one-time code that pairs the next shop presenting it within `ttl`.
+    pub fn mint(&self, ttl: Duration) -> VmsResult<(SiteId, Code)> {
+        let site = SiteId::new();
+        let code = request_code(self.hub, &self.owner, &site, ttl).map_err(unreachable_hub)?;
+        Ok((site, code))
+    }
+
+    /// Whether `site`'s shop is paired with the hub right now.
+    pub fn status(&self, site: &SiteId) -> VmsResult<LinkState> {
+        site_status(self.hub, &self.owner, site).map_err(unreachable_hub)
+    }
+
     pub fn remove(&self, site: &SiteId) {
         let mut roster = self.write();
         roster.members.retain(|member| &member.shop.site != site);
@@ -171,6 +187,10 @@ impl Roster {
     }
 }
 
+fn unreachable_hub(error: LinkError) -> VmsError {
+    VmsError::Network(format!("Could not reach the Site Link hub: {error}"))
+}
+
 /// The shop at the forward `origin`, viewed as the read-only owner, or `None` while it does
 /// not answer.
 fn view(origin: SocketAddr) -> Option<Arc<Gateway>> {
@@ -180,7 +200,7 @@ fn view(origin: SocketAddr) -> Option<Arc<Gateway>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -194,7 +214,7 @@ mod tests {
     use vms_security::MemorySecretStore;
     use vms_simulator::isapi::{IsapiConfig, IsapiServer};
     use vms_simulator::{SimConfig, SimServer};
-    use vms_sitelink::{Agent, Hub, LinkState, OwnerToken, proxy_to};
+    use vms_sitelink::{Agent, Code, Hub, LinkState, OwnerToken, proxy_to};
     use vms_storage::Database;
 
     use super::{Fleet, Shop};
@@ -207,10 +227,10 @@ mod tests {
 
     /// One shop: a recorder with one camera, sending `width` x `height` video, behind a real
     /// gateway with its Site Link listener on.
-    struct ShopLab {
+    pub(crate) struct ShopLab {
         shop: Shop,
         site: Site,
-        device: DeviceId,
+        pub(crate) device: DeviceId,
         channel: ChannelId,
         listener: SocketAddr,
         stop: Arc<AtomicBool>,
@@ -221,7 +241,7 @@ mod tests {
     }
 
     impl ShopLab {
-        fn open(name: &str, width: u32, height: u32) -> Self {
+        pub(crate) fn open(name: &str, width: u32, height: u32) -> Self {
             let rtsp = SimServer::start(&SimConfig {
                 port: 0,
                 cameras: 1,
@@ -294,11 +314,18 @@ mod tests {
 
         /// Runs the shop's agent, paired with its site at `hub`.
         fn pair(&self, hub: &Hub) -> Agent {
-            let code = hub.pair(self.shop.site.clone(), Duration::from_secs(600));
-            Agent::connect(hub.agent_addr(), &code, proxy_to(self.listener)).unwrap()
+            self.pair_with_code(
+                hub,
+                &hub.pair(self.shop.site.clone(), Duration::from_secs(600)),
+            )
         }
 
-        fn close(self) {
+        /// Runs the shop's agent, paired at `hub` with the code the console was given.
+        pub(crate) fn pair_with_code(&self, hub: &Hub, code: &Code) -> Agent {
+            Agent::connect(hub.agent_addr(), code, proxy_to(self.listener)).unwrap()
+        }
+
+        pub(crate) fn close(self) {
             self.stop.store(true, Ordering::Release);
             self.serving.join().unwrap().unwrap();
         }
@@ -434,6 +461,53 @@ mod tests {
         );
         let desktop = Backend::Fleet(plan.fleet);
         assert_eq!(device_ids(&desktop.catalog().unwrap()), [&north.device]);
+        north.close();
+    }
+
+    #[test]
+    fn a_shop_paired_with_a_minted_code_joins_the_fleet_and_stays_saved() {
+        vms_media::init().unwrap();
+        let owner = OwnerToken::parse("fleet-mint-owner-token").unwrap();
+        let hub = Hub::bind("127.0.0.1:0", "127.0.0.1:0", owner.clone()).unwrap();
+        let north = ShopLab::open("North", 320, 240);
+        let fleet = Arc::new(Fleet::new(hub.center_addr(), owner));
+        let desktop = Backend::Fleet(fleet.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let joining = Shop {
+            site: SiteId::new(),
+            name: "South".into(),
+        };
+        SiteLinkConfig {
+            hub: hub.center_addr(),
+            shops: vec![joining.clone()],
+        }
+        .save(dir.path())
+        .unwrap();
+
+        let (site, code) = fleet.mint(Duration::from_secs(600)).unwrap();
+        assert_eq!(fleet.status(&site).unwrap(), LinkState::Pending);
+        let _agent = north.pair_with_code(&hub, &code);
+        let deadline = Instant::now() + Duration::from_secs(16);
+        while fleet.status(&site).unwrap() != LinkState::Online {
+            assert!(Instant::now() < deadline, "the shop never paired");
+            thread::sleep(Duration::from_millis(40));
+        }
+        let added = Shop {
+            site,
+            name: "North".into(),
+        };
+        site_link_config::add_shop(&fleet, added.clone(), dir.path()).unwrap();
+
+        assert_eq!(fleet.shops(), [(added.clone(), LinkState::Online)]);
+        assert_eq!(device_ids(&desktop.catalog().unwrap()), [&north.device]);
+        assert_eq!(frame_size(&desktop, &north.channel), (320, 240));
+        assert_eq!(
+            SiteLinkConfig::load(dir.path()),
+            Some(SiteLinkConfig {
+                hub: hub.center_addr(),
+                shops: vec![joining, added],
+            })
+        );
         north.close();
     }
 

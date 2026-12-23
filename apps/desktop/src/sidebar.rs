@@ -3,11 +3,13 @@ use gpui::*;
 use vms_application::ProbeResult;
 use vms_domain::{Channel, Device, DeviceId, DeviceProblem, GridSize, Vendor, VmsResult};
 use vms_media::AuthRefusal;
+use vms_sitelink::LinkState;
 
 use crate::device_rules::{BRANDS, CheckOutcome, check_outcome, reopen_after_check};
 use crate::location_rules::DrawerTab;
 use crate::problem_text::{error_line, problem_text};
 use crate::root::{DeviceHealth, Page, Root, SidebarRow};
+use crate::site_fleet::Fleet;
 use crate::theme::*;
 
 /// Width of the collapsible workspace drawer. The rows inside are 16 px narrower (list padding).
@@ -910,6 +912,47 @@ impl Root {
         }
     }
 
+    /// Each shop of the fleet, with a dot for whether it answers.
+    fn render_shops(fleet: &Fleet) -> Div {
+        let shops = fleet.shops();
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(div().px(px(8.)).pb(px(4.)).child(section_label("SHOPS")))
+            .when(shops.is_empty(), |d| {
+                d.child(div().px(px(8.)).child(hint("No shops yet")))
+            })
+            .children(shops.into_iter().enumerate().map(|(i, (shop, state))| {
+                let (color, state) = match state {
+                    LinkState::Online => (colors().ok, "Online"),
+                    LinkState::Offline => (colors().danger, "Offline"),
+                    LinkState::Pending => (colors().warn, "Waiting to pair"),
+                };
+                let tag = format!("shop-{i}");
+                div()
+                    .debug_selector(move || tag)
+                    .flex_none()
+                    .h(px(24.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        status_dot(SharedString::from(format!("shop-dot-{}", shop.site)), color)
+                            .tooltip(tooltip(state)),
+                    )
+                    .child(
+                        div()
+                            .truncate_at(SIDEBAR_W - 46.)
+                            .text_size(px(12.))
+                            .text_color(rgb(colors().text_2))
+                            .child(shop.name),
+                    )
+            }))
+    }
+
     fn render_sidebar(&self, short_window: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let admin = self.perms.manage_device;
         let cameras = self.has_cameras();
@@ -1219,6 +1262,9 @@ impl Root {
                     .flex_col()
                     .gap(px(10.))
                     .when_some(self.render_editor(cx), |d, e| d.child(e))
+                    .when_some(self.app.fleet(), |d, fleet| {
+                        d.child(Self::render_shops(fleet))
+                    })
                     .map(|d| {
                         if self.drawer_tab == DrawerTab::Views {
                             d.child(self.render_locations_sidebar(&q, cx))
@@ -1256,6 +1302,24 @@ impl Root {
                             .on_click(cx.listener(
                                 |this, _, window, cx| this.open_setup_chooser(window, cx),
                             )),
+                        ),
+                )
+            })
+            .when(self.app.fleet().is_some(), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .p(px(10.))
+                        .border_t_1()
+                        .border_color(hairline())
+                        .flex()
+                        .child(
+                            icon_label_button("add-shop", crate::assets::ICON_PLUS, "Add shop")
+                                .debug_selector(|| "add-shop".into())
+                                .flex_1()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_add_shop(window, cx)
+                                })),
                         ),
                 )
             })

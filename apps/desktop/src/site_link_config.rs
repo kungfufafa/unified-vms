@@ -32,14 +32,29 @@ impl SiteLinkConfig {
         serde_json::from_slice(&bytes).ok()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the add-shop flow saves a link next")
-    )]
     pub fn save(&self, dir: &Path) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(self)?;
         crate::setup_transfer::write_atomically(&path(dir), &bytes)
     }
+}
+
+/// Joins `shop` into `fleet` and adds it to the shops saved in `dir`, so the next launch
+/// reopens it. The saved list is read rather than the fleet's, which lacks the saved shops
+/// still joining since launch. A shop that cannot be saved leaves the fleet again.
+pub fn add_shop(fleet: &Fleet, shop: Shop, dir: &Path) -> VmsResult<()> {
+    let mut shops = SiteLinkConfig::load(dir).map_or_else(Vec::new, |saved| saved.shops);
+    shops.retain(|saved| saved.site != shop.site);
+    shops.push(shop.clone());
+    fleet.join(shop.clone())?;
+    SiteLinkConfig {
+        hub: fleet.hub(),
+        shops,
+    }
+    .save(dir)
+    .map_err(|error| {
+        fleet.remove(&shop.site);
+        VmsError::Storage(format!("Could not save the shop: {error}"))
+    })
 }
 
 fn owner_key() -> CredentialRef {
@@ -48,7 +63,7 @@ fn owner_key() -> CredentialRef {
 
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the add-shop flow saves a link next")
+    expect(dead_code, reason = "the hub settings save the owner token next")
 )]
 pub fn save_owner(store: &dyn SecretStore, token: &str) -> VmsResult<()> {
     OwnerToken::parse(token).map_err(|error| VmsError::Validation(error.to_string()))?;
@@ -65,7 +80,7 @@ fn load_owner(store: &dyn SecretStore) -> Option<OwnerToken> {
 
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the add-shop flow removes a link next")
+    expect(dead_code, reason = "the hub settings clear the owner token next")
 )]
 pub fn clear_owner(store: &dyn SecretStore) -> VmsResult<()> {
     store.delete(&owner_key())

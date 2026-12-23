@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -188,6 +189,8 @@ pub struct Perms {
 
 pub struct Root {
     pub app: Backend,
+    /// Where this computer keeps its data, the Site Link shops included.
+    pub data_dir: PathBuf,
     pub screen: Screen,
     /// No account exists yet: the sign-in card creates the first administrator.
     pub bootstrap: bool,
@@ -315,7 +318,12 @@ pub fn input(
 }
 
 impl Root {
-    pub fn new(app: impl Into<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        app: impl Into<Backend>,
+        data_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let app = app.into();
         let bootstrap = app.needs_bootstrap().unwrap_or(false);
         if let Some(gateway) = app.remote().cloned() {
@@ -518,6 +526,7 @@ impl Root {
             update: crate::update_ui::UpdateManager::new(),
             closing: false,
             app,
+            data_dir,
         };
         if let Some(owner) = root.app.fleet().and(root.app.current_user()) {
             root.show_main(&owner, window, cx);

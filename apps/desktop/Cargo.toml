@@ -24,6 +24,7 @@ vms-vendors.workspace = true
 gpui.workspace = true
 image = { workspace = true, features = ["jpeg", "webp"] }
 quircs = "0.10.3"
+qrcode = { version = "0.14", default-features = false }
 # The device cards DMSS shares as a QR: gzip in base64.
 base64 = "0.22"
 flate2 = "1"
@@ -47,7 +48,6 @@ sentry = { version = "0.49.6", default-features = false, features = ["backtrace"
 [dev-dependencies]
 parking_lot.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
-qrcode = { version = "0.14", default-features = false }
 tiny_http.workspace = true
 unified-vms-gateway = { path = "../gateway" }
 vms-simulator = { path = "../../tools/vms-simulator" }

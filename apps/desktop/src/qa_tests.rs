@@ -68,7 +68,8 @@ fn open_root_window(
     app: impl Into<crate::backend::Backend>,
     win_size: Size<Pixels>,
 ) -> (Entity<Root>, &mut VisualTestContext) {
-    let (view, vcx) = cx.add_window_view(|window, cx| Root::new(app, window, cx));
+    let (view, vcx) =
+        cx.add_window_view(|window, cx| Root::new(app, crate::data_dir(), window, cx));
     vcx.simulate_resize(win_size);
     let _ = vcx.refresh();
     vcx.run_until_parked();
@@ -133,6 +134,93 @@ async fn qa_a_site_link_fleet_opens_on_the_workspace_without_signing_in(cx: &mut
 
     view.read_with(vcx, |root, _| assert_eq!(root.screen, Screen::Main));
     assert!(vcx.debug_bounds("login-form-col").is_none());
+}
+
+/// Opens Add shop from the sidebar and asks for a code for a shop named `name`.
+fn ask_for_shop_code(vcx: &mut VisualTestContext, win_size: Size<Pixels>, name: &str) {
+    let add = assert_bounds_within(vcx, "add-shop", win_size, 12.);
+    vcx.simulate_click(add.center(), Modifiers::none());
+    redraw(vcx);
+    vcx.simulate_input(name);
+    vcx.simulate_keystrokes("enter");
+    redraw(vcx);
+}
+
+/// The code the open Add shop dialog shows, if it shows one.
+fn shown_shop_code(view: &Entity<Root>, vcx: &mut VisualTestContext) -> Option<vms_sitelink::Code> {
+    view.read_with(vcx, |root, _| match &root.dialog {
+        Some(Dialog::AddShop(d)) => match &d.stage {
+            crate::add_shop::Stage::Pairing(pairing) => Some(pairing.code.clone()),
+            crate::add_shop::Stage::Naming { .. } => None,
+        },
+        _ => None,
+    })
+}
+
+#[gpui::test]
+async fn qa_a_fleet_adds_the_shop_that_pairs_with_the_code_it_shows(cx: &mut TestAppContext) {
+    use crate::add_shop::{CODE_TTL, POLL, Problem};
+    use crate::site_fleet::Shop;
+    use crate::site_link_config::SiteLinkConfig;
+    use vms_sitelink::LinkState;
+
+    let (_guard, data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+    let owner = vms_sitelink::OwnerToken::parse("fleet-add-shop-owner").unwrap();
+    let hub = vms_sitelink::Hub::bind("127.0.0.1:0", "127.0.0.1:0", owner.clone()).unwrap();
+    let north = crate::site_fleet::tests::ShopLab::open("North", 320, 240);
+    let fleet = Arc::new(crate::site_fleet::Fleet::new(hub.center_addr(), owner));
+    let win_size = size(px(1440.), px(900.));
+    let (view, vcx) = open_root_window(cx, crate::backend::Backend::Fleet(fleet.clone()), win_size);
+    assert!(vcx.debug_bounds("shop-0").is_none());
+
+    ask_for_shop_code(vcx, win_size, "Somewhere else");
+    let dismissed = shown_shop_code(&view, vcx).expect("a code");
+    let qr = vcx.debug_bounds("shop-qr").expect("a QR");
+    assert_eq!(qr.size.width, qr.size.height);
+    assert!(vcx.debug_bounds("shop-code").is_some());
+    vcx.simulate_keystrokes("escape");
+    redraw(vcx);
+    view.read_with(vcx, |root, _| assert!(root.dialog.is_none()));
+
+    ask_for_shop_code(vcx, win_size, "North");
+    let expired = shown_shop_code(&view, vcx).expect("a code");
+    vcx.executor().advance_clock(CODE_TTL);
+    redraw(vcx);
+    view.read_with(vcx, |root, _| match &root.dialog {
+        Some(Dialog::AddShop(d)) => assert!(matches!(d.problem, Some(Problem::Expired))),
+        _ => panic!("the dialog closed when its code expired"),
+    });
+    assert_eq!(shown_shop_code(&view, vcx), None);
+
+    vcx.simulate_keystrokes("enter");
+    redraw(vcx);
+    let code = shown_shop_code(&view, vcx).expect("a new code");
+    assert_ne!(code, expired);
+    let _agent = north.pair_with_code(&hub, &code);
+    vcx.executor().advance_clock(POLL);
+    redraw(vcx);
+
+    let shops = fleet.shops();
+    let [(Shop { name, .. }, LinkState::Online)] = shops.as_slice() else {
+        panic!("{shops:?}");
+    };
+    assert_eq!(name, "North");
+    view.read_with(vcx, |root, _| {
+        assert!(root.dialog.is_none());
+        assert!(root.devices.iter().any(|device| device.id == north.device));
+    });
+    assert!(vcx.debug_bounds("shop-0").is_some());
+    let saved = SiteLinkConfig::load(&data_dir).expect("the shop is saved");
+    assert_eq!(saved.hub, hub.center_addr());
+    assert_eq!(saved.shops, [shops[0].0.clone()]);
+
+    let _late = north.pair_with_code(&hub, &dismissed);
+    vcx.executor().advance_clock(POLL);
+    redraw(vcx);
+    assert_eq!(fleet.shops().len(), 1);
+    assert_eq!(SiteLinkConfig::load(&data_dir).unwrap().shops.len(), 1);
+    north.close();
 }
 
 fn redraw(vcx: &mut VisualTestContext) {

@@ -6,6 +6,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod account_panel;
+mod add_shop;
 mod alarm_history;
 mod alarms;
 mod assets;
@@ -293,7 +294,7 @@ fn main() {
             };
             let app = app.clone();
             if let Err(e) = cx.open_window(options, |window, cx| {
-                cx.new(|cx| root::Root::new(app, window, cx))
+                cx.new(|cx| root::Root::new(app, dir, window, cx))
             }) {
                 fatal(format!("cannot open window: {e}"));
             }
