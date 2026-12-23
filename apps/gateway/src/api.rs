@@ -208,9 +208,11 @@ impl Gateway {
                 }
                 return Ok(json_response(200, health));
             }
-            // The agent dials the Site Link listener from loopback, so the loopback check
-            // below would let the owner create the first administrator over the tunnel.
-            (Method::Post, "/api/bootstrap") if origin == Origin::SiteLink => {
+            // The tunnel is strictly read-only: no bootstrap, no privileged sign-in. The
+            // read-only owner at the chokepoint below already serves its reads. The agent
+            // dials from loopback, so the loopback check below would let the owner create
+            // the first administrator, and a failed sign-in changes the saved sign-in.
+            (Method::Post, "/api/bootstrap" | "/api/auth/login") if origin == Origin::SiteLink => {
                 return Err(ApiError::new(404, "Not found."));
             }
             (Method::Post, "/api/bootstrap" | "/api/auth/login") => {

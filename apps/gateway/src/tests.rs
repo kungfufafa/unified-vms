@@ -1315,12 +1315,20 @@ fn site_link_listener_serves_cameras_read_only_without_a_sign_in() {
     let catalog = body(get(&tunnel, "/api/catalog", ""), 200);
     assert_eq!(catalog["devices"].as_array().unwrap().len(), 1);
 
-    // A sign-in over the tunnel is still that account, not the read-only owner.
-    let login = post(
-        "/api/auth/login",
-        json!({"username":"admin","password":ACCOUNT}),
+    // No sign-in over the tunnel, and a failed one leaves the saved sign-in alone.
+    f.app.set_remembered_login("admin", ACCOUNT, true).unwrap();
+    for password in [ACCOUNT, "wrong-password"] {
+        let login = post(
+            "/api/auth/login",
+            json!({"username":"admin","password":password}),
+        );
+        assert_eq!(login.status(), 404);
+    }
+    assert!(f.app.remembered_login().unwrap().auto_login);
+    assert_eq!(
+        body(get(&tunnel, "/api/catalog", ""), 200)["user"]["username"],
+        "site-link-owner"
     );
-    assert_eq!(get(&tunnel, "/api/users", session(&login)).status(), 200);
 
     stop.store(true, Ordering::Release);
     serving.join().unwrap().unwrap();

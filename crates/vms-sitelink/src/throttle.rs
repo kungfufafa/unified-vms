@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 /// Generous because shops behind one NAT share an address, and a mistyped code costs
@@ -28,14 +28,32 @@ impl Window {
     }
 }
 
+/// The address a peer's failures count against. One IPv6 /64 is one customer's
+/// allocation, so every address in it shares one failure budget on purpose: otherwise
+/// a fresh address per PAIR would never reach the limit.
+fn bucket(peer: IpAddr) -> IpAddr {
+    // An IPv4 client reaching a dual-stack listener arrives as an IPv4-mapped IPv6
+    // address. Canonicalize it back to IPv4 first, or /64 masking would collapse every
+    // mapped client into `::` and make unrelated IPv4 customers share one budget.
+    match peer.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let mut octets = v6.octets();
+            octets[8..].fill(0);
+            IpAddr::V6(Ipv6Addr::from(octets))
+        }
+    }
+}
+
 impl PairThrottle {
     pub(crate) fn allows(&self, peer: IpAddr, now: Instant) -> bool {
         self.peers
-            .get(&peer)
+            .get(&bucket(peer))
             .is_none_or(|window| window.is_over(now) || window.failures < FAILURES_PER_WINDOW)
     }
 
     pub(crate) fn fail(&mut self, peer: IpAddr, now: Instant) {
+        let peer = bucket(peer);
         if self.peers.len() >= TRACKED_PEERS && !self.peers.contains_key(&peer) {
             self.make_room(now);
         }
@@ -106,6 +124,34 @@ mod tests {
         assert!(throttle.allows(ip(1), next));
         throttle.fail(ip(1), next);
         assert!(!throttle.allows(ip(1), next));
+    }
+
+    #[test]
+    fn an_ipv4_mapped_ipv6_client_counts_as_its_ipv4_address() {
+        let at = |s: &str| -> IpAddr { s.parse().expect("address") };
+        let mut throttle = PairThrottle::default();
+        let now = Instant::now();
+        for _ in 0..FAILURES_PER_WINDOW {
+            throttle.fail(at("::ffff:192.0.2.7"), now);
+        }
+
+        // The mapped form and the native IPv4 are the same customer, so they share the
+        // budget -- but it did not collapse to `::`: a different IPv4 is untouched.
+        assert!(!throttle.allows(at("192.0.2.7"), now));
+        assert!(throttle.allows(at("::ffff:192.0.2.8"), now));
+    }
+
+    #[test]
+    fn addresses_in_one_ipv6_64_share_a_failure_budget() {
+        let v6 = |s: &str| -> IpAddr { s.parse().expect("IPv6 address") };
+        let mut throttle = PairThrottle::default();
+        let now = Instant::now();
+        for n in 0..FAILURES_PER_WINDOW {
+            throttle.fail(v6(&format!("2001:db8:1:2::{:x}", n + 1)), now);
+        }
+
+        assert!(!throttle.allows(v6("2001:db8:1:2:ffff:ffff:ffff:ffff"), now));
+        assert!(throttle.allows(v6("2001:db8:1:3::1"), now));
     }
 
     #[test]

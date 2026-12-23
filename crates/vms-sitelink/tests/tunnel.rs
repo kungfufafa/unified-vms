@@ -374,6 +374,39 @@ fn a_site_whose_pooled_connections_are_all_dead_is_refused_without_hanging() {
 }
 
 #[test]
+fn a_pool_of_silent_connections_is_refused_within_the_pool_wait() {
+    let hub = hub();
+    let site = SiteId::new();
+    let (_session, token) = pair_by_hand(&hub, &hub.pair(site.clone(), TTL));
+    // Waiting out each one's ACK in turn would take longer than REFILL_PATIENCE.
+    let _silent: Vec<TcpStream> = (0..6).map(|_| join(&hub, &token)).collect();
+
+    let started = Instant::now();
+    let refused = dial_site(hub.center_addr(), &owner(), &site);
+
+    assert!(
+        matches!(refused, Err(LinkError::Refused(Refusal::Offline))),
+        "{refused:?}"
+    );
+    assert!(
+        started.elapsed() < REFILL_PATIENCE,
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn re_pairing_a_site_ends_the_previous_agents_session() {
+    let hub = hub();
+    let site = SiteId::new();
+    let (mut first, _) = pair_by_hand(&hub, &hub.pair(site.clone(), TTL));
+
+    let (_second, _) = pair_by_hand(&hub, &hub.pair(site.clone(), TTL));
+
+    assert_closed_by_peer(&mut first);
+}
+
+#[test]
 fn the_pool_refills_after_a_network_blip() {
     let hub = hub();
     let site = SiteId::new();

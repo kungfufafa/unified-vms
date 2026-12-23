@@ -191,10 +191,13 @@ impl Shared {
             session,
             idle: Vec::new(),
         };
-        // A re-pair drops the old pool, but a connection already spliced to a center
-        // is no longer in it and runs until one end closes. Ending live streams on a
-        // re-pair or a dropped agent is left to the later liveness work (keepalive).
-        registry.links.insert(site.clone(), link);
+        // A re-pair drops the old pool and shuts the old session, so its worker ends.
+        // A connection already spliced to a center is in neither and runs until one end
+        // closes. Ending live streams on a re-pair or a dropped agent is left to the
+        // later liveness work (keepalive).
+        if let Some(Link::Online { session: old, .. }) = registry.links.insert(site.clone(), link) {
+            let _ = old.shutdown(Shutdown::Both);
+        }
         Ok((site, token))
     }
 
@@ -292,7 +295,9 @@ pub(crate) fn serve_each<S: Listening>(
                     };
                     if conn.set_nonblocking(false).is_ok() {
                         let shared = Arc::clone(&shared);
-                        thread::spawn(move || {
+                        // A thread the OS cannot create drops the closure, which closes
+                        // the connection and frees its slot. The loop accepts on.
+                        let _ = thread::Builder::new().spawn(move || {
                             let _slot = slot;
                             serve(&shared, conn, peer)
                         });
@@ -362,20 +367,28 @@ fn serve_center(shared: &Shared, mut center: TcpStream, _peer: SocketAddr) -> io
 fn open_site(shared: &Shared, site: &SiteId, mut center: TcpStream) -> io::Result<()> {
     let deadline = Instant::now() + wire::POOL_WAIT;
     while let Some(mut agent) = shared.take(site, deadline) {
-        if acknowledges_go(&mut agent) {
+        if acknowledges_go(&mut agent, deadline) {
             wire::grant(&mut center, "")?;
             return splice(center, agent);
+        }
+        if Instant::now() >= deadline {
+            break;
         }
     }
     wire::refuse(&mut center, Refusal::Offline)
 }
 
-/// Whether the agent behind a pooled connection answers `GO` with `ACK`. A write
-/// alone proves nothing: it lands in the local send buffer even when the agent is
-/// gone. The line read leaves every byte after `ACK` for the splice.
-fn acknowledges_go(agent: &mut TcpStream) -> bool {
-    wire::write_line(agent, wire::GO).is_ok()
-        && wire::read_line_within(agent, wire::ACK_TIMEOUT).is_ok_and(|line| line == wire::ACK)
+/// Whether the agent behind a pooled connection answers `GO` with `ACK` before both
+/// `ACK_TIMEOUT` and `deadline` pass. A write alone proves nothing: it lands in the
+/// local send buffer even when the agent is gone. The line read leaves every byte
+/// after `ACK` for the splice.
+fn acknowledges_go(agent: &mut TcpStream, deadline: Instant) -> bool {
+    let budget = deadline
+        .saturating_duration_since(Instant::now())
+        .min(wire::ACK_TIMEOUT);
+    !budget.is_zero()
+        && wire::write_line(agent, wire::GO).is_ok()
+        && wire::read_line_within(agent, budget).is_ok_and(|line| line == wire::ACK)
 }
 
 #[cfg(test)]

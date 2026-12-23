@@ -201,10 +201,13 @@ pub(crate) fn read_line(stream: &mut impl Read) -> io::Result<String> {
 }
 
 /// Reads one line that must arrive whole within `timeout`, however the peer paces it.
+/// The stream's read timeout is cleared afterwards, even when the read fails.
 pub(crate) fn read_line_within(stream: &mut TcpStream, timeout: Duration) -> io::Result<String> {
     let deadline = Instant::now() + timeout;
-    let line = read_line(&mut Until { stream, deadline })?;
-    stream.set_read_timeout(None)?;
+    let read = read_line(&mut Until { stream, deadline });
+    let restored = stream.set_read_timeout(None);
+    let line = read?;
+    restored?;
     Ok(line)
 }
 
