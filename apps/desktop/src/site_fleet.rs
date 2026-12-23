@@ -5,13 +5,14 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use serde::{Deserialize, Serialize};
 use vms_domain::{ChannelId, SiteId, VmsError, VmsResult};
 use vms_sitelink::{LinkState, OwnerToken, SiteForward, forward_site};
 
 use crate::gateway::{Catalog, Gateway};
 
 /// A shop the center views: the site its agent is paired with at the hub, and its name.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shop {
     pub site: SiteId,
     pub name: String,
@@ -70,6 +71,10 @@ impl Fleet {
         Ok(())
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the add-shop flow removes a link next")
+    )]
     pub fn remove(&self, site: &SiteId) {
         let mut roster = self.write();
         roster.members.retain(|member| &member.shop.site != site);
@@ -194,6 +199,7 @@ mod tests {
 
     use super::{Fleet, Shop};
     use crate::backend::{Backend, WorkspaceCatalog};
+    use crate::site_link_config::{self, SiteLinkConfig};
     use crate::tile::Want;
 
     const ADMIN: &str = "Admin-password1!";
@@ -386,6 +392,49 @@ mod tests {
         assert!(!desktop.can_on_channel(&north.channel, Action::ViewLive));
         north.close();
         south.close();
+    }
+
+    #[test]
+    fn a_saved_link_reopens_a_fleet_that_views_its_shops() {
+        vms_media::init().unwrap();
+        let token = "fleet-saved-owner-token";
+        let hub = Hub::bind(
+            "127.0.0.1:0",
+            "127.0.0.1:0",
+            OwnerToken::parse(token).unwrap(),
+        )
+        .unwrap();
+        let north = ShopLab::open("North", 320, 240);
+        let _north_agent = north.pair(&hub);
+        let south = Shop {
+            site: SiteId::new(),
+            name: "South".into(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemorySecretStore::persistent_for_tests();
+        SiteLinkConfig {
+            hub: hub.center_addr(),
+            shops: vec![north.shop.clone(), south.clone()],
+        }
+        .save(dir.path())
+        .unwrap();
+        site_link_config::save_owner(&store, token).unwrap();
+
+        let plan = site_link_config::load_plan(dir.path(), &store).unwrap();
+        for shop in plan.shops {
+            plan.fleet.join(shop).unwrap();
+        }
+
+        assert_eq!(
+            plan.fleet.shops(),
+            [
+                (north.shop.clone(), LinkState::Online),
+                (south, LinkState::Offline),
+            ]
+        );
+        let desktop = Backend::Fleet(plan.fleet);
+        assert_eq!(device_ids(&desktop.catalog().unwrap()), [&north.device]);
+        north.close();
     }
 
     fn device_ids(catalog: &WorkspaceCatalog) -> Vec<&DeviceId> {

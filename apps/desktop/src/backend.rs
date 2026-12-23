@@ -22,10 +22,6 @@ pub enum Backend {
     Remote(Arc<Gateway>),
     /// Many shops over Site Link, viewed as one catalog by the read-only owner. A channel's
     /// operations go to the shop that serves it, which answers as a single gateway does.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the desktop opens a Fleet next")
-    )]
     Fleet(Arc<Fleet>),
 }
 
@@ -107,6 +103,13 @@ impl Backend {
         match self {
             Self::Local(_) | Self::Fleet(_) => None,
             Self::Remote(gateway) => Some(gateway),
+        }
+    }
+
+    pub fn fleet(&self) -> Option<&Arc<Fleet>> {
+        match self {
+            Self::Local(_) | Self::Remote(_) => None,
+            Self::Fleet(fleet) => Some(fleet),
         }
     }
 

@@ -1,0 +1,161 @@
+//! The shops this desktop views over Site Link, kept across restarts. The hub address and
+//! the shops go to a file in the data folder; the owner token goes to the secret store.
+
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use vms_domain::{CredentialRef, VmsError, VmsResult};
+use vms_security::{DeviceCredential, SecretStore};
+use vms_sitelink::OwnerToken;
+
+use crate::site_fleet::{Fleet, Shop};
+
+pub const FILE: &str = "site_link.json";
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct SiteLinkConfig {
+    pub hub: SocketAddr,
+    pub shops: Vec<Shop>,
+}
+
+fn path(dir: &Path) -> PathBuf {
+    dir.join(FILE)
+}
+
+impl SiteLinkConfig {
+    /// The saved config, or `None` when there is none or it cannot be read.
+    pub fn load(dir: &Path) -> Option<Self> {
+        let bytes = std::fs::read(path(dir)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the add-shop flow saves a link next")
+    )]
+    pub fn save(&self, dir: &Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(self)?;
+        crate::setup_transfer::write_atomically(&path(dir), &bytes)
+    }
+}
+
+fn owner_key() -> CredentialRef {
+    CredentialRef::from_raw(format!("{}site-link-owner", CredentialRef::AUTH_PREFIX))
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the add-shop flow saves a link next")
+)]
+pub fn save_owner(store: &dyn SecretStore, token: &str) -> VmsResult<()> {
+    OwnerToken::parse(token).map_err(|error| VmsError::Validation(error.to_string()))?;
+    store.put(
+        &owner_key(),
+        &DeviceCredential::new("site-link-owner", token),
+    )
+}
+
+fn load_owner(store: &dyn SecretStore) -> Option<OwnerToken> {
+    let credential = store.get(&owner_key()).ok().flatten()?;
+    OwnerToken::parse(credential.password.expose()).ok()
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the add-shop flow removes a link next")
+)]
+pub fn clear_owner(store: &dyn SecretStore) -> VmsResult<()> {
+    store.delete(&owner_key())
+}
+
+/// A fleet for the saved hub, with no shop joined yet, and the shops to join into it.
+pub struct FleetPlan {
+    pub fleet: Arc<Fleet>,
+    pub shops: Vec<Shop>,
+}
+
+/// The saved fleet, or `None` unless both the config and the owner token are saved.
+/// Opens no connection: joining a shop waits on the network.
+pub fn load_plan(dir: &Path, store: &dyn SecretStore) -> Option<FleetPlan> {
+    let config = SiteLinkConfig::load(dir)?;
+    let owner = load_owner(store)?;
+    Some(FleetPlan {
+        fleet: Arc::new(Fleet::new(config.hub, owner)),
+        shops: config.shops,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use vms_domain::SiteId;
+    use vms_security::MemorySecretStore;
+
+    use super::*;
+
+    #[test]
+    fn config_round_trips_and_a_missing_or_corrupt_file_reads_as_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(SiteLinkConfig::load(dir.path()), None);
+
+        let config = SiteLinkConfig {
+            hub: "203.0.113.7:7443".parse().unwrap(),
+            shops: vec![
+                Shop {
+                    site: SiteId::new(),
+                    name: "North".into(),
+                },
+                Shop {
+                    site: SiteId::new(),
+                    name: "South".into(),
+                },
+            ],
+        };
+        config.save(dir.path()).unwrap();
+        assert_eq!(SiteLinkConfig::load(dir.path()), Some(config));
+
+        std::fs::write(dir.path().join(FILE), b"{\"hub\": 12").unwrap();
+        assert_eq!(SiteLinkConfig::load(dir.path()), None);
+    }
+
+    #[test]
+    fn owner_token_is_kept_in_the_secret_store_until_cleared_or_reset() {
+        let store = MemorySecretStore::persistent_for_tests();
+        assert!(load_owner(&store).is_none());
+        assert!(matches!(
+            save_owner(&store, "too-short"),
+            Err(VmsError::Validation(_))
+        ));
+        assert!(load_owner(&store).is_none());
+
+        save_owner(&store, "site-link-owner-token-1").unwrap();
+        assert!(load_owner(&store).is_some());
+        clear_owner(&store).unwrap();
+        assert!(load_owner(&store).is_none());
+
+        save_owner(&store, "site-link-owner-token-1").unwrap();
+        store.clear_app_credentials().unwrap();
+        assert!(load_owner(&store).is_none());
+    }
+
+    #[test]
+    fn no_plan_without_both_the_config_and_the_owner_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemorySecretStore::persistent_for_tests();
+        let config = SiteLinkConfig {
+            hub: "127.0.0.1:9".parse().unwrap(),
+            shops: Vec::new(),
+        };
+
+        assert!(load_plan(dir.path(), &store).is_none());
+        config.save(dir.path()).unwrap();
+        assert!(load_plan(dir.path(), &store).is_none());
+        std::fs::remove_file(dir.path().join(FILE)).unwrap();
+        save_owner(&store, "site-link-owner-token-1").unwrap();
+        assert!(load_plan(dir.path(), &store).is_none());
+        config.save(dir.path()).unwrap();
+        assert!(load_plan(dir.path(), &store).is_some());
+    }
+}

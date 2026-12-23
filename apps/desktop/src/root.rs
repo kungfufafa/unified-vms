@@ -352,6 +352,41 @@ impl Root {
             })
             .detach();
         }
+        if let Some(fleet) = app.fleet().cloned() {
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    let Ok(active) = this.update_in(cx, |root, _, _| {
+                        root.screen == Screen::Main && !root.closing
+                    }) else {
+                        break;
+                    };
+                    if !active {
+                        continue;
+                    }
+                    let fleet = fleet.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            for (shop, _) in fleet.shops() {
+                                fleet.refresh(&shop.site);
+                            }
+                        })
+                        .await;
+                    if this
+                        .update_in(cx, |root, _, cx| {
+                            if root.screen == Screen::Main {
+                                root.reload();
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         // The frame timer: repaints while video changes, reopens tiles whose sub stream
         // wasn't found (stream lookups never start from a render), and marks devices whose
         // saved password video was refused.
@@ -484,7 +519,11 @@ impl Root {
             closing: false,
             app,
         };
-        root.apply_remembered_login(true, window, cx);
+        if let Some(owner) = root.app.fleet().and(root.app.current_user()) {
+            root.show_main(&owner, window, cx);
+        } else {
+            root.apply_remembered_login(true, window, cx);
+        }
         root.start_startup_update_check(cx);
         root
     }

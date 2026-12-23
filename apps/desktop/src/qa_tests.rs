@@ -116,6 +116,25 @@ async fn qa_gateway_fleet_does_not_treat_redacted_credentials_as_missing(cx: &mu
     });
 }
 
+#[gpui::test]
+async fn qa_a_site_link_fleet_opens_on_the_workspace_without_signing_in(cx: &mut TestAppContext) {
+    let (_guard, _data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+
+    let fleet = Arc::new(crate::site_fleet::Fleet::new(
+        "127.0.0.1:9".parse().unwrap(),
+        vms_sitelink::OwnerToken::parse("fleet-start-in-main-ok").unwrap(),
+    ));
+    let (view, vcx) = open_root_window(
+        cx,
+        crate::backend::Backend::Fleet(fleet),
+        size(px(1440.), px(900.)),
+    );
+
+    view.read_with(vcx, |root, _| assert_eq!(root.screen, Screen::Main));
+    assert!(vcx.debug_bounds("login-form-col").is_none());
+}
+
 fn redraw(vcx: &mut VisualTestContext) {
     let _ = vcx.refresh();
     vcx.run_until_parked();
