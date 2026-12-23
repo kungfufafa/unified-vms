@@ -1,4 +1,5 @@
 use crate::code::{Code, Token};
+use crate::proxy::splice;
 use crate::wire::{self, Hello, Refusal};
 use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
@@ -158,7 +159,7 @@ impl Shared {
         };
         // A re-pair drops the old pool, but a connection already spliced to a center
         // is no longer in it and runs until one end closes. Ending live streams on a
-        // re-pair or a dropped agent is left to unit 2, with the video keepalive.
+        // re-pair or a dropped agent is left to the later liveness work (keepalive).
         registry.links.insert(site.clone(), link);
         Ok((site, token))
     }
@@ -283,17 +284,4 @@ fn serve_center(shared: &Shared, mut center: TcpStream) -> io::Result<()> {
 fn acknowledges_go(agent: &mut TcpStream) -> bool {
     wire::write_line(agent, wire::GO).is_ok()
         && wire::read_line_within(agent, wire::ACK_TIMEOUT).is_ok_and(|line| line == wire::ACK)
-}
-
-fn splice(center: TcpStream, agent: TcpStream) -> io::Result<()> {
-    let center_out = center.try_clone()?;
-    let agent_out = agent.try_clone()?;
-    thread::spawn(move || pipe(center, agent_out));
-    pipe(agent, center_out);
-    Ok(())
-}
-
-fn pipe(mut from: TcpStream, mut to: TcpStream) {
-    let _ = io::copy(&mut from, &mut to);
-    let _ = to.shutdown(Shutdown::Write);
 }

@@ -75,8 +75,8 @@ center speaks HTTP over its side; the hub moves bytes and knows nothing of HTTP.
    library. A center-style HTTP client reaches an agent-side handler through the hub
    after a code pairing, all on loopback, proven by `cargo test`. No device, no
    desktop, no cloud. This is the slice: the newest, riskiest part first.
-2. Serve the real gateway API over the tunnel (the agent hands the spliced stream to
-   the gateway's `tiny_http`).
+2. Serve the real gateway API over the tunnel: the agent copies each spliced stream
+   to the gateway's local address (`proxy_to`), so the gateway runs unchanged.
 3. Center "Add site": generate code and QR, show status, point the remote-site origin
    at the hub, cameras auto-appear.
 4. Agent packaging (Windows, macOS, Linux) and the shop installer with the code baked

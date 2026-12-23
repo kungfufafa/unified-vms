@@ -18,10 +18,12 @@ mod agent;
 mod center;
 mod code;
 mod hub;
+mod proxy;
 mod wire;
 
 pub use agent::Agent;
 pub use center::dial_site;
 pub use code::{Code, InvalidCode};
 pub use hub::{Hub, LinkState};
+pub use proxy::proxy_to;
 pub use wire::{LinkError, Refusal};
