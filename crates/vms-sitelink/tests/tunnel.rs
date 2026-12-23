@@ -133,6 +133,52 @@ fn a_code_pairs_only_once() {
 }
 
 #[test]
+fn a_code_whose_ttl_outlasts_the_clock_pairs() {
+    let hub = hub();
+    let site = SiteId::new();
+    let code = hub.pair(site.clone(), Duration::MAX);
+
+    let _agent = Agent::connect(hub.agent_addr(), &code, echo).expect("pairs");
+
+    assert_eq!(hub.link_state(&site), Some(LinkState::Online));
+}
+
+/// Comfortably past the hub's limit on failed pairings from one address in a minute.
+const MANY: usize = 30;
+
+#[test]
+fn an_address_that_keeps_failing_to_pair_is_refused_even_a_good_code() {
+    let hub = hub();
+    let site = SiteId::new();
+    let code = hub.pair(site.clone(), TTL);
+    for _ in 0..MANY {
+        let refused = Agent::connect(hub.agent_addr(), &other_code(&code), echo);
+        assert!(
+            matches!(refused, Err(LinkError::Refused(Refusal::UnknownCode))),
+            "{refused:?}"
+        );
+    }
+
+    let refused = Agent::connect(hub.agent_addr(), &code, echo);
+
+    assert!(
+        matches!(refused, Err(LinkError::Refused(Refusal::UnknownCode))),
+        "{refused:?}"
+    );
+    assert_eq!(hub.link_state(&site), Some(LinkState::Pending));
+}
+
+#[test]
+fn pairing_many_shops_from_one_address_is_never_limited() {
+    let hub = hub();
+    for _ in 0..MANY {
+        let site = SiteId::new();
+        let code = hub.pair(site.clone(), TTL);
+        drop(Agent::connect(hub.agent_addr(), &code, echo).expect("pairs"));
+    }
+}
+
+#[test]
 fn an_unknown_or_unpaired_site_is_offline_without_hanging() {
     let hub = hub();
     let unknown = SiteId::new();

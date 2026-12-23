@@ -1175,7 +1175,7 @@ fn self_password_reset_keeps_only_the_callers_session() {
 }
 
 #[test]
-fn bootstrap_only_accepts_loopback_peers() {
+fn bootstrap_only_accepts_loopback_peers_on_the_direct_listener() {
     use tiny_http::{Header, Method, TestRequest};
 
     let f = Fixture::new();
@@ -1202,6 +1202,12 @@ fn bootstrap_only_accepts_loopback_peers() {
         .err()
         .unwrap();
     assert_eq!(denied.response().status_code().0, 403);
+    assert!(f.app.needs_bootstrap().unwrap());
+    let tunnelled = gateway
+        .route(&mut request("127.0.0.1:2000"), Origin::SiteLink)
+        .err()
+        .unwrap();
+    assert_eq!(tunnelled.response().status_code().0, 404);
     assert!(f.app.needs_bootstrap().unwrap());
     assert_eq!(
         gateway
@@ -1301,6 +1307,11 @@ fn site_link_listener_serves_cameras_read_only_without_a_sign_in() {
     for response in refused {
         assert_eq!(response.status(), 403);
     }
+    let bootstrap = post(
+        "/api/bootstrap",
+        json!({"username":"tunnel","display_name":"Tunnel","password":ACCOUNT}),
+    );
+    assert_eq!(bootstrap.status(), 404);
     let catalog = body(get(&tunnel, "/api/catalog", ""), 200);
     assert_eq!(catalog["devices"].as_array().unwrap().len(), 1);
 

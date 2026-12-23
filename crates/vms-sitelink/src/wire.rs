@@ -3,7 +3,7 @@ use crate::code::{Code, OwnerToken, Token};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use vms_domain::SiteId;
 
 const MAX_LINE: usize = 128;
@@ -200,16 +200,57 @@ pub(crate) fn read_line(stream: &mut impl Read) -> io::Result<String> {
     Err(io::ErrorKind::InvalidData.into())
 }
 
+/// Reads one line that must arrive whole within `timeout`, however the peer paces it.
 pub(crate) fn read_line_within(stream: &mut TcpStream, timeout: Duration) -> io::Result<String> {
-    stream.set_read_timeout(Some(timeout))?;
-    let line = read_line(stream)?;
+    let deadline = Instant::now() + timeout;
+    let line = read_line(&mut Until { stream, deadline })?;
     stream.set_read_timeout(None)?;
     Ok(line)
+}
+
+/// A stream whose every read waits only for what is left until `deadline`, so a peer
+/// that drips one byte at a time cannot stretch a line past it.
+struct Until<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl Read for Until<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn a_line_dripped_inside_each_read_timeout_still_ends_at_the_deadline() {
+        const TIMEOUT: Duration = Duration::from_millis(200);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let mut peer = TcpStream::connect(listener.local_addr().expect("address")).expect("dial");
+        peer.set_nodelay(true).expect("no delay");
+        let (mut conn, _) = listener.accept().expect("accept");
+        thread::spawn(move || {
+            while peer.write_all(b"P").is_ok() {
+                thread::sleep(TIMEOUT / 4);
+            }
+        });
+
+        let started = Instant::now();
+        let read = read_line_within(&mut conn, TIMEOUT);
+
+        assert!(read.is_err(), "{read:?}");
+        assert!(started.elapsed() < TIMEOUT * 2, "{:?}", started.elapsed());
+    }
 
     #[test]
     fn every_refusal_reads_back_from_the_wire() {

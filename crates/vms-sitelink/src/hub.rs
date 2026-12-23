@@ -1,12 +1,13 @@
 use crate::code::{Code, OwnerToken, Token};
 use crate::proxy::splice;
+use crate::throttle::PairThrottle;
 use crate::wire::{self, Hello, Refusal, Request};
 use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
 use std::io;
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use vms_domain::SiteId;
@@ -45,11 +46,13 @@ struct Shared {
 struct Registry {
     pairings: HashMap<Code, Pairing>,
     links: HashMap<SiteId, Link>,
+    throttle: PairThrottle,
 }
 
 struct Pairing {
     site: SiteId,
-    expires_at: Instant,
+    /// `None` for a TTL too long for the clock to count: the code never expires.
+    expires_at: Option<Instant>,
 }
 
 enum Link {
@@ -64,7 +67,7 @@ enum Link {
 
 impl Pairing {
     fn redeem(self, now: Instant) -> Result<SiteId, Refusal> {
-        if now < self.expires_at {
+        if self.expires_at.is_none_or(|expires_at| now < expires_at) {
             Ok(self.site)
         } else {
             Err(Refusal::Expired)
@@ -152,7 +155,7 @@ impl Shared {
             }
         };
         registry.links.entry(site.clone()).or_insert(Link::Pending);
-        let expires_at = Instant::now() + ttl;
+        let expires_at = Instant::now().checked_add(ttl);
         registry
             .pairings
             .insert(code.clone(), Pairing { site, expires_at });
@@ -163,10 +166,25 @@ impl Shared {
         self.registry.lock().links.get(site).map(Link::state)
     }
 
-    fn redeem(&self, code: &Code, session: TcpStream) -> Result<(SiteId, Token), Refusal> {
+    /// A peer past its failed-pairing limit is refused like a wrong code, so the reply
+    /// never tells it that it is being limited, and its code stays unspent.
+    fn redeem(
+        &self,
+        code: &Code,
+        peer: IpAddr,
+        session: TcpStream,
+    ) -> Result<(SiteId, Token), Refusal> {
         let mut registry = self.registry.lock();
-        let pairing = registry.pairings.remove(code).ok_or(Refusal::UnknownCode)?;
-        let site = pairing.redeem(Instant::now())?;
+        let now = Instant::now();
+        if !registry.throttle.allows(peer, now) {
+            return Err(Refusal::UnknownCode);
+        }
+        let redeemed = registry
+            .pairings
+            .remove(code)
+            .ok_or(Refusal::UnknownCode)
+            .and_then(|pairing| pairing.redeem(now));
+        let site = redeemed.inspect_err(|_| registry.throttle.fail(peer, now))?;
         let token = Token::generate();
         let link = Link::Online {
             token: token.clone(),
@@ -240,6 +258,12 @@ impl Shared {
 
 /// State an accept loop shares with every connection it serves.
 pub(crate) trait Listening: Send + Sync + 'static {
+    /// How many connections the listener serves at once. Any more are closed unread. A
+    /// served connection is an agent's session, a stream spliced to a center, or a
+    /// handshake that the read deadline ends within seconds. Parked pool connections
+    /// are not served, so one owner's shops and the streams they watch stay far under it.
+    const MAX_SERVING: usize = 4096;
+
     /// True once the owner is dropped, which ends the accept loop and closes its listener.
     fn is_closed(&self) -> bool;
 }
@@ -251,31 +275,58 @@ impl Listening for Shared {
 }
 
 /// Accepts on the non-blocking `listener` until `shared` is closed, and serves each
-/// connection with `serve` on a thread of its own.
+/// connection with `serve` on a thread of its own, at most `S::MAX_SERVING` at once.
 pub(crate) fn serve_each<S: Listening>(
     listener: TcpListener,
     shared: &Arc<S>,
-    serve: fn(&S, TcpStream) -> io::Result<()>,
+    serve: fn(&S, TcpStream, SocketAddr) -> io::Result<()>,
 ) -> JoinHandle<()> {
     let shared = Arc::clone(shared);
     thread::spawn(move || {
+        let serving = Arc::new(AtomicUsize::new(0));
         while !shared.is_closed() {
             match listener.accept() {
-                Ok((conn, _)) if conn.set_nonblocking(false).is_ok() => {
-                    let shared = Arc::clone(&shared);
-                    thread::spawn(move || serve(&shared, conn));
+                Ok((conn, peer)) => {
+                    let Some(slot) = Slot::claim(&serving, S::MAX_SERVING) else {
+                        continue;
+                    };
+                    if conn.set_nonblocking(false).is_ok() {
+                        let shared = Arc::clone(&shared);
+                        thread::spawn(move || {
+                            let _slot = slot;
+                            serve(&shared, conn, peer)
+                        });
+                    }
                 }
-                Ok(_) => {}
                 Err(_) => thread::sleep(ACCEPT_POLL),
             }
         }
     })
 }
 
-fn serve_agent(shared: &Shared, mut conn: TcpStream) -> io::Result<()> {
+/// One served connection's place under its listener's `MAX_SERVING`, given back when
+/// dropped, even by a worker that panics.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    /// A refused claim still counts until its slot drops at the end of this call.
+    fn claim(serving: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let taken = serving.fetch_add(1, Ordering::AcqRel);
+        let slot = Self(Arc::clone(serving));
+        (taken < max).then_some(slot)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn serve_agent(shared: &Shared, mut conn: TcpStream, peer: SocketAddr) -> io::Result<()> {
     let hello = wire::read_line_within(&mut conn, wire::HANDSHAKE_TIMEOUT)?;
     match Hello::parse(&hello) {
-        Some(Hello::Pair(code)) => match shared.redeem(&code, conn.try_clone()?) {
+        Some(Hello::Pair(code)) => match shared.redeem(&code, peer.ip(), conn.try_clone()?) {
             Ok((site, token)) => {
                 if wire::grant(&mut conn, token.as_str()).is_ok() {
                     let _ = io::copy(&mut conn, &mut io::sink());
@@ -293,7 +344,7 @@ fn serve_agent(shared: &Shared, mut conn: TcpStream) -> io::Result<()> {
     }
 }
 
-fn serve_center(shared: &Shared, mut center: TcpStream) -> io::Result<()> {
+fn serve_center(shared: &Shared, mut center: TcpStream, _peer: SocketAddr) -> io::Result<()> {
     let line = wire::read_line_within(&mut center, wire::HANDSHAKE_TIMEOUT)?;
     match Request::parse(&line, &shared.owner) {
         Ok(Request::Site(site)) => open_site(shared, &site, center),
@@ -325,4 +376,67 @@ fn open_site(shared: &Shared, site: &SiteId, mut center: TcpStream) -> io::Resul
 fn acknowledges_go(agent: &mut TcpStream) -> bool {
     wire::write_line(agent, wire::GO).is_ok()
         && wire::read_line_within(agent, wire::ACK_TIMEOUT).is_ok_and(|line| line == wire::ACK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    const PATIENCE: Duration = Duration::from_secs(5);
+
+    struct Echoes {
+        closed: AtomicBool,
+    }
+
+    impl Listening for Echoes {
+        const MAX_SERVING: usize = 2;
+
+        fn is_closed(&self) -> bool {
+            self.closed.load(Ordering::Relaxed)
+        }
+    }
+
+    fn echo(_: &Echoes, mut conn: TcpStream, _: SocketAddr) -> io::Result<()> {
+        let mut reader = conn.try_clone()?;
+        io::copy(&mut reader, &mut conn).map(drop)
+    }
+
+    fn dial(addr: SocketAddr) -> TcpStream {
+        let conn = TcpStream::connect(addr).expect("dial");
+        conn.set_read_timeout(Some(PATIENCE)).expect("read timeout");
+        conn
+    }
+
+    fn is_served(conn: &mut TcpStream) -> bool {
+        let mut byte = [0];
+        conn.write_all(b"x").is_ok() && conn.read_exact(&mut byte).is_ok()
+    }
+
+    #[test]
+    fn a_connection_past_the_cap_is_closed_while_served_ones_carry_on() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("address");
+        listener.set_nonblocking(true).expect("non-blocking");
+        let shared = Arc::new(Echoes {
+            closed: AtomicBool::new(false),
+        });
+        let accepting = serve_each(listener, &shared, echo);
+        let mut served: Vec<TcpStream> = (0..Echoes::MAX_SERVING).map(|_| dial(addr)).collect();
+        assert!(served.iter_mut().all(is_served));
+
+        assert!(!is_served(&mut dial(addr)));
+        assert!(served.iter_mut().all(is_served));
+
+        drop(served.pop());
+        let deadline = Instant::now() + PATIENCE;
+        while !is_served(&mut dial(addr)) {
+            assert!(
+                Instant::now() < deadline,
+                "the freed place was never reused"
+            );
+        }
+        shared.closed.store(true, Ordering::Relaxed);
+        accepting.join().expect("accept loop");
+    }
 }

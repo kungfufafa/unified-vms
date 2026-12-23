@@ -74,7 +74,7 @@ impl Listening for Route {
     }
 }
 
-fn forward(route: &Route, local: TcpStream) -> io::Result<()> {
+fn forward(route: &Route, local: TcpStream, _peer: SocketAddr) -> io::Result<()> {
     match dial_site(route.center_addr, &route.owner, &route.site) {
         Ok(tunnel) => splice(local, tunnel),
         Err(_) => Ok(()),

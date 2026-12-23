@@ -30,6 +30,7 @@ mod code;
 mod forward;
 mod hub;
 mod proxy;
+mod throttle;
 mod wire;
 
 pub use agent::Agent;
