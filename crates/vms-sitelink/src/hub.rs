@@ -1,27 +1,90 @@
-use crate::Code;
+use crate::code::{Code, Token};
+use crate::wire::{self, Hello, Refusal};
+use parking_lot::{Condvar, Mutex};
+use std::collections::HashMap;
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
-use std::time::Duration;
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 use vms_domain::SiteId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkState {
+    /// A code was issued and no agent has paired yet.
     Pending,
     Online,
+    /// The paired agent went away. A fresh pairing brings the site back.
     Offline,
 }
 
+/// A reverse TCP proxy keyed by site. Agents dial `agent_addr` and pair with a code.
+/// The center dials `center_addr`, names a site, and gets a raw byte stream to that
+/// site's agent.
 pub struct Hub {
     agent_addr: SocketAddr,
     center_addr: SocketAddr,
+    shared: Arc<Shared>,
+}
+
+#[derive(Default)]
+struct Shared {
+    registry: Mutex<Registry>,
+    pooled: Condvar,
+}
+
+#[derive(Default)]
+struct Registry {
+    pairings: HashMap<Code, Pairing>,
+    links: HashMap<SiteId, Link>,
+}
+
+struct Pairing {
+    site: SiteId,
+    expires_at: Instant,
+}
+
+enum Link {
+    Pending,
+    Online { token: Token, idle: Vec<TcpStream> },
+    Offline,
+}
+
+impl Pairing {
+    fn redeem(self, now: Instant) -> Result<SiteId, Refusal> {
+        if now < self.expires_at {
+            Ok(self.site)
+        } else {
+            Err(Refusal::Expired)
+        }
+    }
+}
+
+impl Link {
+    fn state(&self) -> LinkState {
+        match self {
+            Self::Pending => LinkState::Pending,
+            Self::Online { .. } => LinkState::Online,
+            Self::Offline => LinkState::Offline,
+        }
+    }
 }
 
 impl Hub {
     pub fn bind(
-        _agent_addr: impl ToSocketAddrs,
-        _center_addr: impl ToSocketAddrs,
+        agent_addr: impl ToSocketAddrs,
+        center_addr: impl ToSocketAddrs,
     ) -> io::Result<Self> {
-        unimplemented!()
+        let agents = TcpListener::bind(agent_addr)?;
+        let centers = TcpListener::bind(center_addr)?;
+        let hub = Self {
+            agent_addr: agents.local_addr()?,
+            center_addr: centers.local_addr()?,
+            shared: Arc::default(),
+        };
+        serve_each(agents, &hub.shared, serve_agent);
+        serve_each(centers, &hub.shared, serve_center);
+        Ok(hub)
     }
 
     pub fn agent_addr(&self) -> SocketAddr {
@@ -32,11 +95,142 @@ impl Hub {
         self.center_addr
     }
 
-    pub fn pair(&self, _site: SiteId, _ttl: Duration) -> Code {
-        unimplemented!()
+    /// Issues a one-time code that pairs the next agent presenting it with `site`.
+    pub fn pair(&self, site: SiteId, ttl: Duration) -> Code {
+        let mut registry = self.shared.registry.lock();
+        let code = loop {
+            let code = Code::generate();
+            if !registry.pairings.contains_key(&code) {
+                break code;
+            }
+        };
+        registry.links.entry(site.clone()).or_insert(Link::Pending);
+        let expires_at = Instant::now() + ttl;
+        registry
+            .pairings
+            .insert(code.clone(), Pairing { site, expires_at });
+        code
     }
 
-    pub fn link_state(&self, _site: &SiteId) -> Option<LinkState> {
-        unimplemented!()
+    /// `None` for a site the hub never issued a code for.
+    pub fn link_state(&self, site: &SiteId) -> Option<LinkState> {
+        self.shared.registry.lock().links.get(site).map(Link::state)
     }
+}
+
+impl Shared {
+    fn redeem(&self, code: &Code) -> Result<(SiteId, Token), Refusal> {
+        let mut registry = self.registry.lock();
+        let pairing = registry.pairings.remove(code).ok_or(Refusal::UnknownCode)?;
+        let site = pairing.redeem(Instant::now())?;
+        let token = Token::generate();
+        let link = Link::Online {
+            token: token.clone(),
+            idle: Vec::new(),
+        };
+        registry.links.insert(site.clone(), link);
+        Ok((site, token))
+    }
+
+    fn join(&self, token: &Token, conn: TcpStream) -> Result<(), TcpStream> {
+        let mut registry = self.registry.lock();
+        let pool = registry.links.values_mut().find_map(|link| match link {
+            Link::Online { token: live, idle } if live == token => Some(idle),
+            _ => None,
+        });
+        let Some(idle) = pool else {
+            return Err(conn);
+        };
+        idle.push(conn);
+        self.pooled.notify_all();
+        Ok(())
+    }
+
+    fn take(&self, site: &SiteId) -> Option<TcpStream> {
+        let deadline = Instant::now() + wire::POOL_WAIT;
+        let mut registry = self.registry.lock();
+        loop {
+            let Some(Link::Online { idle, .. }) = registry.links.get_mut(site) else {
+                return None;
+            };
+            if let Some(conn) = idle.pop() {
+                return Some(conn);
+            }
+            if self.pooled.wait_until(&mut registry, deadline).timed_out() {
+                return None;
+            }
+        }
+    }
+
+    fn end(&self, site: &SiteId, token: &Token) {
+        let mut registry = self.registry.lock();
+        if let Some(link) = registry.links.get_mut(site)
+            && matches!(link, Link::Online { token: live, .. } if live == token)
+        {
+            *link = Link::Offline;
+            self.pooled.notify_all();
+        }
+    }
+}
+
+fn serve_each(
+    listener: TcpListener,
+    shared: &Arc<Shared>,
+    serve: fn(&Shared, TcpStream) -> io::Result<()>,
+) {
+    let shared = Arc::clone(shared);
+    thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || serve(&shared, conn));
+        }
+    });
+}
+
+fn serve_agent(shared: &Shared, mut conn: TcpStream) -> io::Result<()> {
+    let hello = wire::read_line_within(&mut conn, wire::HANDSHAKE_TIMEOUT)?;
+    match Hello::parse(&hello) {
+        Some(Hello::Pair(code)) => match shared.redeem(&code) {
+            Ok((site, token)) => {
+                if wire::grant(&mut conn, token.as_str()).is_ok() {
+                    let _ = io::copy(&mut conn, &mut io::sink());
+                }
+                shared.end(&site, &token);
+                Ok(())
+            }
+            Err(refusal) => wire::refuse(&mut conn, refusal),
+        },
+        Some(Hello::Join(token)) => match shared.join(&token, conn) {
+            Ok(()) => Ok(()),
+            Err(mut conn) => wire::refuse(&mut conn, Refusal::Offline),
+        },
+        None => wire::refuse(&mut conn, Refusal::BadRequest),
+    }
+}
+
+fn serve_center(shared: &Shared, mut center: TcpStream) -> io::Result<()> {
+    let request = wire::read_line_within(&mut center, wire::HANDSHAKE_TIMEOUT)?;
+    let Some(site) = wire::parse_site_request(&request) else {
+        return wire::refuse(&mut center, Refusal::BadRequest);
+    };
+    while let Some(mut agent) = shared.take(&site) {
+        if wire::write_line(&mut agent, wire::GO).is_ok() {
+            wire::grant(&mut center, "")?;
+            return splice(center, agent);
+        }
+    }
+    wire::refuse(&mut center, Refusal::Offline)
+}
+
+fn splice(center: TcpStream, agent: TcpStream) -> io::Result<()> {
+    let center_out = center.try_clone()?;
+    let agent_out = agent.try_clone()?;
+    thread::spawn(move || pipe(center, agent_out));
+    pipe(agent, center_out);
+    Ok(())
+}
+
+fn pipe(mut from: TcpStream, mut to: TcpStream) {
+    let _ = io::copy(&mut from, &mut to);
+    let _ = to.shutdown(Shutdown::Write);
 }
