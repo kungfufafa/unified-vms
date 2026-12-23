@@ -1,5 +1,6 @@
-//! The shops this desktop views over Site Link, kept across restarts. The hub address and
-//! the shops go to a file in the data folder; the owner token goes to the secret store.
+//! The shops this desktop views over Site Link, kept across restarts. The hub address, its
+//! certificate's fingerprint and the shops go to a file in the data folder; the owner token
+//! goes to the secret store.
 
 use std::io;
 use std::net::SocketAddr;
@@ -9,7 +10,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use vms_domain::{CredentialRef, VmsError, VmsResult};
 use vms_security::{DeviceCredential, SecretStore};
-use vms_sitelink::OwnerToken;
+use vms_sitelink::{CertPin, OwnerToken};
 
 use crate::site_fleet::{Fleet, Shop};
 
@@ -18,6 +19,10 @@ pub const FILE: &str = "site_link.json";
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct SiteLinkConfig {
     pub hub: SocketAddr,
+    /// The hub certificate's fingerprint in lowercase hex. A file saved before the console
+    /// pinned its hub has none.
+    #[serde(default)]
+    pub fingerprint: Option<String>,
     pub shops: Vec<Shop>,
 }
 
@@ -48,6 +53,7 @@ pub fn add_shop(fleet: &Fleet, shop: Shop, dir: &Path) -> VmsResult<()> {
     fleet.join(shop.clone())?;
     SiteLinkConfig {
         hub: fleet.hub(),
+        fingerprint: fleet.fingerprint().map(str::to_owned),
         shops,
     }
     .save(dir)
@@ -78,21 +84,44 @@ pub fn clear_owner(store: &dyn SecretStore) -> VmsResult<()> {
     store.delete(&owner_key())
 }
 
-/// Saves `hub`, keeping the saved shops, and `owner` when given, so the next launch opens
-/// the console. The token is saved first: one that does not parse saves nothing.
+/// The pin a console on `hub` connects with. A hub off this computer needs its certificate's
+/// `fingerprint`, or the owner token would cross the network in the clear. A hub on this
+/// computer may go without one.
+pub fn hub_pin(hub: SocketAddr, fingerprint: Option<&str>) -> VmsResult<Option<CertPin>> {
+    let pin = fingerprint
+        .map(CertPin::parse)
+        .transpose()
+        .map_err(|error| VmsError::Validation(error.to_string()))?;
+    if pin.is_none() && !hub.ip().is_loopback() {
+        return Err(VmsError::Validation(
+            "A remote hub needs its fingerprint, shown when the hub starts. Without it the owner token would travel in the clear.".into(),
+        ));
+    }
+    Ok(pin)
+}
+
+/// Saves `hub` and its `fingerprint`, keeping the saved shops, and `owner` when given, so
+/// the next launch opens the console. Nothing is saved unless [`hub_pin`] accepts the hub
+/// and the token parses.
 pub fn save_console(
     dir: &Path,
     store: &dyn SecretStore,
     hub: SocketAddr,
+    fingerprint: Option<&str>,
     owner: Option<&str>,
 ) -> VmsResult<()> {
+    let pin = hub_pin(hub, fingerprint)?;
     if let Some(token) = owner {
         save_owner(store, token)?;
     }
     let shops = SiteLinkConfig::load(dir).map_or_else(Vec::new, |saved| saved.shops);
-    SiteLinkConfig { hub, shops }
-        .save(dir)
-        .map_err(|error| VmsError::Storage(format!("Could not save the hub: {error}")))
+    SiteLinkConfig {
+        hub,
+        fingerprint: pin.as_ref().map(|pin| pin.as_str().to_owned()),
+        shops,
+    }
+    .save(dir)
+    .map_err(|error| VmsError::Storage(format!("Could not save the hub: {error}")))
 }
 
 /// Forgets the hub, the shops and the owner token, so the next launch opens this
@@ -112,13 +141,15 @@ pub struct FleetPlan {
     pub shops: Vec<Shop>,
 }
 
-/// The saved fleet, or `None` unless both the config and the owner token are saved.
-/// Opens no connection: joining a shop waits on the network.
+/// The saved fleet, or `None` unless both the config and the owner token are saved and
+/// [`hub_pin`] accepts the saved hub. Opens no connection: joining a shop waits on the
+/// network.
 pub fn load_plan(dir: &Path, store: &dyn SecretStore) -> Option<FleetPlan> {
     let config = SiteLinkConfig::load(dir)?;
+    let pin = hub_pin(config.hub, config.fingerprint.as_deref()).ok()?;
     let owner = load_owner(store)?;
     Some(FleetPlan {
-        fleet: Arc::new(Fleet::new(config.hub, owner)),
+        fleet: Arc::new(Fleet::new(config.hub, owner, pin)),
         shops: config.shops,
     })
 }
@@ -130,29 +161,113 @@ mod tests {
 
     use super::*;
 
+    const REMOTE: &str = "203.0.113.7:7443";
+    const PIN: &str = "3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e";
+    /// `PIN` as `openssl x509 -fingerprint -sha256` prints it.
+    const PIN_AS_OPENSSL_PRINTS_IT: &str = "3F:1C:9A:0E:3F:1C:9A:0E:3F:1C:9A:0E:3F:1C:9A:0E:3F:1C:9A:0E:3F:1C:9A:0E:3F:1C:9A:0E:3F:1C:9A:0E";
+    const TOKEN: &str = "site-link-owner-token-1";
+
     #[test]
     fn config_round_trips_and_a_missing_or_corrupt_file_reads_as_none() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(SiteLinkConfig::load(dir.path()), None);
 
-        let config = SiteLinkConfig {
-            hub: "203.0.113.7:7443".parse().unwrap(),
-            shops: vec![
-                Shop {
-                    site: SiteId::new(),
-                    name: "North".into(),
-                },
-                Shop {
-                    site: SiteId::new(),
-                    name: "South".into(),
-                },
-            ],
-        };
-        config.save(dir.path()).unwrap();
-        assert_eq!(SiteLinkConfig::load(dir.path()), Some(config));
+        for fingerprint in [Some(PIN.to_owned()), None] {
+            let config = SiteLinkConfig {
+                hub: REMOTE.parse().unwrap(),
+                fingerprint,
+                shops: vec![
+                    Shop {
+                        site: SiteId::new(),
+                        name: "North".into(),
+                    },
+                    Shop {
+                        site: SiteId::new(),
+                        name: "South".into(),
+                    },
+                ],
+            };
+            config.save(dir.path()).unwrap();
+            assert_eq!(SiteLinkConfig::load(dir.path()), Some(config));
+        }
 
         std::fs::write(dir.path().join(FILE), b"{\"hub\": 12").unwrap();
         assert_eq!(SiteLinkConfig::load(dir.path()), None);
+    }
+
+    #[test]
+    fn a_config_saved_before_the_hub_was_pinned_loads_without_a_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(FILE),
+            format!("{{\"hub\": \"{REMOTE}\", \"shops\": []}}"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            SiteLinkConfig::load(dir.path()),
+            Some(SiteLinkConfig {
+                hub: REMOTE.parse().unwrap(),
+                fingerprint: None,
+                shops: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_remote_hub_saves_only_with_a_fingerprint_and_keeps_it_canonical() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemorySecretStore::persistent_for_tests();
+        let remote = REMOTE.parse().unwrap();
+
+        for fingerprint in [None, Some("not-a-fingerprint"), Some(&PIN[1..])] {
+            assert!(
+                matches!(
+                    save_console(dir.path(), &store, remote, fingerprint, Some(TOKEN)),
+                    Err(VmsError::Validation(_))
+                ),
+                "{fingerprint:?}"
+            );
+            assert_eq!(SiteLinkConfig::load(dir.path()), None, "{fingerprint:?}");
+            assert!(load_owner(&store).is_none(), "{fingerprint:?}");
+        }
+
+        let local = "127.0.0.1:7701".parse().unwrap();
+        save_console(dir.path(), &store, local, None, Some(TOKEN)).unwrap();
+        let saved = SiteLinkConfig::load(dir.path()).unwrap();
+        assert_eq!((saved.hub, saved.fingerprint), (local, None));
+
+        save_console(
+            dir.path(),
+            &store,
+            remote,
+            Some(PIN_AS_OPENSSL_PRINTS_IT),
+            None,
+        )
+        .unwrap();
+        let saved = SiteLinkConfig::load(dir.path()).unwrap();
+        assert_eq!((saved.hub, saved.fingerprint), (remote, Some(PIN.into())));
+    }
+
+    #[test]
+    fn a_saved_remote_hub_opens_pinned_and_never_without_its_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemorySecretStore::persistent_for_tests();
+        save_owner(&store, TOKEN).unwrap();
+        let saved = |fingerprint: Option<&str>| SiteLinkConfig {
+            hub: REMOTE.parse().unwrap(),
+            fingerprint: fingerprint.map(str::to_owned),
+            shops: Vec::new(),
+        };
+
+        saved(Some(PIN)).save(dir.path()).unwrap();
+        let plan = load_plan(dir.path(), &store).expect("a pinned hub opens");
+        assert_eq!(plan.fleet.fingerprint(), Some(PIN));
+
+        for fingerprint in [None, Some("not-a-fingerprint")] {
+            saved(fingerprint).save(dir.path()).unwrap();
+            assert!(load_plan(dir.path(), &store).is_none(), "{fingerprint:?}");
+        }
     }
 
     #[test]
@@ -181,6 +296,7 @@ mod tests {
         let store = MemorySecretStore::persistent_for_tests();
         let config = SiteLinkConfig {
             hub: "127.0.0.1:9".parse().unwrap(),
+            fingerprint: None,
             shops: Vec::new(),
         };
 
@@ -188,7 +304,7 @@ mod tests {
         config.save(dir.path()).unwrap();
         assert!(load_plan(dir.path(), &store).is_none());
         std::fs::remove_file(dir.path().join(FILE)).unwrap();
-        save_owner(&store, "site-link-owner-token-1").unwrap();
+        save_owner(&store, TOKEN).unwrap();
         assert!(load_plan(dir.path(), &store).is_none());
         config.save(dir.path()).unwrap();
         assert!(load_plan(dir.path(), &store).is_some());

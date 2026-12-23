@@ -9,10 +9,6 @@ and the center trust it by its fingerprint, so an attacker on the network path c
 the owner token, the pairing codes, or the video. The hub ends TLS on each listener and
 copies the bytes between them, so the hub itself sees them. It is the owner's own server.
 
-> **Warning: the desktop app cannot reach this hub yet.** The desktop app does not pin the
-> hub's fingerprint yet, so its Shop console cannot connect to a TLS hub. Keep every listener
-> on `127.0.0.1` until it does. The demo scripts and the tests talk TLS to the hub.
-
 ## Build
 
 Build both Site Link binaries. They need no GStreamer.
@@ -51,7 +47,9 @@ fingerprint=3f1c…9a0e
 ```
 
 The fingerprint is the SHA-256 of the hub certificate, in hex. Give it to each agent with
-`--hub-fingerprint`. It is not a secret.
+`--hub-fingerprint`, and enter it as **Hub fingerprint** in the desktop app's **Shop console**.
+It is not a secret. The Shop console refuses a hub that is not on loopback without its
+fingerprint, so the owner token never crosses the network in the clear.
 
 On its first start, the hub makes a self-signed certificate and saves it as `hub-cert.pem` and
 `hub-key.pem` in its data folder. Later starts reuse them, so the fingerprint stays the same.
@@ -88,9 +86,8 @@ requires a sign-in.
 A pairing code is 8 characters. It pairs one agent with one site, once, before it expires.
 Get a code in one of two ways:
 
-- In the desktop app, save the hub's center address and the owner token in **Shop console**.
-  Then open **Add shop** and select **Get code**. This needs a desktop app that pins the hub,
-  which is a later unit. See the warning at the top of this guide.
+- In the desktop app, save the hub's center address, its fingerprint and the owner token in
+  **Shop console**. Then open **Add shop** and select **Get code**.
 - Run a demo script from [Try it on one machine](#try-it-on-one-machine). The script asks the
   hub's center listener for a code.
 
@@ -135,7 +132,6 @@ mode.
   session. The used code does not work again. Get a new code and restart the agent with it.
 - **The hub keeps sites and codes in memory only.** A hub restart forgets every site and every
   unused code. Each shop then needs a new code.
-- **The desktop app does not pin the hub yet.** See the warning at the top of this guide.
 
 ## Try it on one machine
 

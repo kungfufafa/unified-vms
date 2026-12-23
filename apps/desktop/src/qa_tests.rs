@@ -126,6 +126,7 @@ async fn qa_a_site_link_fleet_opens_on_the_workspace_without_signing_in(cx: &mut
     let fleet = Arc::new(crate::site_fleet::Fleet::new(
         "127.0.0.1:9".parse().unwrap(),
         vms_sitelink::OwnerToken::parse("fleet-start-in-main-ok").unwrap(),
+        None,
     ));
     let (view, vcx) = open_root_window(
         cx,
@@ -170,7 +171,11 @@ async fn qa_a_fleet_adds_the_shop_that_pairs_with_the_code_it_shows(cx: &mut Tes
     let owner = vms_sitelink::OwnerToken::parse("fleet-add-shop-owner").unwrap();
     let hub = vms_sitelink::Hub::bind("127.0.0.1:0", "127.0.0.1:0", owner.clone()).unwrap();
     let north = crate::site_fleet::tests::ShopLab::open("North", 320, 240);
-    let fleet = Arc::new(crate::site_fleet::Fleet::new(hub.center_addr(), owner));
+    let fleet = Arc::new(crate::site_fleet::Fleet::new(
+        hub.center_addr(),
+        owner,
+        None,
+    ));
     let win_size = size(px(1440.), px(900.));
     let (view, vcx) = open_root_window(cx, crate::backend::Backend::Fleet(fleet.clone()), win_size);
     assert!(vcx.debug_bounds("shop-0").is_none());
@@ -233,6 +238,7 @@ async fn qa_an_empty_fleet_asks_for_its_first_shop(cx: &mut TestAppContext) {
     let fleet = Arc::new(crate::site_fleet::Fleet::new(
         "127.0.0.1:9".parse().unwrap(),
         vms_sitelink::OwnerToken::parse("fleet-first-shop-owner").unwrap(),
+        None,
     ));
     let win_size = size(px(1440.), px(900.));
     let (view, vcx) = open_root_window(cx, crate::backend::Backend::Fleet(fleet.clone()), win_size);
@@ -257,13 +263,24 @@ async fn qa_an_empty_fleet_asks_for_its_first_shop(cx: &mut TestAppContext) {
     assert!(vcx.debug_bounds("no-cameras-assigned").is_some());
 }
 
-/// Types `hub` and `token` into the open shop console settings and presses Enter.
-fn enter_site_link(view: &Entity<Root>, vcx: &mut VisualTestContext, hub: &str, token: &str) {
+const HUB_PIN: &str = "3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e";
+
+/// Types `hub`, `fingerprint` and `token` into the open shop console settings and presses
+/// Enter.
+fn enter_site_link(
+    view: &Entity<Root>,
+    vcx: &mut VisualTestContext,
+    hub: &str,
+    fingerprint: &str,
+    token: &str,
+) {
     with_root(view, vcx, |root, _, cx| {
         let Some(Dialog::SiteLink(d)) = &root.dialog else {
             panic!("the shop console settings are not open");
         };
         d.hub.update(cx, |t, cx| t.set_text(hub.to_string(), cx));
+        d.fingerprint
+            .update(cx, |t, cx| t.set_text(fingerprint.to_string(), cx));
         d.token
             .update(cx, |t, cx| t.set_text(token.to_string(), cx));
     });
@@ -301,10 +318,12 @@ async fn qa_a_fresh_install_saves_the_shop_console_for_its_next_launch(cx: &mut 
     let open = assert_bounds_within(vcx, "first-run-console", win_size, 12.);
     vcx.simulate_click(open.center(), Modifiers::none());
     redraw(vcx);
-    enter_site_link(&view, vcx, hub, "site-link-owner-token-1");
+    let typed_pin = format!(" {} ", HUB_PIN.to_uppercase());
+    enter_site_link(&view, vcx, hub, &typed_pin, "site-link-owner-token-1");
 
     let plan = load_plan(&data_dir, secrets.as_ref()).expect("the next launch opens the console");
     assert_eq!(plan.fleet.hub(), hub.parse().unwrap());
+    assert_eq!(plan.fleet.fingerprint(), Some(HUB_PIN));
     assert!(plan.shops.is_empty());
     assert!(vcx.debug_bounds("site-link-reopen").is_some());
     view.read_with(vcx, |root, _| assert!(root.app.fleet().is_none()));
@@ -316,6 +335,7 @@ async fn qa_a_fresh_install_saves_the_shop_console_for_its_next_launch(cx: &mut 
     view.read_with(vcx, |root, cx| match &root.dialog {
         Some(Dialog::SiteLink(d)) => {
             assert_eq!(d.hub.read(cx).text(), hub);
+            assert_eq!(d.fingerprint.read(cx).text(), HUB_PIN);
             assert!(d.token.read(cx).text().is_empty());
             assert!(d.token_saved);
         }
@@ -333,7 +353,9 @@ async fn qa_a_fresh_install_saves_the_shop_console_for_its_next_launch(cx: &mut 
 }
 
 #[gpui::test]
-async fn qa_a_shop_console_with_a_bad_hub_or_token_saves_nothing(cx: &mut TestAppContext) {
+async fn qa_a_shop_console_with_a_bad_hub_fingerprint_or_token_saves_nothing(
+    cx: &mut TestAppContext,
+) {
     use crate::site_link_config::{SiteLinkConfig, load_owner};
     use crate::site_link_setup::Stage;
 
@@ -343,17 +365,34 @@ async fn qa_a_shop_console_with_a_bad_hub_or_token_saves_nothing(cx: &mut TestAp
         root.open_site_link(window, cx)
     });
 
-    for (hub, token, bad_hub) in [
-        ("not-an-address", "site-link-owner-token-1", true),
-        ("203.0.113.7:7443", "too-short", false),
-        ("203.0.113.7:7443", "", false),
+    let token = "site-link-owner-token-1";
+    for (hub, fingerprint, token, bad) in [
+        ("not-an-address", HUB_PIN, token, "hub"),
+        ("203.0.113.7:7443", "", token, "fingerprint"),
+        (
+            "203.0.113.7:7443",
+            "not-a-fingerprint",
+            token,
+            "fingerprint",
+        ),
+        ("127.0.0.1:7701", "not-a-fingerprint", token, "fingerprint"),
+        ("203.0.113.7:7443", HUB_PIN, "too-short", "token"),
+        ("203.0.113.7:7443", HUB_PIN, "", "token"),
     ] {
-        enter_site_link(&view, vcx, hub, token);
+        enter_site_link(&view, vcx, hub, fingerprint, token);
         view.read_with(vcx, |root, _| match &root.dialog {
             Some(Dialog::SiteLink(d)) => {
-                assert!(matches!(d.stage, Stage::Editing), "{hub} {token}");
-                assert_eq!(d.hub_error.is_some(), bad_hub, "{hub} {token}");
-                assert_eq!(d.token_error.is_some(), !bad_hub, "{hub} {token}");
+                let case = format!("{hub} {fingerprint:?} {token:?}");
+                assert!(matches!(d.stage, Stage::Editing), "{case}");
+                let shown: Vec<_> = [
+                    ("hub", &d.hub_error),
+                    ("fingerprint", &d.fingerprint_error),
+                    ("token", &d.token_error),
+                ]
+                .into_iter()
+                .filter_map(|(field, error)| error.is_some().then_some(field))
+                .collect();
+                assert_eq!(shown, [bad], "{case}");
             }
             _ => panic!("the shop console settings closed"),
         });

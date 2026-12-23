@@ -9,7 +9,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use vms_domain::{ChannelId, SiteId, VmsError, VmsResult};
 use vms_sitelink::{
-    Code, LinkError, LinkState, OwnerToken, SiteForward, forward_site, request_code, site_status,
+    CertPin, Code, LinkError, LinkState, OwnerToken, SiteForward, forward_site, request_code,
+    site_status,
 };
 
 use crate::gateway::{Catalog, Gateway};
@@ -25,6 +26,8 @@ pub struct Shop {
 /// shop can be joined or refreshed on its own thread while the others are viewed.
 pub struct Fleet {
     hub: SocketAddr,
+    /// `None` only for a plaintext hub, which a saved console allows only on loopback.
+    pin: Option<CertPin>,
     owner: OwnerToken,
     roster: RwLock<Roster>,
 }
@@ -47,9 +50,12 @@ struct Member {
 
 impl Fleet {
     /// Every shop is reached through the hub's center listener at `hub`, presenting `owner`.
-    pub fn new(hub: SocketAddr, owner: OwnerToken) -> Self {
+    /// With `pin`, each connection to the hub is TLS that trusts only the certificate the pin
+    /// names, and the owner token is sent only after the handshake.
+    pub fn new(hub: SocketAddr, owner: OwnerToken, pin: Option<CertPin>) -> Self {
         Self {
             hub,
+            pin,
             owner,
             roster: RwLock::default(),
         }
@@ -58,8 +64,13 @@ impl Fleet {
     /// Adds `shop`, replacing any member for its site, and views it. A shop that does not
     /// answer joins offline. Fails only when no loopback port can be opened for it.
     pub fn join(&self, shop: Shop) -> VmsResult<()> {
-        let forward = forward_site(self.hub, None, self.owner.clone(), shop.site.clone())
-            .map_err(|error| VmsError::Network(format!("Could not open a local port: {error}")))?;
+        let forward = forward_site(
+            self.hub,
+            self.pin.clone(),
+            self.owner.clone(),
+            shop.site.clone(),
+        )
+        .map_err(|error| VmsError::Network(format!("Could not open a local port: {error}")))?;
         let gateway = view(forward.local_addr());
         let mut roster = self.write();
         roster
@@ -79,17 +90,22 @@ impl Fleet {
         self.hub
     }
 
+    /// The fingerprint of the hub certificate this fleet pins, saved with the shops.
+    pub fn fingerprint(&self) -> Option<&str> {
+        self.pin.as_ref().map(CertPin::as_str)
+    }
+
     /// A new site and a one-time code that pairs the next shop presenting it within `ttl`.
     pub fn mint(&self, ttl: Duration) -> VmsResult<(SiteId, Code)> {
         let site = SiteId::new();
-        let code =
-            request_code(self.hub, None, &self.owner, &site, ttl).map_err(unreachable_hub)?;
+        let code = request_code(self.hub, self.pin.as_ref(), &self.owner, &site, ttl)
+            .map_err(unreachable_hub)?;
         Ok((site, code))
     }
 
     /// Whether `site`'s shop is paired with the hub right now.
     pub fn status(&self, site: &SiteId) -> VmsResult<LinkState> {
-        site_status(self.hub, None, &self.owner, site).map_err(unreachable_hub)
+        site_status(self.hub, self.pin.as_ref(), &self.owner, site).map_err(unreachable_hub)
     }
 
     pub fn remove(&self, site: &SiteId) {
@@ -215,7 +231,9 @@ pub(crate) mod tests {
     use vms_security::MemorySecretStore;
     use vms_simulator::isapi::{IsapiConfig, IsapiServer};
     use vms_simulator::{SimConfig, SimServer};
-    use vms_sitelink::{Agent, Code, Hub, LinkState, OwnerToken, proxy_to};
+    use vms_sitelink::{
+        Agent, Code, Hub, HubIdentity, IdentityPem, LinkState, OwnerToken, proxy_to,
+    };
     use vms_storage::Database;
 
     use super::{Fleet, Shop};
@@ -340,7 +358,7 @@ pub(crate) mod tests {
         let north = ShopLab::open("North", 320, 240);
         let south = ShopLab::open("South", 480, 360);
         let _south_agent = south.pair(&hub);
-        let fleet = Arc::new(Fleet::new(hub.center_addr(), owner));
+        let fleet = Arc::new(Fleet::new(hub.center_addr(), owner, None));
         let desktop = Backend::Fleet(fleet.clone());
 
         fleet.join(north.shop.clone()).unwrap();
@@ -442,6 +460,7 @@ pub(crate) mod tests {
         let store = MemorySecretStore::persistent_for_tests();
         SiteLinkConfig {
             hub: hub.center_addr(),
+            fingerprint: None,
             shops: vec![north.shop.clone(), south.clone()],
         }
         .save(dir.path())
@@ -471,7 +490,7 @@ pub(crate) mod tests {
         let owner = OwnerToken::parse("fleet-mint-owner-token").unwrap();
         let hub = Hub::bind("127.0.0.1:0", "127.0.0.1:0", owner.clone()).unwrap();
         let north = ShopLab::open("North", 320, 240);
-        let fleet = Arc::new(Fleet::new(hub.center_addr(), owner));
+        let fleet = Arc::new(Fleet::new(hub.center_addr(), owner, None));
         let desktop = Backend::Fleet(fleet.clone());
         let dir = tempfile::tempdir().unwrap();
         let joining = Shop {
@@ -480,6 +499,7 @@ pub(crate) mod tests {
         };
         SiteLinkConfig {
             hub: hub.center_addr(),
+            fingerprint: None,
             shops: vec![joining.clone()],
         }
         .save(dir.path())
@@ -488,11 +508,7 @@ pub(crate) mod tests {
         let (site, code) = fleet.mint(Duration::from_secs(600)).unwrap();
         assert_eq!(fleet.status(&site).unwrap(), LinkState::Pending);
         let _agent = north.pair_with_code(&hub, &code);
-        let deadline = Instant::now() + Duration::from_secs(16);
-        while fleet.status(&site).unwrap() != LinkState::Online {
-            assert!(Instant::now() < deadline, "the shop never paired");
-            thread::sleep(Duration::from_millis(40));
-        }
+        wait_until_online(&fleet, &site);
         let added = Shop {
             site,
             name: "North".into(),
@@ -506,10 +522,56 @@ pub(crate) mod tests {
             SiteLinkConfig::load(dir.path()),
             Some(SiteLinkConfig {
                 hub: hub.center_addr(),
+                fingerprint: None,
                 shops: vec![joining, added],
             })
         );
         north.close();
+    }
+
+    #[test]
+    fn a_fleet_pinned_to_a_tls_hub_pairs_views_and_saves_a_shop() {
+        vms_media::init().unwrap();
+        let owner = OwnerToken::parse("fleet-tls-owner-token").unwrap();
+        let identity = HubIdentity::from_pem(&IdentityPem::generate().unwrap()).unwrap();
+        let pin = identity.fingerprint();
+        let hub = Hub::bind_tls("127.0.0.1:0", "127.0.0.1:0", owner.clone(), &identity).unwrap();
+        let north = ShopLab::open("North", 320, 240);
+        let fleet = Arc::new(Fleet::new(hub.center_addr(), owner, Some(pin.clone())));
+        let desktop = Backend::Fleet(fleet.clone());
+        let dir = tempfile::tempdir().unwrap();
+
+        let (site, code) = fleet.mint(Duration::from_secs(600)).unwrap();
+        assert_eq!(fleet.status(&site).unwrap(), LinkState::Pending);
+        let _agent =
+            Agent::connect(hub.agent_addr(), Some(pin), &code, proxy_to(north.listener)).unwrap();
+        wait_until_online(&fleet, &site);
+        let added = Shop {
+            site,
+            name: "North".into(),
+        };
+        site_link_config::add_shop(&fleet, added.clone(), dir.path()).unwrap();
+
+        assert_eq!(fleet.shops(), [(added.clone(), LinkState::Online)]);
+        assert_eq!(device_ids(&desktop.catalog().unwrap()), [&north.device]);
+        assert_eq!(frame_size(&desktop, &north.channel), (320, 240));
+        assert_eq!(
+            SiteLinkConfig::load(dir.path()),
+            Some(SiteLinkConfig {
+                hub: hub.center_addr(),
+                fingerprint: Some(pin.as_str().to_owned()),
+                shops: vec![added],
+            })
+        );
+        north.close();
+    }
+
+    fn wait_until_online(fleet: &Fleet, site: &SiteId) {
+        let deadline = Instant::now() + Duration::from_secs(16);
+        while fleet.status(site).unwrap() != LinkState::Online {
+            assert!(Instant::now() < deadline, "the shop never paired");
+            thread::sleep(Duration::from_millis(40));
+        }
     }
 
     fn device_ids(catalog: &WorkspaceCatalog) -> Vec<&DeviceId> {

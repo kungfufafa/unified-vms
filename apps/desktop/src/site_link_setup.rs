@@ -1,6 +1,7 @@
-//! "Shop console" (docs/SITE_LINK.md): the owner saves the hub address and the owner token,
-//! and the app opens as the read-only console for their shops at its next launch. Leaving
-//! the console forgets both, and the next launch opens this computer's own cameras.
+//! "Shop console" (docs/SITE_LINK.md): the owner saves the hub address, its fingerprint and
+//! the owner token, and the app opens as the read-only console for their shops at its next
+//! launch. Leaving the console forgets them, and the next launch opens this computer's own
+//! cameras.
 
 use std::net::SocketAddr;
 
@@ -12,7 +13,7 @@ use crate::backend::Backend;
 use crate::dialog::{Dialog, DialogFrame, checked_field};
 use crate::problem_text::{message, sentence};
 use crate::root::{Root, Screen, input};
-use crate::site_link_config::{SiteLinkConfig, leave_console, load_owner, save_console};
+use crate::site_link_config::{SiteLinkConfig, hub_pin, leave_console, load_owner, save_console};
 use crate::text_input::{Edited, TextInput};
 use crate::theme::*;
 
@@ -20,6 +21,7 @@ const HUB_HELP: &str = "Enter the hub as address:port, e.g. 203.0.113.7:7443";
 
 pub struct SiteLinkSetup {
     pub hub: Entity<TextInput>,
+    pub fingerprint: Entity<TextInput>,
     pub token: Entity<TextInput>,
     /// An owner token is saved, so an empty token field keeps it.
     pub token_saved: bool,
@@ -27,9 +29,10 @@ pub struct SiteLinkSetup {
     pub configured: bool,
     pub stage: Stage,
     pub hub_error: Option<SharedString>,
+    pub fingerprint_error: Option<SharedString>,
     pub token_error: Option<SharedString>,
     pub error: Option<SharedString>,
-    _edits: [Subscription; 2],
+    _edits: [Subscription; 3],
 }
 
 pub enum Stage {
@@ -54,7 +57,11 @@ impl SiteLinkSetup {
     pub fn focus_order(&self, cx: &App) -> Vec<FocusHandle> {
         match self.stage {
             Stage::Editing | Stage::Saving(_) => {
-                vec![self.hub.focus_handle(cx), self.token.focus_handle(cx)]
+                vec![
+                    self.hub.focus_handle(cx),
+                    self.fingerprint.focus_handle(cx),
+                    self.token.focus_handle(cx),
+                ]
             }
             Stage::ConfirmLeave | Stage::Leaving(_) | Stage::Saved | Stage::Left => Vec::new(),
         }
@@ -87,11 +94,23 @@ impl Root {
             .map(|c| c.hub.to_string())
             .unwrap_or_default();
         let hub = input(cx, "address:port", false, &hub);
+        let fingerprint = saved
+            .as_ref()
+            .and_then(|c| c.fingerprint.as_deref())
+            .unwrap_or_default();
+        let fingerprint = input(cx, "64 hexadecimal characters", false, fingerprint);
         let token = input(cx, "Set on the hub", true, "");
         let edits = [
             cx.subscribe(&hub, |root, _, _: &Edited, cx| {
                 if let Some(d) = root.site_link_dialog() {
                     d.hub_error = None;
+                    d.error = None;
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&fingerprint, |root, _, _: &Edited, cx| {
+                if let Some(d) = root.site_link_dialog() {
+                    d.fingerprint_error = None;
                     d.error = None;
                     cx.notify();
                 }
@@ -106,11 +125,13 @@ impl Root {
         ];
         let dialog = SiteLinkSetup {
             hub,
+            fingerprint,
             token,
             token_saved,
             configured: saved.is_some() || token_saved,
             stage: Stage::Editing,
             hub_error: None,
+            fingerprint_error: None,
             token_error: None,
             error: None,
             _edits: edits,
@@ -139,7 +160,8 @@ impl Root {
         cx.notify();
     }
 
-    /// Checks the hub address and that a token is saved or typed, then saves both.
+    /// Checks the hub address, that a remote hub has its fingerprint, and that a token is
+    /// saved or typed, then saves them.
     pub fn save_site_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = self.site_link_dialog() else {
             return;
@@ -148,6 +170,7 @@ impl Root {
             return;
         }
         d.hub_error = None;
+        d.fingerprint_error = None;
         d.token_error = None;
         d.error = None;
         let Ok(hub) = d.hub.read(cx).text().trim().parse::<SocketAddr>() else {
@@ -156,6 +179,14 @@ impl Root {
             cx.notify();
             return;
         };
+        let fingerprint = d.fingerprint.read(cx).text().trim().to_string();
+        let fingerprint = (!fingerprint.is_empty()).then_some(fingerprint);
+        if let Err(error) = hub_pin(hub, fingerprint.as_deref()) {
+            d.fingerprint_error = Some(message(&error).into());
+            window.focus(&d.fingerprint.focus_handle(cx));
+            cx.notify();
+            return;
+        }
         let token = d.token.read(cx).text().trim().to_string();
         if token.is_empty() && !d.token_saved {
             d.token_error = Some("Enter the owner token set on the hub".into());
@@ -174,7 +205,7 @@ impl Root {
                 .background_executor()
                 .spawn(async move {
                     let owner = (!token.is_empty()).then_some(token.as_str());
-                    save_console(&dir, store.as_ref(), hub, owner)
+                    save_console(&dir, store.as_ref(), hub, fingerprint.as_deref(), owner)
                 })
                 .await;
             let _ = this.update_in(cx, |root, window, cx| {
@@ -260,13 +291,19 @@ impl Root {
                     });
                 DialogFrame::new("Shop console")
                     .child(hint(
-                        "View your shops from this computer, read-only. Enter your hub's address and the owner token set on the hub.",
+                        "View your shops from this computer, read-only. Enter your hub's address, its fingerprint and the owner token set on the hub.",
                     ))
                     .child(checked_field(
                         "Hub address",
                         &d.hub,
                         d.hub_error.as_ref(),
                         None,
+                    ))
+                    .child(checked_field(
+                        "Hub fingerprint",
+                        &d.fingerprint,
+                        d.fingerprint_error.as_ref(),
+                        Some("From the hub when it starts (fingerprint=…). Leave empty only for a hub on this computer."),
                     ))
                     .child(checked_field(
                         "Owner token",
