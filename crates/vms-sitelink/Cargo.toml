@@ -1,0 +1,17 @@
+[package]
+name = "vms-sitelink"
+description = "Site Link reverse tunnel: hub, agent and one-time code pairing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vms-domain.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
