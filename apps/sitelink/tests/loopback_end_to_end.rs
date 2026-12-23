@@ -269,6 +269,35 @@ fn the_agent_binary_serves_a_plaintext_hub_with_insecure_plaintext() {
 }
 
 #[test]
+fn the_agent_refuses_plaintext_to_a_hub_off_loopback() {
+    // TEST-NET-1 is never routed, so an agent that dialled it would not pair either: only
+    // what it prints tells a refusal from a failed dial.
+    let mut refused = Running::spawn(
+        Command::new(env!("CARGO_BIN_EXE_sitelink-agent"))
+            .args(["--hub", "192.0.2.1:9"])
+            .args(["--code", "22222222"])
+            .arg("--insecure-plaintext")
+            .env_remove("SITELINK_HUB_FINGERPRINT")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped()),
+    );
+
+    assert!(!refused.exit_status().success());
+    let mut printed = String::new();
+    refused
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut printed)
+        .unwrap();
+    assert!(
+        printed.contains("--insecure-plaintext talks only to a hub on this machine"),
+        "{printed}"
+    );
+}
+
+#[test]
 fn the_hub_keeps_its_certificate_across_restarts_and_never_prints_its_key() {
     let data = tempfile::tempdir().unwrap();
     let first = HubProcess::start(data.path(), &[]);

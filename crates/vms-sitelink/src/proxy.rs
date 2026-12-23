@@ -1,6 +1,6 @@
 use crate::tls::Wire;
 use mio::net::TcpStream as Socket;
-use mio::{Events, Interest, Poll, Token};
+use mio::{Events, Interest, Poll, Registry, Token};
 use rustls::Connection;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -42,15 +42,12 @@ pub fn proxy_to(local: SocketAddr) -> impl Fn(Wire) + Clone + Send + Sync + 'sta
 /// HTTP framing is what tells a cut-short response. A destination that cannot be
 /// written ends both directions.
 pub(crate) fn splice(a: Wire, b: Wire) -> io::Result<()> {
-    let mut ends = [End::new(a)?, End::new(b)?];
     let mut poll = Poll::new()?;
-    for (n, end) in ends.iter_mut().enumerate() {
-        poll.registry().register(
-            &mut end.socket,
-            Token(n),
-            Interest::READABLE | Interest::WRITABLE,
-        )?;
-    }
+    let registry = poll.registry();
+    let mut ends = [
+        End::new(a, registry, Token(0))?,
+        End::new(b, registry, Token(1))?,
+    ];
     let [mut a_to_b, mut b_to_a] = [Flow::new(), Flow::new()];
     let mut events = Events::with_capacity(4);
     loop {
@@ -60,6 +57,9 @@ pub(crate) fn splice(a: Wire, b: Wire) -> io::Result<()> {
         if a_to_b.finished && b_to_a.finished {
             return Ok(());
         }
+        let registry = poll.registry();
+        a.listen(registry, b_to_a.owes_output())?;
+        b.listen(registry, a_to_b.owes_output())?;
         // mio reports readiness once per change, so it waits only after a round in which
         // every end that could move reported `WouldBlock`.
         if !moved_a && !moved_b {
@@ -75,16 +75,40 @@ pub(crate) fn splice(a: Wire, b: Wire) -> io::Result<()> {
 struct End {
     socket: Socket,
     tls: Option<Box<Connection>>,
+    token: Token,
+    /// What `socket` is registered for now.
+    interest: Interest,
 }
 
 impl End {
-    fn new(wire: Wire) -> io::Result<Self> {
+    fn new(wire: Wire, registry: &Registry, token: Token) -> io::Result<Self> {
         let (tcp, tls) = wire.into_parts();
         tcp.set_nonblocking(true)?;
+        let mut socket = Socket::from_std(tcp);
+        registry.register(&mut socket, token, Interest::READABLE)?;
         Ok(Self {
-            socket: Socket::from_std(tcp),
+            socket,
             tls,
+            token,
+            interest: Interest::READABLE,
         })
+    }
+
+    /// Waits for writability only while something waits for room in the socket: `owed`
+    /// output from the other end, or TLS records already queued. A writable socket wakes
+    /// `poll` at once, so asking for writes with nothing to write spins the splice.
+    fn listen(&mut self, registry: &Registry, owed: bool) -> io::Result<()> {
+        let queued = self.tls.as_ref().is_some_and(|tls| tls.wants_write());
+        let interest = if owed || queued {
+            Interest::READABLE | Interest::WRITABLE
+        } else {
+            Interest::READABLE
+        };
+        if interest != self.interest {
+            registry.reregister(&mut self.socket, self.token, interest)?;
+            self.interest = interest;
+        }
+        Ok(())
     }
 
     /// Plaintext from the peer: `Ok(0)` once it ended the stream cleanly, `WouldBlock`
@@ -108,13 +132,10 @@ impl End {
     /// Hands `data` to the peer and returns how much it took: none while the socket is
     /// full.
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let Some(tls) = &mut self.tls else {
-            return self.socket.write(data);
-        };
-        send_queued(tls, &mut self.socket)?;
-        let taken = tls.writer().write(data)?;
-        send_queued(tls, &mut self.socket)?;
-        Ok(taken)
+        match &mut self.tls {
+            Some(tls) => write_over_tls(tls, &mut self.socket, data),
+            None => self.socket.write(data),
+        }
     }
 
     /// Writes the TLS records already queued, as far as the socket takes them. True when
@@ -140,12 +161,26 @@ impl End {
     }
 }
 
-fn send_queued(tls: &mut Connection, socket: &mut Socket) -> io::Result<bool> {
+/// Hands `data` to rustls and sends what the socket takes. Returns how much rustls took,
+/// even when the socket took none of its records yet: they go out with the next send, so
+/// the caller must not offer those bytes again.
+fn write_over_tls(tls: &mut Connection, socket: &mut impl Write, data: &[u8]) -> io::Result<usize> {
+    send_queued(tls, socket)?;
+    let taken = tls.writer().write(data)?;
+    send_queued(tls, socket)?;
+    Ok(taken)
+}
+
+/// Writes the TLS records already queued, as far as the socket takes them. True when none
+/// is left. A socket that is full, interrupted or takes nothing leaves the rest queued.
+fn send_queued(tls: &mut Connection, socket: &mut impl Write) -> io::Result<bool> {
     while tls.wants_write() {
         match tls.write_tls(socket) {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-            written => written?,
-        };
+            Ok(0) => return Ok(false),
+            Ok(_) => {}
+            Err(error) if is_retry(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        }
     }
     Ok(true)
 }
@@ -169,6 +204,11 @@ impl Flow {
             drained: false,
             finished: false,
         }
+    }
+
+    /// The destination still has bytes or the end of the stream to receive.
+    fn owes_output(&self) -> bool {
+        !self.pending.is_empty() || (self.drained && !self.finished)
     }
 
     /// Moves what it can from `src` to `dst` without blocking. True if anything moved.
@@ -215,12 +255,93 @@ fn is_retry(error: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::{HubIdentity, IdentityPem};
+    use crate::tls::{self, HubIdentity, IdentityPem};
     use crate::wire;
+    use rustls::ServerConnection;
     use std::net::TcpListener;
+    use std::sync::Arc;
     use std::thread;
 
     const PATIENCE: Duration = Duration::from_secs(5);
+
+    /// A socket whose first write is interrupted before it takes anything. It keeps every
+    /// byte it takes after that.
+    #[derive(Default)]
+    struct InterruptedOnce {
+        interrupted: bool,
+        sent: Vec<u8>,
+    }
+
+    impl Write for InterruptedOnce {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.sent.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Hands every record `from` has queued to `to`.
+    fn deliver(from: &mut Connection, to: &mut Connection) {
+        let mut records = Vec::new();
+        while from.wants_write() {
+            from.write_tls(&mut records).expect("queue records");
+        }
+        let mut records = &records[..];
+        while !records.is_empty() {
+            to.read_tls(&mut records).expect("receive records");
+            to.process_new_packets().expect("valid records");
+        }
+    }
+
+    #[test]
+    fn an_interrupted_send_never_repeats_bytes_rustls_already_took() {
+        let identity =
+            HubIdentity::from_pem(&IdentityPem::generate().expect("generate")).expect("identity");
+        let mut sender: Connection = tls::client_connection(identity.fingerprint())
+            .expect("client")
+            .into();
+        let mut receiver: Connection = ServerConnection::new(Arc::clone(identity.config()))
+            .expect("server")
+            .into();
+        while sender.is_handshaking() || receiver.is_handshaking() {
+            deliver(&mut sender, &mut receiver);
+            deliver(&mut receiver, &mut sender);
+        }
+        let mut socket = InterruptedOnce::default();
+
+        // As a splice direction does: offer what the destination has not taken, and
+        // offer it again after a retryable error.
+        let mut pending = &b"hello"[..];
+        while !pending.is_empty() {
+            match write_over_tls(&mut sender, &mut socket, pending) {
+                Ok(taken) => pending = &pending[taken..],
+                Err(error) if is_retry(&error) => {}
+                Err(error) => panic!("send failed: {error}"),
+            }
+        }
+        assert!(send_queued(&mut sender, &mut socket).expect("flush"));
+
+        let mut records = &socket.sent[..];
+        while !records.is_empty() {
+            receiver.read_tls(&mut records).expect("receive records");
+            receiver.process_new_packets().expect("valid records");
+        }
+        let mut received = Vec::new();
+        let read = receiver.reader().read_to_end(&mut received);
+        assert!(
+            matches!(&read, Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+            "{read:?}"
+        );
+        assert!(socket.interrupted);
+        assert_eq!(received, b"hello");
+    }
 
     #[test]
     fn bytes_sent_with_the_first_line_are_spliced_first() {

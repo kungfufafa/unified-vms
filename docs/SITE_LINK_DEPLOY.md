@@ -119,11 +119,14 @@ it puts the code in the process list. When the agent pairs, it logs
 with status 1.
 
 The agent copies to the gateway in plaintext. The gateway's Site Link listener is on the
-shop's loopback, so those bytes never cross the network.
+shop's loopback, so those bytes never cross the network. An agent given a `--gateway` that is
+not on loopback still serves it, and logs a warning to keep that hop on a trusted local
+network.
 
 `--insecure-plaintext`, in place of `--hub-fingerprint`, talks to a plaintext hub without TLS.
-It is for development against a hub built into a test. The `sitelink-hub` binary has no
-plaintext mode.
+It is for development against a hub built into a test, and the agent refuses it for a `--hub`
+that is not on loopback (`127.0.0.0/8` or `::1`). The `sitelink-hub` binary has no plaintext
+mode.
 
 ## Known limitations
 

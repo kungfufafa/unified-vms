@@ -244,7 +244,7 @@ impl ServerCertVerifier for PinVerifier {
     }
 }
 
-fn client_connection(pin: &CertPin) -> io::Result<ClientConnection> {
+pub(crate) fn client_connection(pin: &CertPin) -> io::Result<ClientConnection> {
     let provider = provider();
     let verifier = Arc::new(PinVerifier {
         pin: pin.clone(),
@@ -285,20 +285,32 @@ pub struct Wire {
     tls: Option<Box<Connection>>,
 }
 
-/// A TCP stream whose reads, while `deadline` is set, wait only for what is left of it, so
-/// a peer that drips one byte at a time cannot stretch a line or a TLS handshake past it.
+/// A TCP stream whose reads and writes, while `deadline` is set, wait only for what is left
+/// of it. A peer that drips one byte at a time, or stops reading what a TLS handshake
+/// sends it, cannot stretch a line or a handshake past it.
 struct Socket {
     tcp: TcpStream,
     deadline: Option<Instant>,
 }
 
+impl Socket {
+    /// What is left before the deadline, or `TimedOut` once it has passed. `None` when no
+    /// deadline is set.
+    fn time_left(&self) -> io::Result<Option<Duration>> {
+        let Some(deadline) = self.deadline else {
+            return Ok(None);
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(Some(left))
+    }
+}
+
 impl Read for Socket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(deadline) = self.deadline {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
+        if let Some(left) = self.time_left()? {
             self.tcp.set_read_timeout(Some(left))?;
         }
         self.tcp.read(buf)
@@ -307,6 +319,9 @@ impl Read for Socket {
 
 impl Write for Socket {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(left) = self.time_left()? {
+            self.tcp.set_write_timeout(Some(left))?;
+        }
         self.tcp.write(buf)
     }
 
@@ -352,8 +367,9 @@ impl Wire {
         Ok(())
     }
 
-    /// Runs `f` with every socket read bounded so that together they end within `timeout`,
-    /// however `f` paces them. The read timeout is cleared afterwards, even when `f` fails.
+    /// Runs `f` with every socket read and write bounded so that together they end within
+    /// `timeout`, however `f` paces them and however slowly the peer drains what it is
+    /// sent. Both timeouts are cleared afterwards, even when `f` fails.
     pub(crate) fn within<T>(
         &mut self,
         timeout: Duration,
@@ -362,7 +378,11 @@ impl Wire {
         self.socket.deadline = Some(Instant::now() + timeout);
         let result = f(self);
         self.socket.deadline = None;
-        let restored = self.socket.tcp.set_read_timeout(None);
+        let restored = self
+            .socket
+            .tcp
+            .set_read_timeout(None)
+            .and(self.socket.tcp.set_write_timeout(None));
         let value = result?;
         restored?;
         Ok(value)
@@ -451,6 +471,7 @@ impl fmt::Debug for Wire {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::sync::mpsc;
     use std::thread;
 
     fn identity() -> HubIdentity {
@@ -558,5 +579,32 @@ mod tests {
 
         assert!(accepted.is_err(), "{accepted:?}");
         assert!(started.elapsed() < TIMEOUT * 2, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn writes_to_a_peer_that_stops_reading_end_at_the_deadline() {
+        const TIMEOUT: Duration = Duration::from_millis(300);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let _stalled = TcpStream::connect(listener.local_addr().expect("address")).expect("dial");
+        let (conn, _) = listener.accept().expect("accept");
+        let (done, outcome) = mpsc::channel();
+        // A blocked write would hold this thread forever, so the test waits on a channel.
+        thread::spawn(move || {
+            let started = Instant::now();
+            let mut wire = Wire::plain(conn);
+            let sent = wire.within(TIMEOUT, |wire| -> io::Result<()> {
+                loop {
+                    wire.write_all(&[0; 64 * 1024])?;
+                }
+            });
+            let _ = done.send((sent, started.elapsed()));
+        });
+
+        let (sent, elapsed) = outcome
+            .recv_timeout(TIMEOUT * 10)
+            .expect("a write still blocks past the deadline");
+
+        assert!(sent.is_err(), "{sent:?}");
+        assert!(elapsed < TIMEOUT * 2, "{elapsed:?}");
     }
 }

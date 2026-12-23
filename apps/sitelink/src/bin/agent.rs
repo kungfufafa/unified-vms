@@ -29,10 +29,11 @@ Usage: sitelink-agent --hub ADDR --hub-fingerprint HEX (--code-file PATH | --cod
   --code-file PATH        file holding the one-time pairing code, or set SITELINK_CODE
   --code CODE             the pairing code on the command line, for convenience
   --gateway ADDR          the shop gateway's Site Link listener
-                          (SITELINK_GATEWAY, default 127.0.0.1:8081)
+                          (SITELINK_GATEWAY, default 127.0.0.1:8081). Reached without
+                          TLS, so keep it on this machine or a trusted local network.
   --insecure-plaintext    DEVELOPMENT ONLY, in place of --hub-fingerprint: talk to a
-                          plaintext hub without TLS. Anyone on the network path can read
-                          and change the code and every camera stream.
+                          plaintext hub on this machine without TLS. Refused for a hub
+                          that is not on loopback (127.0.0.0/8 or ::1).
 
 A code works once. If the agent loses its session, restart it with a new code.";
 
@@ -93,7 +94,23 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     };
     let hub = resolve_addr(&hub.ok_or("no hub: pass --hub ADDR or set SITELINK_HUB")?)?;
+    if pin.is_none() && !hub.ip().is_loopback() {
+        return Err(format!(
+            "--insecure-plaintext talks only to a hub on this machine (127.0.0.0/8 or ::1), \
+             and {hub} is not: anyone on the path could read the code and every camera \
+             stream. Pass --hub-fingerprint HEX to reach a remote hub over TLS"
+        )
+        .into());
+    }
     let gateway = resolve_addr(&gateway)?;
+    if !gateway.ip().is_loopback() {
+        tracing::warn!(
+            name: "sitelink_agent.gateway_off_host",
+            %gateway,
+            "the gateway is not on this machine, and the agent talks to it without TLS: \
+             keep the agent and the gateway on a trusted local network"
+        );
+    }
     let code = match code {
         Some(code) => code,
         None => read_secret("SITELINK_CODE", code_file.as_deref())?
