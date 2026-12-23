@@ -776,12 +776,7 @@ impl Root {
                         ),
                 )
         } else {
-            let role_lbl = self
-                .app
-                .current_user()
-                .map(|u| format!("{} · {}", u.display_name, u.role.label()))
-                .unwrap_or_else(|| "Operator session".into());
-            div()
+            let card = div()
                 .w(px(460.))
                 .max_w_full()
                 .p(px(24.))
@@ -790,22 +785,51 @@ impl Root {
                 .border_color(hairline())
                 .flex()
                 .flex_col()
-                .gap(px(10.))
-                .child(
+                .gap(px(10.));
+            let title = |text: &'static str| {
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(colors().text))
+                    .child(text)
+            };
+            if self
+                .app
+                .fleet()
+                .is_some_and(|fleet| fleet.shops().is_empty())
+            {
+                card.child(title("Add your first shop"))
+                    .child(hint(
+                        "Give the shop a name to get a one-time code, then enter it in the shop's Site Link helper. Its cameras appear here.",
+                    ))
+                    .child(
+                        div().flex().child(
+                            icon_primary("first-shop", crate::assets::ICON_PLUS, "Add shop")
+                                .debug_selector(|| "first-shop".into())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_add_shop(window, cx)
+                                })),
+                        ),
+                    )
+            } else {
+                let role_lbl = self
+                    .app
+                    .current_user()
+                    .map(|u| format!("{} · {}", u.display_name, u.role.label()))
+                    .unwrap_or_else(|| "Operator session".into());
+                card.child(
                     div()
                         .flex()
                         .child(status_pill(role_lbl, colors().accent_ink, false)),
                 )
                 .child(
-                    div()
-                        .text_size(px(16.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(colors().text))
-                        .child("No cameras assigned to your account"),
+                    title("No cameras assigned to your account")
+                        .debug_selector(|| "no-cameras-assigned".into()),
                 )
                 .child(hint(
                     "Ask a System owner or Administrator to grant site access under Users & permissions.",
                 ))
+            }
         };
         div()
             .id("empty")

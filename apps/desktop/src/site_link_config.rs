@@ -61,10 +61,6 @@ fn owner_key() -> CredentialRef {
     CredentialRef::from_raw(format!("{}site-link-owner", CredentialRef::AUTH_PREFIX))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the hub settings save the owner token next")
-)]
 pub fn save_owner(store: &dyn SecretStore, token: &str) -> VmsResult<()> {
     OwnerToken::parse(token).map_err(|error| VmsError::Validation(error.to_string()))?;
     store.put(
@@ -73,17 +69,41 @@ pub fn save_owner(store: &dyn SecretStore, token: &str) -> VmsResult<()> {
     )
 }
 
-fn load_owner(store: &dyn SecretStore) -> Option<OwnerToken> {
+pub fn load_owner(store: &dyn SecretStore) -> Option<OwnerToken> {
     let credential = store.get(&owner_key()).ok().flatten()?;
     OwnerToken::parse(credential.password.expose()).ok()
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the hub settings clear the owner token next")
-)]
 pub fn clear_owner(store: &dyn SecretStore) -> VmsResult<()> {
     store.delete(&owner_key())
+}
+
+/// Saves `hub`, keeping the saved shops, and `owner` when given, so the next launch opens
+/// the console. The token is saved first: one that does not parse saves nothing.
+pub fn save_console(
+    dir: &Path,
+    store: &dyn SecretStore,
+    hub: SocketAddr,
+    owner: Option<&str>,
+) -> VmsResult<()> {
+    if let Some(token) = owner {
+        save_owner(store, token)?;
+    }
+    let shops = SiteLinkConfig::load(dir).map_or_else(Vec::new, |saved| saved.shops);
+    SiteLinkConfig { hub, shops }
+        .save(dir)
+        .map_err(|error| VmsError::Storage(format!("Could not save the hub: {error}")))
+}
+
+/// Forgets the hub, the shops and the owner token, so the next launch opens this
+/// computer's own cameras.
+pub fn leave_console(dir: &Path, store: &dyn SecretStore) -> VmsResult<()> {
+    match std::fs::remove_file(path(dir)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(VmsError::Storage(format!(
+            "Could not remove the hub: {error}"
+        ))),
+        _ => clear_owner(store),
+    }
 }
 
 /// A fleet for the saved hub, with no shop joined yet, and the shops to join into it.

@@ -38,6 +38,7 @@ mod setup_transfer;
 mod sidebar;
 mod site_fleet;
 mod site_link_config;
+mod site_link_setup;
 mod smartpss;
 mod telemetry;
 mod text_input;
@@ -234,12 +235,12 @@ fn main() {
             dir.display()
         ));
     }
+    let store = vms_security::platform_store(&dir);
     let app = match std::env::var("UVMS_GATEWAY_URL") {
         Ok(address) => backend::Backend::Remote(Arc::new(
             gateway::Gateway::new(&address).unwrap_or_else(|e| fatal(e.to_string())),
         )),
         Err(std::env::VarError::NotPresent) => {
-            let store = vms_security::platform_store(&dir);
             if let Some(plan) = site_link_config::load_plan(&dir, store.as_ref()) {
                 let fleet = plan.fleet.clone();
                 // Joining waits on the network, so the window opens without waiting for it.
@@ -261,7 +262,7 @@ fn main() {
                     _ => {}
                 }
                 Arc::new(
-                    AppService::new(db, store)
+                    AppService::new(db, store.clone())
                         .with_vendor_accounts()
                         .with_diagnostics(diagnostics),
                 )
@@ -294,7 +295,7 @@ fn main() {
             };
             let app = app.clone();
             if let Err(e) = cx.open_window(options, |window, cx| {
-                cx.new(|cx| root::Root::new(app, dir, window, cx))
+                cx.new(|cx| root::Root::new(app, dir, store, window, cx))
             }) {
                 fatal(format!("cannot open window: {e}"));
             }

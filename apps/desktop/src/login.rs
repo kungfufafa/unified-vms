@@ -128,6 +128,32 @@ fn bootstrap_field(msg: &str) -> Option<Field> {
     }
 }
 
+/// Another way to start on a fresh install, under the first-run form.
+fn first_run_card(title: &'static str, body: &'static str, action: impl IntoElement) -> Div {
+    div()
+        .flex_none()
+        .mt(px(4.))
+        .p(px(14.))
+        .bg(rgb(colors().card))
+        .border_1()
+        .border_color(hairline())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(heading(title))
+                .child(hint(body)),
+        )
+        .child(action)
+}
+
 pub struct PasswordCheck {
     pub len_ok: bool,
     pub lower: bool,
@@ -420,44 +446,37 @@ impl Root {
                     .child(submit.w_full().h(px(40.))),
             )
             .when(bootstrap, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .mt(px(4.))
-                        .p(px(14.))
-                        .bg(rgb(colors().card))
-                        .border_1()
-                        .border_color(hairline())
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(heading("Moving from another computer?"))
-                                .child(hint(
-                                    "Restore sites, devices, and accounts from a .uvms file",
-                                )),
+                d.child(first_run_card(
+                    "Moving from another computer?",
+                    "Restore sites, devices, and accounts from a .uvms file",
+                    icon_label_button(
+                        "first-run-import",
+                        crate::assets::ICON_HARD_DRIVE,
+                        "Import .uvms…",
+                    )
+                    .when(f.busy, |b| b.opacity(0.5).cursor_default())
+                    .when(!f.busy, |b| {
+                        b.on_click(
+                            cx.listener(|this, _, window, cx| this.open_import_setup(window, cx)),
                         )
-                        .child(
-                            icon_label_button(
-                                "first-run-import",
-                                crate::assets::ICON_HARD_DRIVE,
-                                "Import .uvms…",
-                            )
-                            .when(f.busy, |b| b.opacity(0.5).cursor_default())
-                            .when(!f.busy, |b| {
-                                b.on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_import_setup(window, cx)
-                                }))
-                            }),
-                        ),
-                )
+                    }),
+                ))
+                .child(first_run_card(
+                    "Viewing your shops from here?",
+                    "Open this computer as a read-only console for your shops",
+                    icon_label_button(
+                        "first-run-console",
+                        crate::assets::ICON_GRID_4,
+                        "Set up the shop console…",
+                    )
+                    .debug_selector(|| "first-run-console".into())
+                    .when(f.busy, |b| b.opacity(0.5).cursor_default())
+                    .when(!f.busy, |b| {
+                        b.on_click(
+                            cx.listener(|this, _, window, cx| this.open_site_link(window, cx)),
+                        )
+                    }),
+                ))
             });
 
         let left_form = div()

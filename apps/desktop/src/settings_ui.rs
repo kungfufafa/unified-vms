@@ -919,6 +919,22 @@ impl Root {
                                         },
                                     )),
                                 )
+                                .when(self.site_link_allowed(), |d| {
+                                    d.child(
+                                        menu_item(
+                                            "acct-console",
+                                            crate::assets::ICON_GRID_4,
+                                            "Shop console…",
+                                            "",
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.account_menu_open = false;
+                                                this.open_site_link(window, cx);
+                                            }),
+                                        ),
+                                    )
+                                })
                                 .when(admin, |d| {
                                     d.child(
                                         menu_item(

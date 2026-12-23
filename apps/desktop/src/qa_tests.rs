@@ -68,8 +68,9 @@ fn open_root_window(
     app: impl Into<crate::backend::Backend>,
     win_size: Size<Pixels>,
 ) -> (Entity<Root>, &mut VisualTestContext) {
+    let secrets = Arc::new(MemorySecretStore::persistent_for_tests());
     let (view, vcx) =
-        cx.add_window_view(|window, cx| Root::new(app, crate::data_dir(), window, cx));
+        cx.add_window_view(|window, cx| Root::new(app, crate::data_dir(), secrets, window, cx));
     vcx.simulate_resize(win_size);
     let _ = vcx.refresh();
     vcx.run_until_parked();
@@ -221,6 +222,144 @@ async fn qa_a_fleet_adds_the_shop_that_pairs_with_the_code_it_shows(cx: &mut Tes
     assert_eq!(fleet.shops().len(), 1);
     assert_eq!(SiteLinkConfig::load(&data_dir).unwrap().shops.len(), 1);
     north.close();
+}
+
+#[gpui::test]
+async fn qa_an_empty_fleet_asks_for_its_first_shop(cx: &mut TestAppContext) {
+    use crate::site_fleet::Shop;
+
+    let (_guard, _data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+    let fleet = Arc::new(crate::site_fleet::Fleet::new(
+        "127.0.0.1:9".parse().unwrap(),
+        vms_sitelink::OwnerToken::parse("fleet-first-shop-owner").unwrap(),
+    ));
+    let win_size = size(px(1440.), px(900.));
+    let (view, vcx) = open_root_window(cx, crate::backend::Backend::Fleet(fleet.clone()), win_size);
+
+    assert!(vcx.debug_bounds("no-cameras-assigned").is_none());
+    let add = assert_bounds_within(vcx, "first-shop", win_size, 12.);
+    vcx.simulate_click(add.center(), Modifiers::none());
+    redraw(vcx);
+    view.read_with(vcx, |root, _| {
+        assert!(matches!(root.dialog, Some(Dialog::AddShop(_))));
+    });
+
+    vcx.simulate_keystrokes("escape");
+    fleet
+        .join(Shop {
+            site: SiteId::new(),
+            name: "North".into(),
+        })
+        .unwrap();
+    view.update(vcx, |_, cx| cx.notify());
+    redraw(vcx);
+    assert!(vcx.debug_bounds("no-cameras-assigned").is_some());
+}
+
+/// Types `hub` and `token` into the open shop console settings and presses Enter.
+fn enter_site_link(view: &Entity<Root>, vcx: &mut VisualTestContext, hub: &str, token: &str) {
+    with_root(view, vcx, |root, _, cx| {
+        let Some(Dialog::SiteLink(d)) = &root.dialog else {
+            panic!("the shop console settings are not open");
+        };
+        d.hub.update(cx, |t, cx| t.set_text(hub.to_string(), cx));
+        d.token
+            .update(cx, |t, cx| t.set_text(token.to_string(), cx));
+    });
+    vcx.simulate_keystrokes("enter");
+    redraw(vcx);
+}
+
+/// A fresh install's window and its password store.
+fn fresh_install(
+    cx: &mut TestAppContext,
+    win_size: Size<Pixels>,
+) -> (Entity<Root>, &mut VisualTestContext, Arc<dyn SecretStore>) {
+    init_app_context(cx);
+    let app = Arc::new(AppService::new(
+        Database::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::persistent_for_tests()),
+    ));
+    let (view, vcx) = open_root_window(cx, app, win_size);
+    let secrets = view.read_with(vcx, |root, _| {
+        assert!(root.bootstrap);
+        root.secrets.clone()
+    });
+    (view, vcx, secrets)
+}
+
+#[gpui::test]
+async fn qa_a_fresh_install_saves_the_shop_console_for_its_next_launch(cx: &mut TestAppContext) {
+    use crate::site_link_config::{SiteLinkConfig, load_owner, load_plan};
+
+    let (_guard, data_dir) = TestDataGuard::new();
+    let win_size = size(px(1440.), px(900.));
+    let (view, vcx, secrets) = fresh_install(cx, win_size);
+    let hub = "203.0.113.7:7443";
+
+    let open = assert_bounds_within(vcx, "first-run-console", win_size, 12.);
+    vcx.simulate_click(open.center(), Modifiers::none());
+    redraw(vcx);
+    enter_site_link(&view, vcx, hub, "site-link-owner-token-1");
+
+    let plan = load_plan(&data_dir, secrets.as_ref()).expect("the next launch opens the console");
+    assert_eq!(plan.fleet.hub(), hub.parse().unwrap());
+    assert!(plan.shops.is_empty());
+    assert!(vcx.debug_bounds("site-link-reopen").is_some());
+    view.read_with(vcx, |root, _| assert!(root.app.fleet().is_none()));
+
+    vcx.simulate_keystrokes("escape");
+    redraw(vcx);
+    vcx.simulate_click(open.center(), Modifiers::none());
+    redraw(vcx);
+    view.read_with(vcx, |root, cx| match &root.dialog {
+        Some(Dialog::SiteLink(d)) => {
+            assert_eq!(d.hub.read(cx).text(), hub);
+            assert!(d.token.read(cx).text().is_empty());
+            assert!(d.token_saved);
+        }
+        _ => panic!("the shop console settings did not open again"),
+    });
+    for step in ["site-link-leave", "site-link-leave-confirm"] {
+        let button = vcx.debug_bounds(step).expect(step);
+        vcx.simulate_click(button.center(), Modifiers::none());
+        redraw(vcx);
+    }
+
+    assert_eq!(SiteLinkConfig::load(&data_dir), None);
+    assert!(load_owner(secrets.as_ref()).is_none());
+    assert!(vcx.debug_bounds("site-link-reopen").is_some());
+}
+
+#[gpui::test]
+async fn qa_a_shop_console_with_a_bad_hub_or_token_saves_nothing(cx: &mut TestAppContext) {
+    use crate::site_link_config::{SiteLinkConfig, load_owner};
+    use crate::site_link_setup::Stage;
+
+    let (_guard, data_dir) = TestDataGuard::new();
+    let (view, vcx, secrets) = fresh_install(cx, size(px(1440.), px(900.)));
+    with_root(&view, vcx, |root, window, cx| {
+        root.open_site_link(window, cx)
+    });
+
+    for (hub, token, bad_hub) in [
+        ("not-an-address", "site-link-owner-token-1", true),
+        ("203.0.113.7:7443", "too-short", false),
+        ("203.0.113.7:7443", "", false),
+    ] {
+        enter_site_link(&view, vcx, hub, token);
+        view.read_with(vcx, |root, _| match &root.dialog {
+            Some(Dialog::SiteLink(d)) => {
+                assert!(matches!(d.stage, Stage::Editing), "{hub} {token}");
+                assert_eq!(d.hub_error.is_some(), bad_hub, "{hub} {token}");
+                assert_eq!(d.token_error.is_some(), !bad_hub, "{hub} {token}");
+            }
+            _ => panic!("the shop console settings closed"),
+        });
+        assert_eq!(SiteLinkConfig::load(&data_dir), None);
+        assert!(load_owner(secrets.as_ref()).is_none());
+    }
 }
 
 fn redraw(vcx: &mut VisualTestContext) {
