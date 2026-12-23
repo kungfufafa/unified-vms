@@ -9,9 +9,14 @@ const MAX_LINE: usize = 128;
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the hub holds a center request while the site's pool refills.
 pub(crate) const POOL_WAIT: Duration = Duration::from_secs(5);
-/// How long a client waits for the hub's reply. Outlasts `POOL_WAIT`.
+/// How long the hub waits for an agent to answer `GO` with `ACK` before it drops that
+/// pooled connection and tries the next. A live agent answers within a round trip.
+pub(crate) const ACK_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a client waits for the hub's reply. Outlasts `POOL_WAIT` plus an
+/// `ACK_TIMEOUT`.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const GO: &str = "GO";
+pub(crate) const ACK: &str = "ACK";
 
 /// Why the hub turned a peer away, as both ends read it on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

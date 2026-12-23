@@ -5,9 +5,13 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use vms_domain::SiteId;
+
+/// How long an idle accept loop sleeps between looks for a new peer or a dropped hub.
+const ACCEPT_POLL: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkState {
@@ -20,17 +24,20 @@ pub enum LinkState {
 
 /// A reverse TCP proxy keyed by site. Agents dial `agent_addr` and pair with a code.
 /// The center dials `center_addr`, names a site, and gets a raw byte stream to that
-/// site's agent.
+/// site's agent. Dropping it stops both listeners and closes every agent session and
+/// parked connection it holds.
 pub struct Hub {
     agent_addr: SocketAddr,
     center_addr: SocketAddr,
     shared: Arc<Shared>,
+    accepting: Vec<JoinHandle<()>>,
 }
 
 #[derive(Default)]
 struct Shared {
     registry: Mutex<Registry>,
     pooled: Condvar,
+    closed: AtomicBool,
 }
 
 #[derive(Default)]
@@ -46,7 +53,11 @@ struct Pairing {
 
 enum Link {
     Pending,
-    Online { token: Token, idle: Vec<TcpStream> },
+    Online {
+        token: Token,
+        session: TcpStream,
+        idle: Vec<TcpStream>,
+    },
     Offline,
 }
 
@@ -77,14 +88,21 @@ impl Hub {
     ) -> io::Result<Self> {
         let agents = TcpListener::bind(agent_addr)?;
         let centers = TcpListener::bind(center_addr)?;
-        let hub = Self {
-            agent_addr: agents.local_addr()?,
-            center_addr: centers.local_addr()?,
-            shared: Arc::default(),
-        };
-        serve_each(agents, &hub.shared, serve_agent);
-        serve_each(centers, &hub.shared, serve_center);
-        Ok(hub)
+        let agent_addr = agents.local_addr()?;
+        let center_addr = centers.local_addr()?;
+        agents.set_nonblocking(true)?;
+        centers.set_nonblocking(true)?;
+        let shared = Arc::<Shared>::default();
+        let accepting = vec![
+            serve_each(agents, &shared, serve_agent),
+            serve_each(centers, &shared, serve_center),
+        ];
+        Ok(Self {
+            agent_addr,
+            center_addr,
+            shared,
+            accepting,
+        })
     }
 
     pub fn agent_addr(&self) -> SocketAddr {
@@ -118,16 +136,29 @@ impl Hub {
     }
 }
 
+impl Drop for Hub {
+    fn drop(&mut self) {
+        self.shared.close();
+        for accepting in self.accepting.drain(..) {
+            let _ = accepting.join();
+        }
+    }
+}
+
 impl Shared {
-    fn redeem(&self, code: &Code) -> Result<(SiteId, Token), Refusal> {
+    fn redeem(&self, code: &Code, session: TcpStream) -> Result<(SiteId, Token), Refusal> {
         let mut registry = self.registry.lock();
         let pairing = registry.pairings.remove(code).ok_or(Refusal::UnknownCode)?;
         let site = pairing.redeem(Instant::now())?;
         let token = Token::generate();
         let link = Link::Online {
             token: token.clone(),
+            session,
             idle: Vec::new(),
         };
+        // A re-pair drops the old pool, but a connection already spliced to a center
+        // is no longer in it and runs until one end closes. Ending live streams on a
+        // re-pair or a dropped agent is left to unit 2, with the video keepalive.
         registry.links.insert(site.clone(), link);
         Ok((site, token))
     }
@@ -135,7 +166,9 @@ impl Shared {
     fn join(&self, token: &Token, conn: TcpStream) -> Result<(), TcpStream> {
         let mut registry = self.registry.lock();
         let pool = registry.links.values_mut().find_map(|link| match link {
-            Link::Online { token: live, idle } if live == token => Some(idle),
+            Link::Online {
+                token: live, idle, ..
+            } if live == token => Some(idle),
             _ => None,
         });
         let Some(idle) = pool else {
@@ -146,8 +179,8 @@ impl Shared {
         Ok(())
     }
 
-    fn take(&self, site: &SiteId) -> Option<TcpStream> {
-        let deadline = Instant::now() + wire::POOL_WAIT;
+    /// Waits until `deadline` for the site's pool to hold a connection.
+    fn take(&self, site: &SiteId, deadline: Instant) -> Option<TcpStream> {
         let mut registry = self.registry.lock();
         loop {
             let Some(Link::Online { idle, .. }) = registry.links.get_mut(site) else {
@@ -167,9 +200,24 @@ impl Shared {
         if let Some(link) = registry.links.get_mut(site)
             && matches!(link, Link::Online { token: live, .. } if live == token)
         {
+            // Drops the pool. Connections already spliced run on (see `redeem`).
             *link = Link::Offline;
             self.pooled.notify_all();
         }
+    }
+
+    /// Stops the accept loops and lets go of every agent. Sessions are shut down so
+    /// their threads end, pools close, and waiting centers are refused.
+    fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        let mut registry = self.registry.lock();
+        registry.pairings.clear();
+        for (_, link) in registry.links.drain() {
+            if let Link::Online { session, .. } = link {
+                let _ = session.shutdown(Shutdown::Both);
+            }
+        }
+        self.pooled.notify_all();
     }
 }
 
@@ -177,20 +225,26 @@ fn serve_each(
     listener: TcpListener,
     shared: &Arc<Shared>,
     serve: fn(&Shared, TcpStream) -> io::Result<()>,
-) {
+) -> JoinHandle<()> {
     let shared = Arc::clone(shared);
     thread::spawn(move || {
-        for conn in listener.incoming().flatten() {
-            let shared = Arc::clone(&shared);
-            thread::spawn(move || serve(&shared, conn));
+        while !shared.closed.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((conn, _)) if conn.set_nonblocking(false).is_ok() => {
+                    let shared = Arc::clone(&shared);
+                    thread::spawn(move || serve(&shared, conn));
+                }
+                Ok(_) => {}
+                Err(_) => thread::sleep(ACCEPT_POLL),
+            }
         }
-    });
+    })
 }
 
 fn serve_agent(shared: &Shared, mut conn: TcpStream) -> io::Result<()> {
     let hello = wire::read_line_within(&mut conn, wire::HANDSHAKE_TIMEOUT)?;
     match Hello::parse(&hello) {
-        Some(Hello::Pair(code)) => match shared.redeem(&code) {
+        Some(Hello::Pair(code)) => match shared.redeem(&code, conn.try_clone()?) {
             Ok((site, token)) => {
                 if wire::grant(&mut conn, token.as_str()).is_ok() {
                     let _ = io::copy(&mut conn, &mut io::sink());
@@ -213,13 +267,22 @@ fn serve_center(shared: &Shared, mut center: TcpStream) -> io::Result<()> {
     let Some(site) = wire::parse_site_request(&request) else {
         return wire::refuse(&mut center, Refusal::BadRequest);
     };
-    while let Some(mut agent) = shared.take(&site) {
-        if wire::write_line(&mut agent, wire::GO).is_ok() {
+    let deadline = Instant::now() + wire::POOL_WAIT;
+    while let Some(mut agent) = shared.take(&site, deadline) {
+        if acknowledges_go(&mut agent) {
             wire::grant(&mut center, "")?;
             return splice(center, agent);
         }
     }
     wire::refuse(&mut center, Refusal::Offline)
+}
+
+/// Whether the agent behind a pooled connection answers `GO` with `ACK`. A write
+/// alone proves nothing: it lands in the local send buffer even when the agent is
+/// gone. The line read leaves every byte after `ACK` for the splice.
+fn acknowledges_go(agent: &mut TcpStream) -> bool {
+    wire::write_line(agent, wire::GO).is_ok()
+        && wire::read_line_within(agent, wire::ACK_TIMEOUT).is_ok_and(|line| line == wire::ACK)
 }
 
 fn splice(center: TcpStream, agent: TcpStream) -> io::Result<()> {

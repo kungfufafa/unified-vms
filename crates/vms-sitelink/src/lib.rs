@@ -8,8 +8,11 @@
 //!   `OK <token>` and holds this connection as the site's session. When it closes,
 //!   the site goes Offline.
 //! - An agent sends `JOIN <token>` to park an idle connection in the site's pool.
-//! - The center sends `SITE <site-id>`. The hub takes a parked connection, writes
-//!   `GO` on it, answers the center `OK`, and from then on only copies bytes.
+//! - The center sends `SITE <site-id>`. The hub takes a parked connection and writes
+//!   `GO` on it. The agent answers `ACK` on that connection, which proves it is still
+//!   there. Only then does the hub answer the center `OK`, and from then on it only
+//!   copies bytes. A parked connection that does not answer is dropped and the next
+//!   one is tried.
 
 mod agent;
 mod center;
