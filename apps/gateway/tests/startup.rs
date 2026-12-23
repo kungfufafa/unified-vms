@@ -17,6 +17,20 @@ fn tls_certificate_and_key_must_be_supplied_together() {
     }
 }
 
+#[test]
+fn site_link_listener_refuses_an_address_off_this_machine() {
+    let output = Command::new(env!("CARGO_BIN_EXE_unified-vms-gateway"))
+        .args(["--site-link-listen", "0.0.0.0:8090"])
+        .env_remove("VMS_SITELINK_LISTEN")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("the Site Link listener needs a loopback address")
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn shutdown_signals_exit_cleanly_and_rejected_browser_dsn_is_not_logged() {

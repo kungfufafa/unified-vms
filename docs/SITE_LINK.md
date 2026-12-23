@@ -76,6 +76,12 @@ center speaks HTTP over its side; the hub moves bytes and knows nothing of HTTP.
   time that does not depend on the guess.
 - No device credential ever reaches the hub. Device passwords stay at the agent, as
   they do in the gateway today.
+- The shop gateway trusts the tunnel, so the center needs no sign-in per site. The agent's
+  `proxy_to` targets the gateway's Site Link listener (`--site-link-listen` or
+  `VMS_SITELINK_LISTEN`), which binds only a loopback address. A request there without a
+  sign-in is served as the read-only owner: live video, recordings and snapshots of every
+  camera, but no management, export, PTZ or audit log. The session never expires. The
+  gateway's normal listener still requires a sign-in.
 
 ## Sequenced units (each ends in a check)
 

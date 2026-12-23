@@ -1244,7 +1244,7 @@ mod tests {
                 unified_vms_gateway::Gateway::new(app, false, &data, &MemorySecretStore::default());
             let stop = Arc::new(AtomicBool::new(false));
             let flag = stop.clone();
-            let worker = thread::spawn(move || gateway.serve_until(server, &flag).unwrap());
+            let worker = thread::spawn(move || gateway.serve_until(server, None, &flag).unwrap());
             let recorder = recorder(0).unwrap();
             Lab {
                 vendor: synthetic,

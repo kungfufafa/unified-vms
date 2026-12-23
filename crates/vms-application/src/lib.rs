@@ -98,7 +98,13 @@ struct SignedIn {
     login: LoginId,
     user: User,
     grants: Vec<Grant>,
+    /// Whether `user` is a stored account, whose grants are re-read; the read-only owner is not.
+    stored: bool,
 }
+
+/// Id and username of the read-only owner, the account a Site Link connection is served as.
+/// It exists only in memory (see [`AppService::read_only_owner_session`]).
+pub const READ_ONLY_OWNER: &str = "site-link-owner";
 
 /// One login of one [`AppService`], equal only to its own clones. Re-reading the grants
 /// keeps it; signing out or in again ends it, so work that outlives a vendor call can tell
@@ -217,6 +223,35 @@ impl AppService {
             account_video_holds: Arc::clone(&self.account_video_holds),
             account_links: Mutex::new(Vec::new()),
         }
+    }
+
+    /// An isolated session signed in, with no password, as the read-only owner: an operator
+    /// with a global grant for exactly the operator ceiling (live, recordings, snapshots), so
+    /// management, export, PTZ and the audit log are denied. Nothing is written to the database.
+    pub fn read_only_owner_session(&self) -> Self {
+        let user = User {
+            id: UserId::from_raw(READ_ONLY_OWNER),
+            username: READ_ONLY_OWNER.into(),
+            display_name: "Site Link owner".into(),
+            role: Role::Operator,
+            disabled: false,
+        };
+        let grants = [Action::ViewLive, Action::ViewRecording, Action::Snapshot]
+            .into_iter()
+            .map(|action| Grant {
+                user_id: user.id.clone(),
+                scope: Scope::Global,
+                action,
+            })
+            .collect();
+        let app = self.isolated_session();
+        app.replace_login(Some(SignedIn {
+            login: LoginId(Arc::new(())),
+            user,
+            grants,
+            stored: false,
+        }));
+        app
     }
 
     pub fn secret_backend(&self) -> &'static str {
@@ -441,6 +476,7 @@ impl AppService {
             login: LoginId(Arc::new(())),
             user: session.user.clone(),
             grants: session.grants.clone(),
+            stored: true,
         }));
         *self.session_checked.lock() = Some(Instant::now());
         Ok(session)
@@ -471,6 +507,7 @@ impl AppService {
             .session
             .read()
             .as_ref()
+            .filter(|s| s.stored)
             .map(|s| (s.login.clone(), s.user.id.clone()))
         else {
             return;
@@ -486,6 +523,7 @@ impl AppService {
                     login: login.clone(),
                     user,
                     grants,
+                    stored: true,
                 }),
                 _ => None,
             }
@@ -2085,6 +2123,39 @@ mod tests {
         svc.logout();
         svc.login("op2", PW).unwrap();
         assert!(svc.users().is_err(), "supervisors cannot manage users");
+    }
+
+    #[test]
+    fn read_only_owner_views_every_site_and_manages_nothing() {
+        let svc = service();
+        let (site, _) = add_device(&svc, Vendor::GenericRtsp);
+        let users = svc.users().unwrap();
+        let owner = svc.read_only_owner_session();
+
+        // Sessions re-read their account on every check in tests; this one must survive it.
+        for _ in 0..2 {
+            assert_eq!(owner.current_user().unwrap().username, READ_ONLY_OWNER);
+        }
+        assert_eq!(owner.sites().unwrap(), vec![site.clone()]);
+        let target = AccessTarget::site(site.id);
+        for action in [Action::ViewLive, Action::ViewRecording, Action::Snapshot] {
+            owner.authorize(action, &target).unwrap();
+        }
+        for action in [
+            Action::Export,
+            Action::Ptz,
+            Action::ManageDevice,
+            Action::ManageUsers,
+            Action::ViewAudit,
+        ] {
+            assert!(matches!(
+                owner.authorize(action, &target),
+                Err(VmsError::PermissionDenied { .. })
+            ));
+        }
+        assert!(owner.users().is_err());
+        assert_eq!(svc.users().unwrap(), users, "no account is stored");
+        assert_eq!(svc.current_user().unwrap().username, "admin");
     }
 
     #[test]
