@@ -96,7 +96,9 @@ center speaks HTTP over its side; the hub moves bytes and knows nothing of HTTP.
    listener: `request_code` and `site_status`, authenticated by the owner token like
    `dial_site` and `forward_site`.
 4. Agent packaging (Windows, macOS, Linux) and the shop installer with the code baked
-   in; a hub deployment guide.
+   in; a hub deployment guide. The `sitelink-hub` and `sitelink-agent` binaries
+   (`apps/sitelink`) and a loopback guide ([SITE_LINK_DEPLOY.md](SITE_LINK_DEPLOY.md)) are
+   the first step.
 5. Reconnect, liveness, many sites, auth hardening, agent auto-update.
 
 ## Slice boundary — unit 1 acceptance

@@ -7644,6 +7644,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "unified-vms-sitelink"
+version = "0.1.7"
+dependencies = [
+ "ctrlc",
+ "signal-hook",
+ "tracing",
+ "tracing-subscriber",
+ "vms-domain",
+ "vms-sitelink",
+ "zeroize",
+]
+
+[[package]]
 name = "untrusted"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

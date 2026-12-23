@@ -1,0 +1,32 @@
+[package]
+name = "unified-vms-sitelink"
+description = "The Site Link hub and shop agent as runnable binaries"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sitelink-hub"
+path = "src/bin/hub.rs"
+
+[[bin]]
+name = "sitelink-agent"
+path = "src/bin/agent.rs"
+
+[dependencies]
+vms-sitelink.workspace = true
+vms-domain.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = { version = "0.3", default-features = false }
+
+[target.'cfg(not(unix))'.dependencies]
+ctrlc = "3.5"
+
+[lints]
+workspace = true
