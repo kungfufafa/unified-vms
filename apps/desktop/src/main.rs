@@ -35,6 +35,11 @@ mod root;
 mod settings_ui;
 mod setup_transfer;
 mod sidebar;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the desktop opens a Fleet next")
+)]
+mod site_fleet;
 mod smartpss;
 mod telemetry;
 mod text_input;

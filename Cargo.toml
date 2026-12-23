@@ -49,6 +49,7 @@ vms-recording = { path = "crates/vms-recording" }
 vms-storage = { path = "crates/vms-storage" }
 vms-security = { path = "crates/vms-security" }
 vms-diagnostics = { path = "crates/vms-diagnostics" }
+vms-sitelink = { path = "crates/vms-sitelink" }
 
 # GPUI is pre-1.0: pin the exact tested release (ADR-002).
 gpui = "=0.2.2"

@@ -18,6 +18,7 @@ vms-application.workspace = true
 vms-domain.workspace = true
 vms-media.workspace = true
 vms-security.workspace = true
+vms-sitelink.workspace = true
 vms-storage.workspace = true
 vms-vendors.workspace = true
 gpui.workspace = true

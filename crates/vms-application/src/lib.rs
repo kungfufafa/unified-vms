@@ -106,6 +106,22 @@ struct SignedIn {
 /// It exists only in memory (see [`AppService::read_only_owner_session`]).
 pub const READ_ONLY_OWNER: &str = "site-link-owner";
 
+/// What the read-only owner may do on every camera: the operator ceiling of live video,
+/// recordings and snapshots. Management, export, PTZ and the audit log stay denied.
+pub const READ_ONLY_OWNER_ACTIONS: [Action; 3] =
+    [Action::ViewLive, Action::ViewRecording, Action::Snapshot];
+
+/// The read-only owner as a user.
+pub fn read_only_owner() -> User {
+    User {
+        id: UserId::from_raw(READ_ONLY_OWNER),
+        username: READ_ONLY_OWNER.into(),
+        display_name: "Site Link owner".into(),
+        role: Role::Operator,
+        disabled: false,
+    }
+}
+
 /// One login of one [`AppService`], equal only to its own clones. Re-reading the grants
 /// keeps it; signing out or in again ends it, so work that outlives a vendor call can tell
 /// whether the login that started it still holds.
@@ -229,14 +245,8 @@ impl AppService {
     /// with a global grant for exactly the operator ceiling (live, recordings, snapshots), so
     /// management, export, PTZ and the audit log are denied. Nothing is written to the database.
     pub fn read_only_owner_session(&self) -> Self {
-        let user = User {
-            id: UserId::from_raw(READ_ONLY_OWNER),
-            username: READ_ONLY_OWNER.into(),
-            display_name: "Site Link owner".into(),
-            role: Role::Operator,
-            disabled: false,
-        };
-        let grants = [Action::ViewLive, Action::ViewRecording, Action::Snapshot]
+        let user = read_only_owner();
+        let grants = READ_ONLY_OWNER_ACTIONS
             .into_iter()
             .map(|action| Grant {
                 user_id: user.id.clone(),

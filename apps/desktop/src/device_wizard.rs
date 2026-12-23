@@ -1818,7 +1818,7 @@ impl Root {
                 crate::backend::Backend::Remote(gateway) => {
                     Some((gateway.clone(), draft.id.clone()))
                 }
-                crate::backend::Backend::Local(_) => None,
+                crate::backend::Backend::Local(_) | crate::backend::Backend::Fleet(_) => None,
             },
             stop: Arc::new(AtomicBool::new(false)),
         };

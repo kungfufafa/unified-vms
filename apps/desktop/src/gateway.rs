@@ -216,10 +216,6 @@ impl Gateway {
 
     /// Views the gateway behind the Site Link listener at `address` as its read-only owner,
     /// with no sign-in. A listener that needs a sign-in refuses it as `Unauthenticated`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Fleet of Site Link views calls it next")
-    )]
     pub fn connect_read_only(address: &str) -> VmsResult<Self> {
         let mut gateway = Self::new(address)?;
         let catalog = decode(gateway.request("/api/catalog", Some(&Auth::ReadOnly), None, None))?;

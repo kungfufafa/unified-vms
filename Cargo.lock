@@ -7604,6 +7604,7 @@ dependencies = [
  "vms-media",
  "vms-security",
  "vms-simulator",
+ "vms-sitelink",
  "vms-storage",
  "vms-vendors",
 ]
