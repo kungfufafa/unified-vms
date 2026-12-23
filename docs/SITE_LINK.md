@@ -29,8 +29,12 @@ a Dahua-issued service identity; Site Link needs only a hub the owner runs.
 - **Hub** = a small reachable relay the owner runs once (a cheap VPS or an always-on
   office box). It accepts agent reverse-connections, pairs each to a site by code, and
   proxies center to agent per site. The hub never parses HTTP; it splices bytes.
-- **Center** = the desktop or web, unchanged except that the origin for a remote site
-  becomes `https://<hub>/s/<site>/...`.
+- **Center** = the desktop or web, unchanged. For a remote site it runs a small loopback
+  forwarder (`forward_site` -> `SiteForward`): the site's gateway origin becomes
+  `http://127.0.0.1:<port>`, and every connection to that port is tunnelled to the hub by
+  site (`dial_site` + `splice`). A loopback origin means the HTTP client is untouched and
+  the HTTPS-for-non-loopback rule never trips. Transport TLS later wraps the
+  forwarder-to-hub hop only, never the loopback hop.
 
 ## Data shapes
 
