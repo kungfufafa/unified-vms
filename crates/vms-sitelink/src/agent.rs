@@ -1,8 +1,8 @@
-use crate::LinkError;
 use crate::code::{Code, Token};
+use crate::tls::Wire;
 use crate::wire::{self, Hello};
-use std::io;
-use std::net::{SocketAddr, TcpStream};
+use crate::{CertPin, LinkError};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -14,31 +14,47 @@ const POOL: usize = 4;
 const RETRY_FIRST: Duration = Duration::from_millis(50);
 const RETRY_MAX: Duration = Duration::from_secs(1);
 
-type Backend = Arc<dyn Fn(TcpStream) + Send + Sync>;
+type Backend = Arc<dyn Fn(Wire) + Send + Sync>;
 
 /// A site's end of the tunnel. It keeps a pool of idle connections at the hub and
 /// hands each one the hub splices to a center to `backend`. Dropping it ends the
 /// session, and the hub then reports the site Offline.
 #[derive(Debug)]
 pub struct Agent {
-    _session: TcpStream,
+    _session: Wire,
     dropped: Arc<AtomicBool>,
 }
 
+/// Where a park worker dials: the hub's agent address and the pin its certificate must
+/// match, or `None` for a plaintext hub.
+#[derive(Clone)]
+struct Dial {
+    hub: SocketAddr,
+    pin: Option<CertPin>,
+}
+
 impl Agent {
+    /// With `pin`, every connection to the hub is TLS that trusts only the certificate
+    /// the pin names. With `None`, connections are plaintext, for a hub bound without an
+    /// identity.
     pub fn connect(
         hub: SocketAddr,
+        pin: Option<&CertPin>,
         code: &Code,
-        backend: impl Fn(TcpStream) + Send + Sync + 'static,
+        backend: impl Fn(Wire) + Send + Sync + 'static,
     ) -> Result<Self, LinkError> {
-        let mut session = TcpStream::connect(hub)?;
+        let mut session = Wire::connect(hub, pin)?;
         wire::write_line(&mut session, &Hello::Pair(code.clone()).to_string())?;
         let token = Token::from_wire(&wire::read_reply(&mut session)?);
+        let dial = Dial {
+            hub,
+            pin: pin.cloned(),
+        };
         let backend: Backend = Arc::new(backend);
         let dropped = Arc::new(AtomicBool::new(false));
         for _ in 0..POOL {
             park(
-                hub,
+                dial.clone(),
                 token.clone(),
                 Arc::clone(&backend),
                 Arc::clone(&dropped),
@@ -62,13 +78,13 @@ impl Drop for Agent {
 /// before `GO` is dialled again after a pause, so a drained pool refills while the
 /// session lives. The worker stops once the agent is dropped or the hub refuses
 /// the token.
-fn park(hub: SocketAddr, token: Token, backend: Backend, dropped: Arc<AtomicBool>) {
+fn park(dial: Dial, token: Token, backend: Backend, dropped: Arc<AtomicBool>) {
     thread::spawn(move || {
         let mut pause = RETRY_FIRST;
         while !dropped.load(Ordering::Relaxed) {
-            match wait_for_go(hub, &token) {
+            match wait_for_go(&dial, &token) {
                 Ok(Some(conn)) => {
-                    park(hub, token, Arc::clone(&backend), dropped);
+                    park(dial, token, Arc::clone(&backend), dropped);
                     backend(conn);
                     return;
                 }
@@ -85,8 +101,8 @@ fn park(hub: SocketAddr, token: Token, backend: Backend, dropped: Arc<AtomicBool
 /// Parks a connection, waits for `GO`, and answers `ACK` so the hub knows this end
 /// is alive before it hands the connection to a center. `None` when the hub refuses
 /// the token: the session is over, and no retry can bring it back.
-fn wait_for_go(hub: SocketAddr, token: &Token) -> io::Result<Option<TcpStream>> {
-    let mut conn = TcpStream::connect(hub)?;
+fn wait_for_go(dial: &Dial, token: &Token) -> Result<Option<Wire>, LinkError> {
+    let mut conn = Wire::connect(dial.hub, dial.pin.as_ref())?;
     wire::write_line(&mut conn, &Hello::Join(token.clone()).to_string())?;
     if wire::read_line(&mut conn)? != wire::GO {
         return Ok(None);

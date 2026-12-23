@@ -1,9 +1,9 @@
-use crate::LinkState;
 use crate::code::{Code, OwnerToken, Token};
+use crate::tls::Wire;
+use crate::{CertPin, LinkState};
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use vms_domain::SiteId;
 
 const MAX_LINE: usize = 128;
@@ -40,6 +40,9 @@ pub enum LinkError {
     Refused(Refusal),
     #[error("hub sent an unexpected reply")]
     Protocol,
+    /// The hub's certificate is not the pinned one, so nothing was sent to it.
+    #[error("the hub presented certificate {presented}, not the pinned one")]
+    WrongCertificate { presented: CertPin },
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -171,7 +174,7 @@ pub(crate) fn refuse(stream: &mut impl Write, refusal: Refusal) -> io::Result<()
 }
 
 /// Reads the hub's answer: the detail after `OK`, or the refusal after `ERR`.
-pub(crate) fn read_reply(stream: &mut TcpStream) -> Result<String, LinkError> {
+pub(crate) fn read_reply(stream: &mut Wire) -> Result<String, LinkError> {
     let line = read_line_within(stream, REPLY_TIMEOUT)?;
     let (verb, detail) = line.split_once(' ').unwrap_or((line.as_str(), ""));
     match verb {
@@ -201,39 +204,16 @@ pub(crate) fn read_line(stream: &mut impl Read) -> io::Result<String> {
 }
 
 /// Reads one line that must arrive whole within `timeout`, however the peer paces it.
-/// The stream's read timeout is cleared afterwards, even when the read fails.
-pub(crate) fn read_line_within(stream: &mut TcpStream, timeout: Duration) -> io::Result<String> {
-    let deadline = Instant::now() + timeout;
-    let read = read_line(&mut Until { stream, deadline });
-    let restored = stream.set_read_timeout(None);
-    let line = read?;
-    restored?;
-    Ok(line)
-}
-
-/// A stream whose every read waits only for what is left until `deadline`, so a peer
-/// that drips one byte at a time cannot stretch a line past it.
-struct Until<'a> {
-    stream: &'a mut TcpStream,
-    deadline: Instant,
-}
-
-impl Read for Until<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        self.stream.set_read_timeout(Some(left))?;
-        self.stream.read(buf)
-    }
+pub(crate) fn read_line_within(stream: &mut Wire, timeout: Duration) -> io::Result<String> {
+    stream.within(timeout, read_line)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::thread;
+    use std::time::Instant;
 
     #[test]
     fn a_line_dripped_inside_each_read_timeout_still_ends_at_the_deadline() {
@@ -241,7 +221,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let mut peer = TcpStream::connect(listener.local_addr().expect("address")).expect("dial");
         peer.set_nodelay(true).expect("no delay");
-        let (mut conn, _) = listener.accept().expect("accept");
+        let (conn, _) = listener.accept().expect("accept");
         thread::spawn(move || {
             while peer.write_all(b"P").is_ok() {
                 thread::sleep(TIMEOUT / 4);
@@ -249,7 +229,7 @@ mod tests {
         });
 
         let started = Instant::now();
-        let read = read_line_within(&mut conn, TIMEOUT);
+        let read = read_line_within(&mut Wire::plain(conn), TIMEOUT);
 
         assert!(read.is_err(), "{read:?}");
         assert!(started.elapsed() < TIMEOUT * 2, "{:?}", started.elapsed());

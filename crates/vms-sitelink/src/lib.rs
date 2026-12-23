@@ -1,6 +1,11 @@
 //! Site Link reverse tunnel (docs/SITE_LINK.md, unit 1): a hub that makes an agent
 //! behind NAT reachable from the center, keyed by site.
 //!
+//! A hub bound with a [`HubIdentity`] speaks only TLS on both listeners. Agents and the
+//! center pin its certificate's fingerprint, a [`CertPin`], and send the lines below only
+//! once the handshake shows the hub holds that certificate. A hub bound without one speaks
+//! plaintext, for tests.
+//!
 //! Every connection opens with one newline-terminated line, and refusals are
 //! `ERR <reason>`:
 //!
@@ -31,6 +36,7 @@ mod forward;
 mod hub;
 mod proxy;
 mod throttle;
+mod tls;
 mod wire;
 
 pub use agent::Agent;
@@ -39,4 +45,5 @@ pub use code::{Code, InvalidCode, InvalidOwnerToken, OwnerToken};
 pub use forward::{SiteForward, forward_site};
 pub use hub::{Hub, LinkState};
 pub use proxy::proxy_to;
+pub use tls::{CertPin, HubIdentity, IdentityPem, InvalidCertPin, InvalidIdentity, Wire};
 pub use wire::{LinkError, Refusal};

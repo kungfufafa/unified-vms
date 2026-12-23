@@ -58,7 +58,7 @@ impl Fleet {
     /// Adds `shop`, replacing any member for its site, and views it. A shop that does not
     /// answer joins offline. Fails only when no loopback port can be opened for it.
     pub fn join(&self, shop: Shop) -> VmsResult<()> {
-        let forward = forward_site(self.hub, self.owner.clone(), shop.site.clone())
+        let forward = forward_site(self.hub, None, self.owner.clone(), shop.site.clone())
             .map_err(|error| VmsError::Network(format!("Could not open a local port: {error}")))?;
         let gateway = view(forward.local_addr());
         let mut roster = self.write();
@@ -82,13 +82,14 @@ impl Fleet {
     /// A new site and a one-time code that pairs the next shop presenting it within `ttl`.
     pub fn mint(&self, ttl: Duration) -> VmsResult<(SiteId, Code)> {
         let site = SiteId::new();
-        let code = request_code(self.hub, &self.owner, &site, ttl).map_err(unreachable_hub)?;
+        let code =
+            request_code(self.hub, None, &self.owner, &site, ttl).map_err(unreachable_hub)?;
         Ok((site, code))
     }
 
     /// Whether `site`'s shop is paired with the hub right now.
     pub fn status(&self, site: &SiteId) -> VmsResult<LinkState> {
-        site_status(self.hub, &self.owner, site).map_err(unreachable_hub)
+        site_status(self.hub, None, &self.owner, site).map_err(unreachable_hub)
     }
 
     pub fn remove(&self, site: &SiteId) {
@@ -322,7 +323,7 @@ pub(crate) mod tests {
 
         /// Runs the shop's agent, paired at `hub` with the code the console was given.
         pub(crate) fn pair_with_code(&self, hub: &Hub, code: &Code) -> Agent {
-            Agent::connect(hub.agent_addr(), code, proxy_to(self.listener)).unwrap()
+            Agent::connect(hub.agent_addr(), None, code, proxy_to(self.listener)).unwrap()
         }
 
         pub(crate) fn close(self) {

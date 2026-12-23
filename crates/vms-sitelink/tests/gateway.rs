@@ -6,13 +6,18 @@ mod support;
 use std::io::Read;
 use std::net::TcpListener;
 use support::{
-    Center, Gateway, PATIENCE, camera_list, frames, link, owner, send_json, video_gateway,
+    Center, Gateway, PATIENCE, camera_list, frames, identity, link, owner, send_json, tls_link,
+    video_gateway,
 };
 use vms_domain::SiteId;
-use vms_sitelink::{Hub, dial_site};
+use vms_sitelink::{Hub, Wire, dial_site};
 
-fn dial(hub: &Hub, site: &SiteId) -> Center {
-    Center::over(dial_site(hub.center_addr(), &owner(), site).expect("site is online"))
+fn dial(hub: &Hub, site: &SiteId) -> Center<Wire> {
+    let stream = dial_site(hub.center_addr(), None, &owner(), site).expect("site is online");
+    stream
+        .set_read_timeout(Some(PATIENCE))
+        .expect("read timeout");
+    Center::over(stream)
 }
 
 #[test]
@@ -71,7 +76,7 @@ fn a_gateway_that_is_down_closes_the_center_stream() {
         .and_then(|listener| listener.local_addr())
         .expect("a free port");
     let (hub, _agent, site) = link(down);
-    let mut center = dial_site(hub.center_addr(), &owner(), &site).expect("site is online");
+    let mut center = dial_site(hub.center_addr(), None, &owner(), &site).expect("site is online");
     center
         .set_read_timeout(Some(PATIENCE))
         .expect("read timeout");
@@ -79,4 +84,29 @@ fn a_gateway_that_is_down_closes_the_center_stream() {
     let read = center.read(&mut [0; 64]).map_err(|e| e.kind());
 
     assert_eq!(read, Ok(0));
+}
+
+#[test]
+fn a_request_through_a_tls_hub_returns_the_gateways_response_intact() {
+    let gateway = Gateway::serve(|path, out| send_json(out, &camera_list(path)));
+    let identity = identity();
+    let (hub, _agent, site) = tls_link(&identity, gateway.addr);
+    let pin = Some(identity.fingerprint());
+    let stream = dial_site(hub.center_addr(), pin, &owner(), &site).expect("site is online");
+    stream
+        .set_read_timeout(Some(PATIENCE))
+        .expect("read timeout");
+    let mut center = Center::over(stream);
+
+    for path in ["/api/sites", "/api/cameras"] {
+        let head = center.get(path);
+        let body = center.body(&head);
+
+        assert_eq!(head.status, 200, "{path}");
+        assert_eq!(
+            String::from_utf8(body).expect("utf-8 body"),
+            camera_list(path)
+        );
+    }
+    assert_eq!(gateway.connections_accepted(), 1);
 }

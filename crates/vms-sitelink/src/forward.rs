@@ -2,6 +2,7 @@ use crate::center::dial_site;
 use crate::code::OwnerToken;
 use crate::hub::{Listening, serve_each};
 use crate::proxy::splice;
+use crate::tls::{CertPin, Wire};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -24,15 +25,18 @@ pub struct SiteForward {
 #[derive(Debug)]
 struct Route {
     center_addr: SocketAddr,
+    pin: Option<CertPin>,
     owner: OwnerToken,
     site: SiteId,
     closed: AtomicBool,
 }
 
 /// Opens a [`SiteForward`] to `site` through the hub's center listener at
-/// `center_addr`, presenting `owner` on every connection it forwards.
+/// `center_addr`, presenting `owner` on every connection it forwards. With `pin`, each
+/// connection to the hub is TLS that trusts only the certificate the pin names.
 pub fn forward_site(
     center_addr: SocketAddr,
+    pin: Option<CertPin>,
     owner: OwnerToken,
     site: SiteId,
 ) -> io::Result<SiteForward> {
@@ -41,6 +45,7 @@ pub fn forward_site(
     listener.set_nonblocking(true)?;
     let route = Arc::new(Route {
         center_addr,
+        pin,
         owner,
         site,
         closed: AtomicBool::new(false),
@@ -75,8 +80,13 @@ impl Listening for Route {
 }
 
 fn forward(route: &Route, local: TcpStream, _peer: SocketAddr) -> io::Result<()> {
-    match dial_site(route.center_addr, &route.owner, &route.site) {
-        Ok(tunnel) => splice(local, tunnel),
+    match dial_site(
+        route.center_addr,
+        route.pin.as_ref(),
+        &route.owner,
+        &route.site,
+    ) {
+        Ok(tunnel) => splice(Wire::plain(local), tunnel),
         Err(_) => Ok(()),
     }
 }

@@ -2,7 +2,7 @@
 //! reading a site's status, authenticated by the owner token like a site's stream.
 
 use std::fmt::Debug;
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -40,17 +40,22 @@ fn hub() -> Hub {
     Hub::bind("127.0.0.1:0", "127.0.0.1:0", owner()).expect("bind hub on loopback")
 }
 
-fn echo(mut stream: TcpStream) {
-    let mut reader = stream.try_clone().expect("clone agent stream");
-    let _ = io::copy(&mut reader, &mut stream);
+/// Sends back every byte the center sends, until it ends its side.
+fn echo(mut stream: impl Read + Write) {
+    let mut buf = [0; 4096];
+    while let Ok(n @ 1..) = stream.read(&mut buf) {
+        if stream.write_all(&buf[..n]).is_err() {
+            return;
+        }
+    }
 }
 
 fn mint(hub: &Hub, site: &SiteId, ttl: Duration) -> Code {
-    request_code(hub.center_addr(), &owner(), site, ttl).expect("hub mints a code")
+    request_code(hub.center_addr(), None, &owner(), site, ttl).expect("hub mints a code")
 }
 
 fn status(hub: &Hub, site: &SiteId) -> LinkState {
-    site_status(hub.center_addr(), &owner(), site).expect("hub reads the status")
+    site_status(hub.center_addr(), None, &owner(), site).expect("hub reads the status")
 }
 
 fn wait_for_status(hub: &Hub, site: &SiteId, state: LinkState) -> LinkState {
@@ -62,7 +67,7 @@ fn wait_for_status(hub: &Hub, site: &SiteId, state: LinkState) -> LinkState {
 }
 
 fn round_trip(hub: &Hub, site: &SiteId, request: &[u8]) -> Vec<u8> {
-    let mut stream = dial_site(hub.center_addr(), &owner(), site).expect("site is online");
+    let mut stream = dial_site(hub.center_addr(), None, &owner(), site).expect("site is online");
     stream
         .set_read_timeout(Some(PATIENCE))
         .expect("read timeout");
@@ -106,7 +111,7 @@ fn a_minted_code_pairs_an_agent_and_status_follows_its_link() {
     let code = mint(&hub, &site, TTL);
     assert_eq!(status(&hub, &site), LinkState::Pending);
 
-    let agent = Agent::connect(hub.agent_addr(), &code, echo).expect("the minted code pairs");
+    let agent = Agent::connect(hub.agent_addr(), None, &code, echo).expect("the minted code pairs");
     assert_eq!(status(&hub, &site), LinkState::Online);
     assert_eq!(round_trip(&hub, &site, b"through"), b"through");
 
@@ -122,9 +127,9 @@ fn a_minted_code_pairs_only_once() {
     let hub = hub();
     let site = SiteId::new();
     let code = mint(&hub, &site, TTL);
-    let _agent = Agent::connect(hub.agent_addr(), &code, echo).expect("first use pairs");
+    let _agent = Agent::connect(hub.agent_addr(), None, &code, echo).expect("first use pairs");
 
-    let reused = Agent::connect(hub.agent_addr(), &code, echo);
+    let reused = Agent::connect(hub.agent_addr(), None, &code, echo);
 
     assert!(
         matches!(reused, Err(LinkError::Refused(Refusal::UnknownCode))),
@@ -139,7 +144,7 @@ fn a_minted_code_expires_after_its_ttl() {
     let site = SiteId::new();
     let code = mint(&hub, &site, Duration::ZERO);
 
-    let refused = Agent::connect(hub.agent_addr(), &code, echo);
+    let refused = Agent::connect(hub.agent_addr(), None, &code, echo);
 
     assert!(
         matches!(refused, Err(LinkError::Refused(Refusal::Expired))),
@@ -154,11 +159,12 @@ fn the_longest_owner_token_and_ttl_fit_a_request() {
     let hub = Hub::bind("127.0.0.1:0", "127.0.0.1:0", longest.clone()).expect("bind hub");
     let site = SiteId::new();
 
-    let code = request_code(hub.center_addr(), &longest, &site, Duration::MAX).expect("mints");
-    let _agent = Agent::connect(hub.agent_addr(), &code, echo).expect("the code pairs");
+    let code =
+        request_code(hub.center_addr(), None, &longest, &site, Duration::MAX).expect("mints");
+    let _agent = Agent::connect(hub.agent_addr(), None, &code, echo).expect("the code pairs");
 
     assert_eq!(
-        site_status(hub.center_addr(), &longest, &site).expect("reads status"),
+        site_status(hub.center_addr(), None, &longest, &site).expect("reads status"),
         LinkState::Online
     );
 }
@@ -174,13 +180,16 @@ fn a_site_the_hub_never_issued_a_code_for_reads_offline() {
 fn a_wrong_owner_token_is_refused_promptly_on_every_request() {
     let hub = hub();
     let online = SiteId::new();
-    let _agent = Agent::connect(hub.agent_addr(), &mint(&hub, &online, TTL), echo).expect("pairs");
+    let _agent =
+        Agent::connect(hub.agent_addr(), None, &mint(&hub, &online, TTL), echo).expect("pairs");
     let unminted = SiteId::new();
 
     for wrong in wrong_tokens() {
-        assert_unauthorized_promptly(|| dial_site(hub.center_addr(), &wrong, &online));
-        assert_unauthorized_promptly(|| request_code(hub.center_addr(), &wrong, &unminted, TTL));
-        assert_unauthorized_promptly(|| site_status(hub.center_addr(), &wrong, &online));
+        assert_unauthorized_promptly(|| dial_site(hub.center_addr(), None, &wrong, &online));
+        assert_unauthorized_promptly(|| {
+            request_code(hub.center_addr(), None, &wrong, &unminted, TTL)
+        });
+        assert_unauthorized_promptly(|| site_status(hub.center_addr(), None, &wrong, &online));
     }
 
     assert_eq!(hub.link_state(&unminted), None, "no code was issued");
@@ -191,7 +200,8 @@ fn a_wrong_owner_token_is_refused_promptly_on_every_request() {
 fn a_request_without_the_owner_token_is_refused() {
     let hub = hub();
     let site = SiteId::new();
-    let _agent = Agent::connect(hub.agent_addr(), &mint(&hub, &site, TTL), echo).expect("pairs");
+    let _agent =
+        Agent::connect(hub.agent_addr(), None, &mint(&hub, &site, TTL), echo).expect("pairs");
 
     for line in [
         format!("SITE {site}"),

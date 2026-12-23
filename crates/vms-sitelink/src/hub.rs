@@ -1,8 +1,10 @@
 use crate::code::{Code, OwnerToken, Token};
 use crate::proxy::splice;
 use crate::throttle::PairThrottle;
+use crate::tls::{HubIdentity, Wire};
 use crate::wire::{self, Hello, Refusal, Request};
 use parking_lot::{Condvar, Mutex};
+use rustls::ServerConfig;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -26,8 +28,9 @@ pub enum LinkState {
 
 /// A reverse TCP proxy keyed by site. Agents dial `agent_addr` and pair with a code.
 /// The center dials `center_addr` with the owner token, and names a site to get a raw
-/// byte stream to its agent, a pairing code for it, or its link state. Dropping it
-/// stops both listeners and closes every agent session and parked connection it holds.
+/// byte stream to its agent, a pairing code for it, or its link state. Bound with an
+/// identity, both listeners speak only TLS. Dropping it stops both listeners and closes
+/// every agent session and parked connection it holds.
 pub struct Hub {
     agent_addr: SocketAddr,
     center_addr: SocketAddr,
@@ -37,6 +40,8 @@ pub struct Hub {
 
 struct Shared {
     owner: OwnerToken,
+    /// `None` for a plaintext hub.
+    tls: Option<Arc<ServerConfig>>,
     registry: Mutex<Registry>,
     pooled: Condvar,
     closed: AtomicBool,
@@ -59,8 +64,9 @@ enum Link {
     Pending,
     Online {
         token: Token,
+        /// The session's TCP stream, held to shut it down. Its own thread reads it.
         session: TcpStream,
-        idle: Vec<TcpStream>,
+        idle: Vec<Wire>,
     },
     Offline,
 }
@@ -86,11 +92,32 @@ impl Link {
 }
 
 impl Hub {
-    /// Every request on `center_addr` must present `owner`.
+    /// A plaintext hub. Every request on `center_addr` must present `owner`.
     pub fn bind(
         agent_addr: impl ToSocketAddrs,
         center_addr: impl ToSocketAddrs,
         owner: OwnerToken,
+    ) -> io::Result<Self> {
+        Self::listen(agent_addr, center_addr, owner, None)
+    }
+
+    /// A hub whose listeners both speak only TLS and present `identity`. Agents and the
+    /// center pin its fingerprint. Every request on `center_addr` must present `owner`.
+    pub fn bind_tls(
+        agent_addr: impl ToSocketAddrs,
+        center_addr: impl ToSocketAddrs,
+        owner: OwnerToken,
+        identity: &HubIdentity,
+    ) -> io::Result<Self> {
+        let tls = Arc::clone(identity.config());
+        Self::listen(agent_addr, center_addr, owner, Some(tls))
+    }
+
+    fn listen(
+        agent_addr: impl ToSocketAddrs,
+        center_addr: impl ToSocketAddrs,
+        owner: OwnerToken,
+        tls: Option<Arc<ServerConfig>>,
     ) -> io::Result<Self> {
         let agents = TcpListener::bind(agent_addr)?;
         let centers = TcpListener::bind(center_addr)?;
@@ -100,6 +127,7 @@ impl Hub {
         centers.set_nonblocking(true)?;
         let shared = Arc::new(Shared {
             owner,
+            tls,
             registry: Mutex::default(),
             pooled: Condvar::new(),
             closed: AtomicBool::new(false),
@@ -201,7 +229,7 @@ impl Shared {
         Ok((site, token))
     }
 
-    fn join(&self, token: &Token, conn: TcpStream) -> Result<(), TcpStream> {
+    fn join(&self, token: &Token, conn: Wire) -> Result<(), Wire> {
         let mut registry = self.registry.lock();
         let pool = registry.links.values_mut().find_map(|link| match link {
             Link::Online {
@@ -218,7 +246,7 @@ impl Shared {
     }
 
     /// Waits until `deadline` for the site's pool to hold a connection.
-    fn take(&self, site: &SiteId, deadline: Instant) -> Option<TcpStream> {
+    fn take(&self, site: &SiteId, deadline: Instant) -> Option<Wire> {
         let mut registry = self.registry.lock();
         loop {
             let Some(Link::Online { idle, .. }) = registry.links.get_mut(site) else {
@@ -256,6 +284,20 @@ impl Shared {
             }
         }
         self.pooled.notify_all();
+    }
+
+    /// Completes the TLS handshake when the hub has an identity, then reads the peer's
+    /// first line. Both must finish within `HANDSHAKE_TIMEOUT` together, so a peer cannot
+    /// hold a connection open by stalling either.
+    fn greet(&self, conn: TcpStream) -> io::Result<(Wire, String)> {
+        let mut conn = Wire::plain(conn);
+        let line = conn.within(wire::HANDSHAKE_TIMEOUT, |conn| {
+            if let Some(tls) = &self.tls {
+                conn.accept_tls(tls)?;
+            }
+            wire::read_line(conn)
+        })?;
+        Ok((conn, line))
     }
 }
 
@@ -328,19 +370,21 @@ impl Drop for Slot {
     }
 }
 
-fn serve_agent(shared: &Shared, mut conn: TcpStream, peer: SocketAddr) -> io::Result<()> {
-    let hello = wire::read_line_within(&mut conn, wire::HANDSHAKE_TIMEOUT)?;
+fn serve_agent(shared: &Shared, conn: TcpStream, peer: SocketAddr) -> io::Result<()> {
+    let (mut conn, hello) = shared.greet(conn)?;
     match Hello::parse(&hello) {
-        Some(Hello::Pair(code)) => match shared.redeem(&code, peer.ip(), conn.try_clone()?) {
-            Ok((site, token)) => {
-                if wire::grant(&mut conn, token.as_str()).is_ok() {
-                    let _ = io::copy(&mut conn, &mut io::sink());
+        Some(Hello::Pair(code)) => {
+            match shared.redeem(&code, peer.ip(), conn.try_clone_socket()?) {
+                Ok((site, token)) => {
+                    if wire::grant(&mut conn, token.as_str()).is_ok() {
+                        let _ = io::copy(&mut conn, &mut io::sink());
+                    }
+                    shared.end(&site, &token);
+                    Ok(())
                 }
-                shared.end(&site, &token);
-                Ok(())
+                Err(refusal) => wire::refuse(&mut conn, refusal),
             }
-            Err(refusal) => wire::refuse(&mut conn, refusal),
-        },
+        }
         Some(Hello::Join(token)) => match shared.join(&token, conn) {
             Ok(()) => Ok(()),
             Err(mut conn) => wire::refuse(&mut conn, Refusal::Offline),
@@ -349,8 +393,8 @@ fn serve_agent(shared: &Shared, mut conn: TcpStream, peer: SocketAddr) -> io::Re
     }
 }
 
-fn serve_center(shared: &Shared, mut center: TcpStream, _peer: SocketAddr) -> io::Result<()> {
-    let line = wire::read_line_within(&mut center, wire::HANDSHAKE_TIMEOUT)?;
+fn serve_center(shared: &Shared, center: TcpStream, _peer: SocketAddr) -> io::Result<()> {
+    let (mut center, line) = shared.greet(center)?;
     match Request::parse(&line, &shared.owner) {
         Ok(Request::Site(site)) => open_site(shared, &site, center),
         Ok(Request::Mint { site, ttl }) => {
@@ -364,7 +408,7 @@ fn serve_center(shared: &Shared, mut center: TcpStream, _peer: SocketAddr) -> io
     }
 }
 
-fn open_site(shared: &Shared, site: &SiteId, mut center: TcpStream) -> io::Result<()> {
+fn open_site(shared: &Shared, site: &SiteId, mut center: Wire) -> io::Result<()> {
     let deadline = Instant::now() + wire::POOL_WAIT;
     while let Some(mut agent) = shared.take(site, deadline) {
         if acknowledges_go(&mut agent, deadline) {
@@ -382,7 +426,7 @@ fn open_site(shared: &Shared, site: &SiteId, mut center: TcpStream) -> io::Resul
 /// `ACK_TIMEOUT` and `deadline` pass. A write alone proves nothing: it lands in the
 /// local send buffer even when the agent is gone. The line read leaves every byte
 /// after `ACK` for the splice.
-fn acknowledges_go(agent: &mut TcpStream, deadline: Instant) -> bool {
+fn acknowledges_go(agent: &mut Wire, deadline: Instant) -> bool {
     let budget = deadline
         .saturating_duration_since(Instant::now())
         .min(wire::ACK_TIMEOUT);
@@ -451,5 +495,38 @@ mod tests {
         }
         shared.closed.store(true, Ordering::Relaxed);
         accepting.join().expect("accept loop");
+    }
+
+    #[test]
+    fn re_pairing_over_tls_ends_the_previous_agents_session() {
+        const TTL: Duration = Duration::from_secs(600);
+        let identity = HubIdentity::from_pem(&crate::IdentityPem::generate().expect("generate"))
+            .expect("identity");
+        let owner = OwnerToken::parse("site-link-test-owner-token").expect("owner token");
+        let hub = Hub::bind_tls("127.0.0.1:0", "127.0.0.1:0", owner, &identity).expect("bind");
+        let site = SiteId::new();
+        let pin = Some(identity.fingerprint());
+        let mut first = Wire::connect(hub.agent_addr(), pin).expect("handshake");
+        let code = hub.pair(site.clone(), TTL);
+        wire::write_line(&mut first, &Hello::Pair(code).to_string()).expect("pair");
+        wire::read_reply(&mut first).expect("token");
+
+        let _second = crate::Agent::connect(hub.agent_addr(), pin, &hub.pair(site, TTL), |_| {})
+            .expect("re-pair");
+
+        first
+            .set_read_timeout(Some(PATIENCE))
+            .expect("read timeout");
+        let read = first.read(&mut [0]).map_err(|error| error.kind());
+        assert!(
+            matches!(
+                read,
+                Ok(0)
+                    | Err(io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted)
+            ),
+            "{read:?}"
+        );
     }
 }

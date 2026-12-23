@@ -7649,9 +7649,11 @@ version = "0.1.7"
 dependencies = [
  "ctrlc",
  "signal-hook",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
  "vms-domain",
+ "vms-security",
  "vms-sitelink",
  "zeroize",
 ]
@@ -8001,10 +8003,16 @@ dependencies = [
 name = "vms-sitelink"
 version = "0.1.7"
 dependencies = [
+ "hex",
+ "mio",
  "parking_lot",
  "rand 0.8.8",
+ "rcgen",
+ "rustls 0.23.48",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "vms-domain",
+ "zeroize",
 ]
 
 [[package]]

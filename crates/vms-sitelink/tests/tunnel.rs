@@ -21,13 +21,18 @@ fn hub() -> Hub {
     Hub::bind("127.0.0.1:0", "127.0.0.1:0", owner()).expect("bind hub on loopback")
 }
 
-fn echo(mut stream: TcpStream) {
-    let mut reader = stream.try_clone().expect("clone agent stream");
-    let _ = io::copy(&mut reader, &mut stream);
+/// Sends back every byte the center sends, until it ends its side.
+fn echo(mut stream: impl Read + Write) {
+    let mut buf = [0; 4096];
+    while let Ok(n @ 1..) = stream.read(&mut buf) {
+        if stream.write_all(&buf[..n]).is_err() {
+            return;
+        }
+    }
 }
 
 fn round_trip(hub: &Hub, site: &SiteId, request: &[u8]) -> Vec<u8> {
-    let mut stream = dial_site(hub.center_addr(), &owner(), site).expect("site is online");
+    let mut stream = dial_site(hub.center_addr(), None, &owner(), site).expect("site is online");
     stream
         .set_read_timeout(Some(PATIENCE))
         .expect("read timeout");
@@ -57,7 +62,7 @@ fn other_code(code: &Code) -> Code {
 
 fn assert_offline_promptly(hub: &Hub, site: &SiteId) {
     let started = Instant::now();
-    let refused = dial_site(hub.center_addr(), &owner(), site);
+    let refused = dial_site(hub.center_addr(), None, &owner(), site);
     assert!(
         matches!(refused, Err(LinkError::Refused(Refusal::Offline))),
         "{refused:?}"
@@ -74,7 +79,7 @@ fn a_paired_request_reaches_the_agent_and_its_response_returns() {
     let hub = hub();
     let site = SiteId::new();
     let code = hub.pair(site.clone(), TTL);
-    let _agent = Agent::connect(hub.agent_addr(), &code, echo).expect("pairs");
+    let _agent = Agent::connect(hub.agent_addr(), None, &code, echo).expect("pairs");
 
     for n in 0..10 {
         let request = format!("GET /cameras/{n} HTTP/1.1\r\nHost: shop\r\n\r\n");
@@ -92,7 +97,7 @@ fn a_wrong_code_is_refused_and_the_site_never_comes_online() {
     let site = SiteId::new();
     let code = hub.pair(site.clone(), TTL);
 
-    let refused = Agent::connect(hub.agent_addr(), &other_code(&code), echo);
+    let refused = Agent::connect(hub.agent_addr(), None, &other_code(&code), echo);
 
     assert!(
         matches!(refused, Err(LinkError::Refused(Refusal::UnknownCode))),
@@ -108,7 +113,7 @@ fn an_expired_code_is_refused() {
     let site = SiteId::new();
     let code = hub.pair(site.clone(), Duration::ZERO);
 
-    let refused = Agent::connect(hub.agent_addr(), &code, echo);
+    let refused = Agent::connect(hub.agent_addr(), None, &code, echo);
 
     assert!(
         matches!(refused, Err(LinkError::Refused(Refusal::Expired))),
@@ -122,9 +127,9 @@ fn a_code_pairs_only_once() {
     let hub = hub();
     let site = SiteId::new();
     let code = hub.pair(site.clone(), TTL);
-    let _agent = Agent::connect(hub.agent_addr(), &code, echo).expect("first use pairs");
+    let _agent = Agent::connect(hub.agent_addr(), None, &code, echo).expect("first use pairs");
 
-    let reused = Agent::connect(hub.agent_addr(), &code, echo);
+    let reused = Agent::connect(hub.agent_addr(), None, &code, echo);
 
     assert!(
         matches!(reused, Err(LinkError::Refused(Refusal::UnknownCode))),
@@ -138,7 +143,7 @@ fn a_code_whose_ttl_outlasts_the_clock_pairs() {
     let site = SiteId::new();
     let code = hub.pair(site.clone(), Duration::MAX);
 
-    let _agent = Agent::connect(hub.agent_addr(), &code, echo).expect("pairs");
+    let _agent = Agent::connect(hub.agent_addr(), None, &code, echo).expect("pairs");
 
     assert_eq!(hub.link_state(&site), Some(LinkState::Online));
 }
@@ -152,14 +157,14 @@ fn an_address_that_keeps_failing_to_pair_is_refused_even_a_good_code() {
     let site = SiteId::new();
     let code = hub.pair(site.clone(), TTL);
     for _ in 0..MANY {
-        let refused = Agent::connect(hub.agent_addr(), &other_code(&code), echo);
+        let refused = Agent::connect(hub.agent_addr(), None, &other_code(&code), echo);
         assert!(
             matches!(refused, Err(LinkError::Refused(Refusal::UnknownCode))),
             "{refused:?}"
         );
     }
 
-    let refused = Agent::connect(hub.agent_addr(), &code, echo);
+    let refused = Agent::connect(hub.agent_addr(), None, &code, echo);
 
     assert!(
         matches!(refused, Err(LinkError::Refused(Refusal::UnknownCode))),
@@ -174,7 +179,7 @@ fn pairing_many_shops_from_one_address_is_never_limited() {
     for _ in 0..MANY {
         let site = SiteId::new();
         let code = hub.pair(site.clone(), TTL);
-        drop(Agent::connect(hub.agent_addr(), &code, echo).expect("pairs"));
+        drop(Agent::connect(hub.agent_addr(), None, &code, echo).expect("pairs"));
     }
 }
 
@@ -196,7 +201,7 @@ fn a_dropped_agent_goes_offline_and_a_fresh_pairing_restores_service() {
     let hub = hub();
     let site = SiteId::new();
     let agent =
-        Agent::connect(hub.agent_addr(), &hub.pair(site.clone(), TTL), echo).expect("pairs");
+        Agent::connect(hub.agent_addr(), None, &hub.pair(site.clone(), TTL), echo).expect("pairs");
     assert_eq!(round_trip(&hub, &site, b"before"), b"before");
 
     drop(agent);
@@ -207,8 +212,8 @@ fn a_dropped_agent_goes_offline_and_a_fresh_pairing_restores_service() {
     );
     assert_offline_promptly(&hub, &site);
 
-    let _agent =
-        Agent::connect(hub.agent_addr(), &hub.pair(site.clone(), TTL), echo).expect("re-pairs");
+    let _agent = Agent::connect(hub.agent_addr(), None, &hub.pair(site.clone(), TTL), echo)
+        .expect("re-pairs");
     assert_eq!(hub.link_state(&site), Some(LinkState::Online));
     assert_eq!(round_trip(&hub, &site, b"after"), b"after");
 }
@@ -359,7 +364,7 @@ fn a_site_whose_pooled_connections_are_all_dead_is_refused_without_hanging() {
     let _silent = join(&hub, &token);
 
     let started = Instant::now();
-    let refused = dial_site(hub.center_addr(), &owner(), &site);
+    let refused = dial_site(hub.center_addr(), None, &owner(), &site);
 
     assert!(
         matches!(refused, Err(LinkError::Refused(Refusal::Offline))),
@@ -382,7 +387,7 @@ fn a_pool_of_silent_connections_is_refused_within_the_pool_wait() {
     let _silent: Vec<TcpStream> = (0..6).map(|_| join(&hub, &token)).collect();
 
     let started = Instant::now();
-    let refused = dial_site(hub.center_addr(), &owner(), &site);
+    let refused = dial_site(hub.center_addr(), None, &owner(), &site);
 
     assert!(
         matches!(refused, Err(LinkError::Refused(Refusal::Offline))),
@@ -411,7 +416,8 @@ fn the_pool_refills_after_a_network_blip() {
     let hub = hub();
     let site = SiteId::new();
     let network = Network::to(hub.agent_addr());
-    let _agent = Agent::connect(network.addr, &hub.pair(site.clone(), TTL), echo).expect("pairs");
+    let _agent =
+        Agent::connect(network.addr, None, &hub.pair(site.clone(), TTL), echo).expect("pairs");
     assert_eq!(round_trip(&hub, &site, b"before"), b"before");
 
     network.blip(8);

@@ -11,7 +11,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use vms_domain::SiteId;
-use vms_sitelink::{Agent, Hub, OwnerToken, proxy_to};
+use vms_sitelink::{Agent, Hub, HubIdentity, IdentityPem, OwnerToken, proxy_to};
 
 const TTL: Duration = Duration::from_secs(600);
 pub const PATIENCE: Duration = Duration::from_secs(5);
@@ -111,26 +111,25 @@ fn read_head(reader: &mut impl BufRead) -> io::Result<Vec<String>> {
     }
 }
 
-/// The center's end of one connection to a site, speaking HTTP/1.1.
-pub struct Center {
-    requests: TcpStream,
-    responses: BufReader<TcpStream>,
+/// The center's end of one connection to a site, speaking HTTP/1.1. The caller sets the
+/// stream's read timeout.
+pub struct Center<S> {
+    responses: BufReader<S>,
 }
 
-impl Center {
-    pub fn over(stream: TcpStream) -> Self {
-        stream
-            .set_read_timeout(Some(PATIENCE))
-            .expect("read timeout");
-        let responses = BufReader::new(stream.try_clone().expect("clone center stream"));
+impl<S: Read + Write> Center<S> {
+    pub fn over(stream: S) -> Self {
         Self {
-            requests: stream,
-            responses,
+            responses: BufReader::new(stream),
         }
     }
 
     pub fn get(&mut self, path: &str) -> Head {
-        write!(self.requests, "GET {path} HTTP/1.1\r\nHost: shop\r\n\r\n").expect("send request");
+        write!(
+            self.responses.get_mut(),
+            "GET {path} HTTP/1.1\r\nHost: shop\r\n\r\n"
+        )
+        .expect("send request");
         let lines = read_head(&mut self.responses).expect("response head");
         let (status_line, fields) = lines.split_first().expect("status line");
         let status = status_line
@@ -211,7 +210,29 @@ pub fn link(gateway: SocketAddr) -> (Hub, Agent, SiteId) {
 /// Pairs `site` with an agent that proxies every tunnel connection to `gateway`.
 pub fn pair_agent(hub: &Hub, site: &SiteId, gateway: SocketAddr) -> Agent {
     let code = hub.pair(site.clone(), TTL);
-    Agent::connect(hub.agent_addr(), &code, proxy_to(gateway)).expect("pairs")
+    Agent::connect(hub.agent_addr(), None, &code, proxy_to(gateway)).expect("pairs")
+}
+
+/// A new identity, as the hub binary makes on its first start.
+pub fn identity() -> HubIdentity {
+    HubIdentity::from_pem(&IdentityPem::generate().expect("generate")).expect("identity")
+}
+
+/// A hub that speaks only TLS and presents `identity`, with a site whose agent pins the
+/// hub and proxies every tunnel connection to `gateway`.
+pub fn tls_link(identity: &HubIdentity, gateway: SocketAddr) -> (Hub, Agent, SiteId) {
+    let hub = Hub::bind_tls("127.0.0.1:0", "127.0.0.1:0", owner(), identity)
+        .expect("bind hub on loopback");
+    let site = SiteId::new();
+    let code = hub.pair(site.clone(), TTL);
+    let agent = Agent::connect(
+        hub.agent_addr(),
+        Some(identity.fingerprint()),
+        &code,
+        proxy_to(gateway),
+    )
+    .expect("pairs");
+    (hub, agent, site)
 }
 
 /// A camera list long enough to span many socket reads, naming the path it answers.

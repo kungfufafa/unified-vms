@@ -5,18 +5,23 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 use vms_domain::SiteId;
-use vms_sitelink::{LinkState, OwnerToken, dial_site, request_code, site_status};
+use vms_sitelink::{
+    CertPin, Code, Hub, LinkError, LinkState, OwnerToken, Refusal, dial_site, request_code,
+    site_status,
+};
 
 const OWNER: &str = "loopback-demo-owner-token";
 const REQUEST: &[u8] = b"GET /x HTTP/1.1\r\nHost: s\r\nConnection: close\r\n\r\n";
 const RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
 /// Generous, so a slow CI machine does not fail the test. A hang still ends in a failure.
 const DEADLINE: Duration = Duration::from_secs(30);
+const TTL: Duration = Duration::from_secs(60);
 
 /// A child process that is killed when dropped, so a failed assertion never leaves it
 /// running.
@@ -25,6 +30,21 @@ struct Running(Child);
 impl Running {
     fn spawn(command: &mut Command) -> Self {
         Self(command.spawn().unwrap())
+    }
+
+    /// How the process exited, once it does within `DEADLINE`.
+    fn exit_status(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "still running after {DEADLINE:?}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -35,35 +55,102 @@ impl Drop for Running {
     }
 }
 
-#[test]
-fn a_center_request_reaches_the_shop_gateway_through_the_hub_and_agent_binaries() {
-    let mut hub = Running::spawn(
-        Command::new(env!("CARGO_BIN_EXE_sitelink-hub"))
-            .args(["--agent-listen", "127.0.0.1:0"])
-            .args(["--center-listen", "127.0.0.1:0"])
-            .env("SITELINK_OWNER_TOKEN", OWNER)
-            .stdout(Stdio::piped()),
-    );
-    let (agent_addr, center_addr) = printed_addrs(hub.0.stdout.take().unwrap());
-    let owner = OwnerToken::parse(OWNER).unwrap();
-    let site = SiteId::new();
-    let code = request_code(center_addr, &owner, &site, Duration::from_secs(60)).unwrap();
-    let gateway = gateway_stub();
+/// A running `sitelink-hub` and what it printed once it listened.
+struct HubProcess {
+    process: Running,
+    agent_addr: SocketAddr,
+    center_addr: SocketAddr,
+    fingerprint: CertPin,
+    /// Every line the hub writes, on stdout or stderr.
+    output: mpsc::Receiver<String>,
+}
 
-    let mut agent = Running::spawn(
+impl HubProcess {
+    fn start(data_dir: &Path, args: &[&str]) -> Self {
+        let mut process = Running::spawn(
+            Command::new(env!("CARGO_BIN_EXE_sitelink-hub"))
+                .args(["--agent-listen", "127.0.0.1:0"])
+                .args(["--center-listen", "127.0.0.1:0"])
+                .arg("--data-dir")
+                .arg(data_dir)
+                .args(args)
+                .env("SITELINK_OWNER_TOKEN", OWNER)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        );
+        let (lines, output) = mpsc::channel();
+        let (printed, stdout) = mpsc::channel();
+        let stderr = process.0.stderr.take().unwrap();
+        let errors = lines.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let _ = errors.send(line);
+            }
+        });
+        let out = process.0.stdout.take().unwrap();
+        thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = printed.send(line.clone());
+                let _ = lines.send(line);
+            }
+        });
+        let deadline = Instant::now() + DEADLINE;
+        let (mut agent_addr, mut center_addr, mut fingerprint) = (None, None, None);
+        while agent_addr.is_none() || center_addr.is_none() || fingerprint.is_none() {
+            let line = stdout
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("the hub exits or stalls before printing its addresses and fingerprint");
+            if let Some(addr) = line.strip_prefix("agent_addr=") {
+                agent_addr = Some(addr.parse().unwrap());
+            } else if let Some(addr) = line.strip_prefix("center_addr=") {
+                center_addr = Some(addr.parse().unwrap());
+            } else if let Some(hex) = line.strip_prefix("fingerprint=") {
+                fingerprint = Some(CertPin::parse(hex).unwrap());
+            }
+        }
+        Self {
+            process,
+            agent_addr: agent_addr.unwrap(),
+            center_addr: center_addr.unwrap(),
+            fingerprint: fingerprint.unwrap(),
+            output,
+        }
+    }
+
+    /// Stops the hub and returns every line it wrote.
+    fn stop(mut self) -> Vec<String> {
+        let _ = self.process.0.kill();
+        let _ = self.process.0.wait();
+        self.output.iter().collect()
+    }
+}
+
+fn owner() -> OwnerToken {
+    OwnerToken::parse(OWNER).unwrap()
+}
+
+fn agent(hub: SocketAddr, code: &Code, gateway: SocketAddr, args: &[&str]) -> Running {
+    Running::spawn(
         Command::new(env!("CARGO_BIN_EXE_sitelink-agent"))
-            .args(["--hub", &agent_addr.to_string()])
+            .args(["--hub", &hub.to_string()])
             .args(["--code", code.as_str()])
             .args(["--gateway", &gateway.to_string()])
-            .stdout(Stdio::null()),
-    );
+            .args(args)
+            .env_remove("SITELINK_HUB_FINGERPRINT")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+}
+
+/// Waits until `status` reads Online, failing if `agent` exits first.
+fn wait_online(agent: &mut Running, status: impl Fn() -> LinkState) {
     let deadline = Instant::now() + DEADLINE;
     loop {
-        match site_status(center_addr, &owner, &site).unwrap() {
-            LinkState::Online => break,
+        match status() {
+            LinkState::Online => return,
             state => {
-                if let Some(status) = agent.0.try_wait().unwrap() {
-                    panic!("the agent exited with {status} while the site was {state:?}");
+                if let Some(exit) = agent.0.try_wait().unwrap() {
+                    panic!("the agent exited with {exit} while the site was {state:?}");
                 }
                 assert!(
                     Instant::now() < deadline,
@@ -73,38 +160,154 @@ fn a_center_request_reaches_the_shop_gateway_through_the_hub_and_agent_binaries(
             }
         }
     }
+}
 
-    let mut stream = dial_site(center_addr, &owner, &site).unwrap();
-    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+/// Sends `REQUEST` on `stream` and returns everything it answers.
+fn round_trip(mut stream: impl Read + Write) -> String {
     stream.write_all(REQUEST).unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
-    assert_eq!(response, RESPONSE);
+    response
 }
 
-/// The `agent_addr=` and `center_addr=` lines the hub prints once it listens.
-fn printed_addrs(stdout: ChildStdout) -> (SocketAddr, SocketAddr) {
-    let (lines, printed) = mpsc::channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if lines.send(line).is_err() {
-                break;
-            }
-        }
+#[test]
+fn a_center_request_reaches_the_shop_gateway_over_tls_through_the_hub_and_agent_binaries() {
+    let data = tempfile::tempdir().unwrap();
+    let hub = HubProcess::start(data.path(), &[]);
+    let pin = Some(&hub.fingerprint);
+    let site = SiteId::new();
+    let code = request_code(hub.center_addr, pin, &owner(), &site, TTL).unwrap();
+
+    let fingerprint = hub.fingerprint.to_string();
+    let mut agent = agent(
+        hub.agent_addr,
+        &code,
+        gateway_stub(),
+        &["--hub-fingerprint", &fingerprint],
+    );
+    wait_online(&mut agent, || {
+        site_status(hub.center_addr, pin, &owner(), &site).unwrap()
     });
-    let deadline = Instant::now() + DEADLINE;
-    let (mut agent, mut center) = (None, None);
-    while agent.is_none() || center.is_none() {
-        let line = printed
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .expect("the hub exits or stalls before printing both addresses");
-        if let Some(addr) = line.strip_prefix("agent_addr=") {
-            agent = Some(addr.parse().unwrap());
-        } else if let Some(addr) = line.strip_prefix("center_addr=") {
-            center = Some(addr.parse().unwrap());
-        }
+
+    let stream = dial_site(hub.center_addr, pin, &owner(), &site).unwrap();
+    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    assert_eq!(round_trip(stream), RESPONSE);
+}
+
+#[test]
+fn an_agent_given_the_wrong_fingerprint_refuses_the_hub_and_the_site_never_serves() {
+    let data = tempfile::tempdir().unwrap();
+    let hub = HubProcess::start(data.path(), &[]);
+    let pin = Some(&hub.fingerprint);
+    let site = SiteId::new();
+    let code = request_code(hub.center_addr, pin, &owner(), &site, TTL).unwrap();
+    let gateway = gateway_stub();
+
+    let wrong = "0".repeat(64);
+    let mut refused = agent(
+        hub.agent_addr,
+        &code,
+        gateway,
+        &["--hub-fingerprint", &wrong],
+    );
+
+    assert!(!refused.exit_status().success());
+    assert_eq!(
+        site_status(hub.center_addr, pin, &owner(), &site).unwrap(),
+        LinkState::Pending
+    );
+    let offline = dial_site(hub.center_addr, pin, &owner(), &site);
+    assert!(
+        matches!(offline, Err(LinkError::Refused(Refusal::Offline))),
+        "{offline:?}"
+    );
+    // The refused agent never presented the code, so an agent that pins the hub still
+    // pairs with it.
+    let fingerprint = hub.fingerprint.to_string();
+    let mut paired = agent(
+        hub.agent_addr,
+        &code,
+        gateway,
+        &["--hub-fingerprint", &fingerprint],
+    );
+    wait_online(&mut paired, || {
+        site_status(hub.center_addr, pin, &owner(), &site).unwrap()
+    });
+}
+
+#[test]
+fn the_agent_will_not_talk_plaintext_unless_told_to() {
+    let hub = Hub::bind("127.0.0.1:0", "127.0.0.1:0", owner()).unwrap();
+    let site = SiteId::new();
+    let code = request_code(hub.center_addr(), None, &owner(), &site, TTL).unwrap();
+
+    let mut refused = agent(hub.agent_addr(), &code, gateway_stub(), &[]);
+
+    assert!(!refused.exit_status().success());
+    assert_eq!(hub.link_state(&site), Some(LinkState::Pending));
+}
+
+#[test]
+fn the_agent_binary_serves_a_plaintext_hub_with_insecure_plaintext() {
+    let hub = Hub::bind("127.0.0.1:0", "127.0.0.1:0", owner()).unwrap();
+    let site = SiteId::new();
+    let code = request_code(hub.center_addr(), None, &owner(), &site, TTL).unwrap();
+
+    let mut agent = agent(
+        hub.agent_addr(),
+        &code,
+        gateway_stub(),
+        &["--insecure-plaintext"],
+    );
+    wait_online(&mut agent, || {
+        site_status(hub.center_addr(), None, &owner(), &site).unwrap()
+    });
+
+    let stream = dial_site(hub.center_addr(), None, &owner(), &site).unwrap();
+    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    assert_eq!(round_trip(stream), RESPONSE);
+}
+
+#[test]
+fn the_hub_keeps_its_certificate_across_restarts_and_never_prints_its_key() {
+    let data = tempfile::tempdir().unwrap();
+    let first = HubProcess::start(data.path(), &[]);
+    let fingerprint = first.fingerprint.clone();
+    let mut output = first.stop();
+
+    let again = HubProcess::start(data.path(), &[]);
+    assert_eq!(
+        again.fingerprint, fingerprint,
+        "a restart changed the certificate"
+    );
+    output.extend(again.stop());
+
+    let cert = data.path().join("hub-cert.pem");
+    let key = data.path().join("hub-key.pem");
+    let other_dir = tempfile::tempdir().unwrap();
+    let given = HubProcess::start(
+        other_dir.path(),
+        &[
+            "--tls-cert",
+            cert.to_str().unwrap(),
+            "--tls-key",
+            key.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        given.fingerprint, fingerprint,
+        "--tls-cert was not presented"
+    );
+    output.extend(given.stop());
+
+    let key = std::fs::read_to_string(key).unwrap();
+    for secret in key.lines().filter(|line| !line.starts_with("-----")) {
+        assert!(
+            output.iter().all(|line| !line.contains(secret)),
+            "the hub printed its private key"
+        );
     }
-    (agent.unwrap(), center.unwrap())
+    assert!(output.iter().all(|line| !line.contains(OWNER)));
 }
 
 /// A stand-in for the shop gateway: it answers every connection's request with
