@@ -1,7 +1,7 @@
-//! "Shop console" (docs/SITE_LINK.md): the owner saves the hub address, its fingerprint and
-//! the owner token, and the app opens as the read-only console for their shops at its next
-//! launch. Leaving the console forgets them, and the next launch opens this computer's own
-//! cameras.
+//! "Shop console" (docs/SITE_LINK.md): the owner saves the hub address, its fingerprint, the
+//! owner token and, optionally, the address shops dial, and the app opens as the read-only
+//! console for their shops at its next launch. Leaving the console forgets them, and the next
+//! launch opens this computer's own cameras.
 
 use std::net::SocketAddr;
 
@@ -13,7 +13,9 @@ use crate::backend::Backend;
 use crate::dialog::{Dialog, DialogFrame, checked_field};
 use crate::problem_text::{message, sentence};
 use crate::root::{Root, Screen, input};
-use crate::site_link_config::{SiteLinkConfig, hub_pin, leave_console, load_owner, save_console};
+use crate::site_link_config::{
+    SiteLinkConfig, agent_addr, hub_pin, leave_console, load_owner, save_console,
+};
 use crate::text_input::{Edited, TextInput};
 use crate::theme::*;
 
@@ -23,6 +25,7 @@ pub struct SiteLinkSetup {
     pub hub: Entity<TextInput>,
     pub fingerprint: Entity<TextInput>,
     pub token: Entity<TextInput>,
+    pub agent: Entity<TextInput>,
     /// An owner token is saved, so an empty token field keeps it.
     pub token_saved: bool,
     /// A hub or an owner token is saved, so there is a console to leave.
@@ -31,8 +34,9 @@ pub struct SiteLinkSetup {
     pub hub_error: Option<SharedString>,
     pub fingerprint_error: Option<SharedString>,
     pub token_error: Option<SharedString>,
+    pub agent_error: Option<SharedString>,
     pub error: Option<SharedString>,
-    _edits: [Subscription; 3],
+    _edits: [Subscription; 4],
 }
 
 pub enum Stage {
@@ -61,6 +65,7 @@ impl SiteLinkSetup {
                     self.hub.focus_handle(cx),
                     self.fingerprint.focus_handle(cx),
                     self.token.focus_handle(cx),
+                    self.agent.focus_handle(cx),
                 ]
             }
             Stage::ConfirmLeave | Stage::Leaving(_) | Stage::Saved | Stage::Left => Vec::new(),
@@ -100,6 +105,12 @@ impl Root {
             .unwrap_or_default();
         let fingerprint = input(cx, "64 hexadecimal characters", false, fingerprint);
         let token = input(cx, "Set on the hub", true, "");
+        let agent = saved
+            .as_ref()
+            .and_then(|c| c.agent)
+            .map(|agent| agent.to_string())
+            .unwrap_or_default();
+        let agent = input(cx, "address:port", false, &agent);
         let edits = [
             cx.subscribe(&hub, |root, _, _: &Edited, cx| {
                 if let Some(d) = root.site_link_dialog() {
@@ -122,17 +133,26 @@ impl Root {
                     cx.notify();
                 }
             }),
+            cx.subscribe(&agent, |root, _, _: &Edited, cx| {
+                if let Some(d) = root.site_link_dialog() {
+                    d.agent_error = None;
+                    d.error = None;
+                    cx.notify();
+                }
+            }),
         ];
         let dialog = SiteLinkSetup {
             hub,
             fingerprint,
             token,
+            agent,
             token_saved,
             configured: saved.is_some() || token_saved,
             stage: Stage::Editing,
             hub_error: None,
             fingerprint_error: None,
             token_error: None,
+            agent_error: None,
             error: None,
             _edits: edits,
         };
@@ -160,8 +180,8 @@ impl Root {
         cx.notify();
     }
 
-    /// Checks the hub address, that a remote hub has its fingerprint, and that a token is
-    /// saved or typed, then saves them.
+    /// Checks the hub address, that a remote hub has its fingerprint, that a token is saved
+    /// or typed, and the shop connection address when one is typed, then saves them.
     pub fn save_site_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = self.site_link_dialog() else {
             return;
@@ -172,6 +192,7 @@ impl Root {
         d.hub_error = None;
         d.fingerprint_error = None;
         d.token_error = None;
+        d.agent_error = None;
         d.error = None;
         let Ok(hub) = d.hub.read(cx).text().trim().parse::<SocketAddr>() else {
             d.hub_error = Some(HUB_HELP.into());
@@ -194,6 +215,13 @@ impl Root {
             cx.notify();
             return;
         }
+        let agent = d.agent.read(cx).text().trim().to_string();
+        if let Err(error) = agent_addr(Some(&agent)) {
+            d.agent_error = Some(message(&error).into());
+            window.focus(&d.agent.focus_handle(cx));
+            cx.notify();
+            return;
+        }
         let task = self.next_gen();
         if let Some(d) = self.site_link_dialog() {
             d.stage = Stage::Saving(task);
@@ -205,7 +233,14 @@ impl Root {
                 .background_executor()
                 .spawn(async move {
                     let owner = (!token.is_empty()).then_some(token.as_str());
-                    save_console(&dir, store.as_ref(), hub, fingerprint.as_deref(), owner)
+                    save_console(
+                        &dir,
+                        store.as_ref(),
+                        hub,
+                        fingerprint.as_deref(),
+                        Some(&agent),
+                        owner,
+                    )
                 })
                 .await;
             let _ = this.update_in(cx, |root, window, cx| {
@@ -314,6 +349,12 @@ impl Root {
                         } else {
                             "Not set"
                         }),
+                    ))
+                    .child(checked_field(
+                        "Shop connection address",
+                        &d.agent,
+                        d.agent_error.as_ref(),
+                        Some("Optional. The hub's agent port that shops reach, e.g. 203.0.113.7:7700. With it and the fingerprint, Add shop shows one code a shop scans to connect."),
                     ))
                     .when_some(d.error.clone(), |f, e| {
                         f.child(notice(NoticeKind::Error, "Couldn't save the console", e))

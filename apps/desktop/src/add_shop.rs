@@ -1,13 +1,14 @@
 //! "Add shop" (docs/SITE_LINK.md): the owner names a shop and gets a one-time code, shown
-//! as text and as a QR. Once the shop's helper pairs with it, the shop joins the fleet and
-//! is saved, and its cameras appear.
+//! as text and as a QR. The QR carries an invite, the hub's agent address and fingerprint
+//! with the code, when the console has both. Once the shop's helper pairs with it, the shop
+//! joins the fleet and is saved, and its cameras appear.
 
 use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use qrcode::{Color, QrCode};
-use vms_sitelink::{Code, LinkState};
+use vms_sitelink::{Code, Invite, LinkState};
 
 use crate::dialog::{Dialog, DialogFrame};
 use crate::problem_text::message;
@@ -39,6 +40,9 @@ pub enum Stage {
 pub struct Pairing {
     pub shop: Shop,
     pub code: Code,
+    /// What the shop scans to pair over TLS, when the fleet has its hub's pin and agent
+    /// address. Without it the QR carries the code alone.
+    pub invite: Option<Invite>,
     pub expires: Instant,
     pub task: u64,
     /// The shop paired, and the task joins and saves it.
@@ -81,6 +85,15 @@ impl AddShop {
     fn fail(&mut self, problem: Problem) {
         self.stage = Stage::Naming { minting: None };
         self.problem = Some(problem);
+    }
+}
+
+impl Pairing {
+    /// What the QR encodes.
+    pub fn scan(&self) -> String {
+        self.invite
+            .as_ref()
+            .map_or_else(|| self.code.to_string(), Invite::encode)
     }
 }
 
@@ -147,6 +160,7 @@ impl Root {
                         let shop = Shop { site, name };
                         d.stage = Stage::Pairing(Pairing {
                             shop,
+                            invite: fleet.invite(&code),
                             code,
                             expires,
                             task,
@@ -260,8 +274,12 @@ impl Root {
             Stage::Pairing(pairing) => frame
                 .width(480.)
                 .child(div().text_color(rgb(colors().text_2)).child(format!(
-                    "At {}, open the Site Link helper and enter this code or scan it. It works once, within {} minutes.",
+                    "At {}, open the Site Link helper and {}. The code works once, within {} minutes.",
                     pairing.shop.name,
+                    match pairing.invite {
+                        Some(_) => "scan this. The scan carries your hub's address and its fingerprint with the code",
+                        None => "enter this code or scan it",
+                    },
                     CODE_TTL.as_secs() / 60
                 )))
                 .child(
@@ -269,7 +287,7 @@ impl Root {
                         .flex()
                         .items_center()
                         .gap(px(24.))
-                        .children(qr(&pairing.code))
+                        .children(qr(&pairing.scan()))
                         .child(
                             div()
                                 .debug_selector(|| "shop-code".into())
@@ -294,9 +312,9 @@ impl Root {
     }
 }
 
-/// `code` as a QR: black modules on white inside a quiet zone, each a square of whole pixels.
-fn qr(code: &Code) -> Option<Div> {
-    let symbol = QrCode::new(code.as_str()).ok()?;
+/// `text` as a QR: black modules on white inside a quiet zone, each a square of whole pixels.
+fn qr(text: &str) -> Option<Div> {
+    let symbol = QrCode::new(text).ok()?;
     let width = symbol.width();
     let dark: Vec<(usize, usize)> = symbol
         .to_colors()

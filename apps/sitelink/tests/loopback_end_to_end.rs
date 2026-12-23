@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use vms_domain::SiteId;
 use vms_sitelink::{
-    CertPin, Code, Hub, LinkError, LinkState, OwnerToken, Refusal, dial_site, request_code,
+    CertPin, Code, Hub, Invite, LinkError, LinkState, OwnerToken, Refusal, dial_site, request_code,
     site_status,
 };
 
@@ -129,14 +129,28 @@ fn owner() -> OwnerToken {
     OwnerToken::parse(OWNER).unwrap()
 }
 
+/// The agent binary, with none of the settings it reads from the environment.
+fn agent_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sitelink-agent"));
+    for setting in [
+        "SITELINK_INVITE",
+        "SITELINK_HUB",
+        "SITELINK_HUB_FINGERPRINT",
+        "SITELINK_CODE",
+        "SITELINK_GATEWAY",
+    ] {
+        command.env_remove(setting);
+    }
+    command
+}
+
 fn agent(hub: SocketAddr, code: &Code, gateway: SocketAddr, args: &[&str]) -> Running {
     Running::spawn(
-        Command::new(env!("CARGO_BIN_EXE_sitelink-agent"))
+        agent_command()
             .args(["--hub", &hub.to_string()])
             .args(["--code", code.as_str()])
             .args(["--gateway", &gateway.to_string()])
             .args(args)
-            .env_remove("SITELINK_HUB_FINGERPRINT")
             .stdout(Stdio::null())
             .stderr(Stdio::null()),
     )
@@ -192,6 +206,96 @@ fn a_center_request_reaches_the_shop_gateway_over_tls_through_the_hub_and_agent_
     let stream = dial_site(hub.center_addr, pin, &owner(), &site).unwrap();
     stream.set_read_timeout(Some(DEADLINE)).unwrap();
     assert_eq!(round_trip(stream), RESPONSE);
+}
+
+#[test]
+fn an_agent_given_only_an_invite_pairs_over_tls_and_serves_the_shop_gateway() {
+    let data = tempfile::tempdir().unwrap();
+    let hub = HubProcess::start(data.path(), &[]);
+    let pin = Some(&hub.fingerprint);
+    let site = SiteId::new();
+    let code = request_code(hub.center_addr, pin, &owner(), &site, TTL).unwrap();
+    let invite = Invite {
+        hub_agent: hub.agent_addr,
+        pin: hub.fingerprint.clone(),
+        code,
+    };
+
+    let mut agent = Running::spawn(
+        agent_command()
+            .args(["--gateway", &gateway_stub().to_string()])
+            .env("SITELINK_INVITE", invite.encode())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+    wait_online(&mut agent, || {
+        site_status(hub.center_addr, pin, &owner(), &site).unwrap()
+    });
+
+    let stream = dial_site(hub.center_addr, pin, &owner(), &site).unwrap();
+    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    assert_eq!(round_trip(stream), RESPONSE);
+}
+
+#[test]
+fn the_agent_refuses_an_invite_with_separate_hub_settings_or_plaintext_or_a_bad_invite() {
+    // TEST-NET-1 is never routed, so an agent that dialled it would not pair either: only
+    // what it prints tells a refusal from a failed dial.
+    let fingerprint = "0".repeat(64);
+    let invite = Invite {
+        hub_agent: "192.0.2.1:9".parse().unwrap(),
+        pin: CertPin::parse(&fingerprint).unwrap(),
+        code: Code::parse("22222222").unwrap(),
+    }
+    .encode();
+    let combined = "cannot be combined with";
+    for (args, refusal) in [
+        (vec!["--insecure-plaintext"], "--insecure-plaintext"),
+        (vec!["--hub", "127.0.0.1:7700"], "--hub/SITELINK_HUB"),
+        (
+            vec!["--hub-fingerprint", &fingerprint],
+            "--hub-fingerprint/SITELINK_HUB_FINGERPRINT",
+        ),
+        (
+            vec!["--code", "33333333"],
+            "--code/--code-file/SITELINK_CODE",
+        ),
+    ] {
+        let printed = refused(agent_command().args(["--invite", &invite]).args(&args));
+        assert!(
+            printed.contains(&format!("{combined} {refusal}")),
+            "{args:?}: {printed}"
+        );
+    }
+
+    let printed = refused(
+        agent_command()
+            .env("SITELINK_INVITE", &invite)
+            .env("SITELINK_CODE", "33333333"),
+    );
+    assert!(
+        printed.contains(&format!("{combined} --code/--code-file/SITELINK_CODE")),
+        "{printed}"
+    );
+
+    let v2 = invite.replace("sitelink://v1/", "sitelink://v2/");
+    let printed = refused(agent_command().args(["--invite", &v2]));
+    assert!(printed.contains("an invite is sitelink://v1/"), "{printed}");
+}
+
+/// What the agent run by `command` prints on stderr, once it exits with a failure.
+fn refused(command: &mut Command) -> String {
+    let mut agent = Running::spawn(command.stdout(Stdio::null()).stderr(Stdio::piped()));
+    assert!(!agent.exit_status().success());
+    let mut printed = String::new();
+    agent
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut printed)
+        .unwrap();
+    printed
 }
 
 #[test]
@@ -272,25 +376,13 @@ fn the_agent_binary_serves_a_plaintext_hub_with_insecure_plaintext() {
 fn the_agent_refuses_plaintext_to_a_hub_off_loopback() {
     // TEST-NET-1 is never routed, so an agent that dialled it would not pair either: only
     // what it prints tells a refusal from a failed dial.
-    let mut refused = Running::spawn(
-        Command::new(env!("CARGO_BIN_EXE_sitelink-agent"))
+    let printed = refused(
+        agent_command()
             .args(["--hub", "192.0.2.1:9"])
             .args(["--code", "22222222"])
-            .arg("--insecure-plaintext")
-            .env_remove("SITELINK_HUB_FINGERPRINT")
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped()),
+            .arg("--insecure-plaintext"),
     );
 
-    assert!(!refused.exit_status().success());
-    let mut printed = String::new();
-    refused
-        .0
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut printed)
-        .unwrap();
     assert!(
         printed.contains("--insecure-plaintext talks only to a hub on this machine"),
         "{printed}"

@@ -127,6 +127,7 @@ async fn qa_a_site_link_fleet_opens_on_the_workspace_without_signing_in(cx: &mut
         "127.0.0.1:9".parse().unwrap(),
         vms_sitelink::OwnerToken::parse("fleet-start-in-main-ok").unwrap(),
         None,
+        None,
     ));
     let (view, vcx) = open_root_window(
         cx,
@@ -148,15 +149,25 @@ fn ask_for_shop_code(vcx: &mut VisualTestContext, win_size: Size<Pixels>, name: 
     redraw(vcx);
 }
 
-/// The code the open Add shop dialog shows, if it shows one.
-fn shown_shop_code(view: &Entity<Root>, vcx: &mut VisualTestContext) -> Option<vms_sitelink::Code> {
+/// The code the open Add shop dialog shows, and what its QR encodes, if it shows one.
+fn shown_pairing(
+    view: &Entity<Root>,
+    vcx: &mut VisualTestContext,
+) -> Option<(vms_sitelink::Code, String)> {
     view.read_with(vcx, |root, _| match &root.dialog {
         Some(Dialog::AddShop(d)) => match &d.stage {
-            crate::add_shop::Stage::Pairing(pairing) => Some(pairing.code.clone()),
+            crate::add_shop::Stage::Pairing(pairing) => {
+                Some((pairing.code.clone(), pairing.scan()))
+            }
             crate::add_shop::Stage::Naming { .. } => None,
         },
         _ => None,
     })
+}
+
+/// The code the open Add shop dialog shows, if it shows one.
+fn shown_shop_code(view: &Entity<Root>, vcx: &mut VisualTestContext) -> Option<vms_sitelink::Code> {
+    shown_pairing(view, vcx).map(|(code, _)| code)
 }
 
 #[gpui::test]
@@ -175,13 +186,19 @@ async fn qa_a_fleet_adds_the_shop_that_pairs_with_the_code_it_shows(cx: &mut Tes
         hub.center_addr(),
         owner,
         None,
+        None,
     ));
     let win_size = size(px(1440.), px(900.));
     let (view, vcx) = open_root_window(cx, crate::backend::Backend::Fleet(fleet.clone()), win_size);
     assert!(vcx.debug_bounds("shop-0").is_none());
 
     ask_for_shop_code(vcx, win_size, "Somewhere else");
-    let dismissed = shown_shop_code(&view, vcx).expect("a code");
+    let (dismissed, scan) = shown_pairing(&view, vcx).expect("a code");
+    assert_eq!(
+        scan,
+        dismissed.as_str(),
+        "a plaintext fleet's QR is the code alone"
+    );
     let qr = vcx.debug_bounds("shop-qr").expect("a QR");
     assert_eq!(qr.size.width, qr.size.height);
     assert!(vcx.debug_bounds("shop-code").is_some());
@@ -230,6 +247,62 @@ async fn qa_a_fleet_adds_the_shop_that_pairs_with_the_code_it_shows(cx: &mut Tes
 }
 
 #[gpui::test]
+async fn qa_a_pinned_fleet_shows_one_scan_that_pairs_its_shop_over_tls(cx: &mut TestAppContext) {
+    use crate::add_shop::POLL;
+    use crate::site_fleet::Shop;
+    use crate::site_link_config::SiteLinkConfig;
+    use vms_sitelink::{Hub, HubIdentity, IdentityPem, Invite, LinkState, OwnerToken};
+
+    let (_guard, data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+    let owner = OwnerToken::parse("fleet-invite-shop-owner").unwrap();
+    let identity = HubIdentity::from_pem(&IdentityPem::generate().unwrap()).unwrap();
+    let pin = identity.fingerprint().clone();
+    let hub = Hub::bind_tls("127.0.0.1:0", "127.0.0.1:0", owner.clone(), &identity).unwrap();
+    let north = crate::site_fleet::tests::ShopLab::open("North", 320, 240);
+    let fleet = Arc::new(crate::site_fleet::Fleet::new(
+        hub.center_addr(),
+        owner,
+        Some(pin.clone()),
+        Some(hub.agent_addr()),
+    ));
+    let win_size = size(px(1440.), px(900.));
+    let (view, vcx) = open_root_window(cx, crate::backend::Backend::Fleet(fleet.clone()), win_size);
+
+    ask_for_shop_code(vcx, win_size, "North");
+    let (code, scan) = shown_pairing(&view, vcx).expect("a code");
+    assert_eq!(
+        scan,
+        format!(
+            "sitelink://v1/{}/{}/{}",
+            hub.agent_addr(),
+            pin.as_str(),
+            code.as_str()
+        )
+    );
+    assert!(vcx.debug_bounds("shop-qr").is_some());
+    assert!(vcx.debug_bounds("shop-code").is_some());
+
+    let _agent = north.pair_with_invite(&Invite::parse(&scan).unwrap());
+    vcx.executor().advance_clock(POLL);
+    redraw(vcx);
+
+    let shops = fleet.shops();
+    let [(Shop { name, .. }, LinkState::Online)] = shops.as_slice() else {
+        panic!("{shops:?}");
+    };
+    assert_eq!(name, "North");
+    view.read_with(vcx, |root, _| {
+        assert!(root.dialog.is_none());
+        assert!(root.devices.iter().any(|device| device.id == north.device));
+    });
+    let saved = SiteLinkConfig::load(&data_dir).expect("the shop is saved");
+    assert_eq!(saved.agent, Some(hub.agent_addr()));
+    assert_eq!(saved.shops, [shops[0].0.clone()]);
+    north.close();
+}
+
+#[gpui::test]
 async fn qa_an_empty_fleet_asks_for_its_first_shop(cx: &mut TestAppContext) {
     use crate::site_fleet::Shop;
 
@@ -238,6 +311,7 @@ async fn qa_an_empty_fleet_asks_for_its_first_shop(cx: &mut TestAppContext) {
     let fleet = Arc::new(crate::site_fleet::Fleet::new(
         "127.0.0.1:9".parse().unwrap(),
         vms_sitelink::OwnerToken::parse("fleet-first-shop-owner").unwrap(),
+        None,
         None,
     ));
     let win_size = size(px(1440.), px(900.));
@@ -265,14 +339,15 @@ async fn qa_an_empty_fleet_asks_for_its_first_shop(cx: &mut TestAppContext) {
 
 const HUB_PIN: &str = "3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e";
 
-/// Types `hub`, `fingerprint` and `token` into the open shop console settings and presses
-/// Enter.
+/// Types `hub`, `fingerprint`, `token` and the shop connection address `agent` into the open
+/// shop console settings and presses Enter.
 fn enter_site_link(
     view: &Entity<Root>,
     vcx: &mut VisualTestContext,
     hub: &str,
     fingerprint: &str,
     token: &str,
+    agent: &str,
 ) {
     with_root(view, vcx, |root, _, cx| {
         let Some(Dialog::SiteLink(d)) = &root.dialog else {
@@ -283,6 +358,8 @@ fn enter_site_link(
             .update(cx, |t, cx| t.set_text(fingerprint.to_string(), cx));
         d.token
             .update(cx, |t, cx| t.set_text(token.to_string(), cx));
+        d.agent
+            .update(cx, |t, cx| t.set_text(agent.to_string(), cx));
     });
     vcx.simulate_keystrokes("enter");
     redraw(vcx);
@@ -314,16 +391,25 @@ async fn qa_a_fresh_install_saves_the_shop_console_for_its_next_launch(cx: &mut 
     let win_size = size(px(1440.), px(900.));
     let (view, vcx, secrets) = fresh_install(cx, win_size);
     let hub = "203.0.113.7:7443";
+    let agent = "203.0.113.7:7700";
 
     let open = assert_bounds_within(vcx, "first-run-console", win_size, 12.);
     vcx.simulate_click(open.center(), Modifiers::none());
     redraw(vcx);
     let typed_pin = format!(" {} ", HUB_PIN.to_uppercase());
-    enter_site_link(&view, vcx, hub, &typed_pin, "site-link-owner-token-1");
+    enter_site_link(
+        &view,
+        vcx,
+        hub,
+        &typed_pin,
+        "site-link-owner-token-1",
+        &format!(" {agent} "),
+    );
 
     let plan = load_plan(&data_dir, secrets.as_ref()).expect("the next launch opens the console");
     assert_eq!(plan.fleet.hub(), hub.parse().unwrap());
     assert_eq!(plan.fleet.fingerprint(), Some(HUB_PIN));
+    assert_eq!(plan.fleet.agent(), Some(agent.parse().unwrap()));
     assert!(plan.shops.is_empty());
     assert!(vcx.debug_bounds("site-link-reopen").is_some());
     view.read_with(vcx, |root, _| assert!(root.app.fleet().is_none()));
@@ -336,6 +422,7 @@ async fn qa_a_fresh_install_saves_the_shop_console_for_its_next_launch(cx: &mut 
         Some(Dialog::SiteLink(d)) => {
             assert_eq!(d.hub.read(cx).text(), hub);
             assert_eq!(d.fingerprint.read(cx).text(), HUB_PIN);
+            assert_eq!(d.agent.read(cx).text(), agent);
             assert!(d.token.read(cx).text().is_empty());
             assert!(d.token_saved);
         }
@@ -353,7 +440,7 @@ async fn qa_a_fresh_install_saves_the_shop_console_for_its_next_launch(cx: &mut 
 }
 
 #[gpui::test]
-async fn qa_a_shop_console_with_a_bad_hub_fingerprint_or_token_saves_nothing(
+async fn qa_a_shop_console_with_a_bad_hub_fingerprint_token_or_shop_address_saves_nothing(
     cx: &mut TestAppContext,
 ) {
     use crate::site_link_config::{SiteLinkConfig, load_owner};
@@ -366,28 +453,45 @@ async fn qa_a_shop_console_with_a_bad_hub_fingerprint_or_token_saves_nothing(
     });
 
     let token = "site-link-owner-token-1";
-    for (hub, fingerprint, token, bad) in [
-        ("not-an-address", HUB_PIN, token, "hub"),
-        ("203.0.113.7:7443", "", token, "fingerprint"),
+    let agent = "203.0.113.7:7700";
+    for (hub, fingerprint, token, agent, bad) in [
+        ("not-an-address", HUB_PIN, token, agent, "hub"),
+        ("203.0.113.7:7443", "", token, agent, "fingerprint"),
         (
             "203.0.113.7:7443",
             "not-a-fingerprint",
             token,
+            agent,
             "fingerprint",
         ),
-        ("127.0.0.1:7701", "not-a-fingerprint", token, "fingerprint"),
-        ("203.0.113.7:7443", HUB_PIN, "too-short", "token"),
-        ("203.0.113.7:7443", HUB_PIN, "", "token"),
+        (
+            "127.0.0.1:7701",
+            "not-a-fingerprint",
+            token,
+            "",
+            "fingerprint",
+        ),
+        ("203.0.113.7:7443", HUB_PIN, "too-short", agent, "token"),
+        ("203.0.113.7:7443", HUB_PIN, "", agent, "token"),
+        (
+            "203.0.113.7:7443",
+            HUB_PIN,
+            token,
+            "not-an-address",
+            "agent",
+        ),
+        ("203.0.113.7:7443", HUB_PIN, token, "203.0.113.7", "agent"),
     ] {
-        enter_site_link(&view, vcx, hub, fingerprint, token);
+        enter_site_link(&view, vcx, hub, fingerprint, token, agent);
         view.read_with(vcx, |root, _| match &root.dialog {
             Some(Dialog::SiteLink(d)) => {
-                let case = format!("{hub} {fingerprint:?} {token:?}");
+                let case = format!("{hub} {fingerprint:?} {token:?} {agent:?}");
                 assert!(matches!(d.stage, Stage::Editing), "{case}");
                 let shown: Vec<_> = [
                     ("hub", &d.hub_error),
                     ("fingerprint", &d.fingerprint_error),
                     ("token", &d.token_error),
+                    ("agent", &d.agent_error),
                 ]
                 .into_iter()
                 .filter_map(|(field, error)| error.is_some().then_some(field))

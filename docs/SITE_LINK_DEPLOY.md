@@ -46,8 +46,9 @@ center_addr=127.0.0.1:7701
 fingerprint=3f1c…9a0e
 ```
 
-The fingerprint is the SHA-256 of the hub certificate, in hex. Give it to each agent with
-`--hub-fingerprint`, and enter it as **Hub fingerprint** in the desktop app's **Shop console**.
+The fingerprint is the SHA-256 of the hub certificate, in hex. Enter it as **Hub fingerprint**
+in the desktop app's **Shop console**. Each agent gets it inside the invite a shop scans, or
+with `--hub-fingerprint`.
 It is not a secret. The Shop console refuses a hub that is not on loopback without its
 fingerprint, so the owner token never crosses the network in the clear.
 
@@ -91,9 +92,32 @@ Get a code in one of two ways:
 - Run a demo script from [Try it on one machine](#try-it-on-one-machine). The script asks the
   hub's center listener for a code.
 
+Also enter the hub's agent address that shops reach, such as `203.0.113.7:7700`, as **Shop
+connection address** in **Shop console**. **Add shop** then shows a QR code of an invite: one
+string that carries the hub's agent address, its fingerprint and the code.
+
+```text
+sitelink://v1/203.0.113.7:7700/3f1c…9a0e/K7Q2M9XD
+```
+
+An invite holds nothing secret. The fingerprint and the address are public, and the code works
+once. Without a shop connection address, the QR code carries the code alone.
+
 ## Start the agent
 
-Run the agent at the shop with the hub's agent address, the hub's fingerprint, and the code:
+The easy way is the invite. Run the agent at the shop with it:
+
+```sh
+target/debug/sitelink-agent --invite 'sitelink://v1/203.0.113.7:7700/3f1c…9a0e/K7Q2M9XD' \
+    --gateway 127.0.0.1:8081
+```
+
+The agent dials the invite's address over TLS and trusts only the certificate its fingerprint
+names. An invite always uses TLS. The agent refuses an invite given together with `--hub`,
+`--hub-fingerprint`, `--code`, `--code-file` or `--insecure-plaintext`, or with their
+environment variables.
+
+You can also give the hub's agent address, its fingerprint, and the code separately:
 
 ```sh
 echo K7Q2M9XD > code.txt
@@ -103,15 +127,17 @@ target/debug/sitelink-agent --hub 127.0.0.1:7700 --hub-fingerprint 3f1c…9a0e \
 
 | Flag | Environment variable | Default |
 | --- | --- | --- |
-| `--hub ADDR` | `SITELINK_HUB` | none, required |
-| `--hub-fingerprint HEX` | `SITELINK_HUB_FINGERPRINT` | none, required |
-| `--code-file PATH` or `--code CODE` | `SITELINK_CODE` | none, required |
+| `--invite INVITE` or `--invite-file PATH` | `SITELINK_INVITE` | none |
+| `--hub ADDR` | `SITELINK_HUB` | none, required without an invite |
+| `--hub-fingerprint HEX` | `SITELINK_HUB_FINGERPRINT` | none, required without an invite |
+| `--code-file PATH` or `--code CODE` | `SITELINK_CODE` | none, required without an invite |
 | `--gateway ADDR` | `SITELINK_GATEWAY` | `127.0.0.1:8081` |
 
 `--hub` takes the hub's agent address, not its center address. The agent trusts only the hub
 certificate that `--hub-fingerprint` names. A hub that presents any other certificate gets
 nothing, not even the code. Prefer `--code-file` or `SITELINK_CODE`. `--code` also works, but
-it puts the code in the process list. When the agent pairs, it logs
+it puts the code in the process list. `--invite` does too, so on a shared computer prefer
+`--invite-file` or `SITELINK_INVITE`. When the agent pairs, it logs
 `paired with the hub, serving the gateway`. When it cannot pair, it prints the reason and exits
 with status 1.
 

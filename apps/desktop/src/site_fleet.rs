@@ -9,8 +9,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use vms_domain::{ChannelId, SiteId, VmsError, VmsResult};
 use vms_sitelink::{
-    CertPin, Code, LinkError, LinkState, OwnerToken, SiteForward, forward_site, request_code,
-    site_status,
+    CertPin, Code, Invite, LinkError, LinkState, OwnerToken, SiteForward, forward_site,
+    request_code, site_status,
 };
 
 use crate::gateway::{Catalog, Gateway};
@@ -28,6 +28,8 @@ pub struct Fleet {
     hub: SocketAddr,
     /// `None` only for a plaintext hub, which a saved console allows only on loopback.
     pin: Option<CertPin>,
+    /// The hub's agent address, which shops dial, when the owner saved one.
+    agent: Option<SocketAddr>,
     owner: OwnerToken,
     roster: RwLock<Roster>,
 }
@@ -51,11 +53,18 @@ struct Member {
 impl Fleet {
     /// Every shop is reached through the hub's center listener at `hub`, presenting `owner`.
     /// With `pin`, each connection to the hub is TLS that trusts only the certificate the pin
-    /// names, and the owner token is sent only after the handshake.
-    pub fn new(hub: SocketAddr, owner: OwnerToken, pin: Option<CertPin>) -> Self {
+    /// names, and the owner token is sent only after the handshake. With `pin` and `agent`,
+    /// the hub's agent address, a new shop gets an [`Invite`].
+    pub fn new(
+        hub: SocketAddr,
+        owner: OwnerToken,
+        pin: Option<CertPin>,
+        agent: Option<SocketAddr>,
+    ) -> Self {
         Self {
             hub,
             pin,
+            agent,
             owner,
             roster: RwLock::default(),
         }
@@ -93,6 +102,21 @@ impl Fleet {
     /// The fingerprint of the hub certificate this fleet pins, saved with the shops.
     pub fn fingerprint(&self) -> Option<&str> {
         self.pin.as_ref().map(CertPin::as_str)
+    }
+
+    /// The hub's agent address, which shops dial, saved with the shops.
+    pub fn agent(&self) -> Option<SocketAddr> {
+        self.agent
+    }
+
+    /// What a shop scans to pair with `code` over TLS: the hub's agent address, its pin and
+    /// the code. `None` unless the fleet has both the pin and the agent address.
+    pub fn invite(&self, code: &Code) -> Option<Invite> {
+        Some(Invite {
+            hub_agent: self.agent?,
+            pin: self.pin.clone()?,
+            code: code.clone(),
+        })
     }
 
     /// A new site and a one-time code that pairs the next shop presenting it within `ttl`.
@@ -232,7 +256,8 @@ pub(crate) mod tests {
     use vms_simulator::isapi::{IsapiConfig, IsapiServer};
     use vms_simulator::{SimConfig, SimServer};
     use vms_sitelink::{
-        Agent, Code, Hub, HubIdentity, IdentityPem, LinkState, OwnerToken, proxy_to,
+        Agent, CertPin, Code, Hub, HubIdentity, IdentityPem, Invite, LinkState, OwnerToken,
+        proxy_to,
     };
     use vms_storage::Database;
 
@@ -344,6 +369,17 @@ pub(crate) mod tests {
             Agent::connect(hub.agent_addr(), None, code, proxy_to(self.listener)).unwrap()
         }
 
+        /// Runs the shop's agent, paired over TLS with only what `invite` carries.
+        pub(crate) fn pair_with_invite(&self, invite: &Invite) -> Agent {
+            Agent::connect(
+                invite.hub_agent,
+                Some(&invite.pin),
+                &invite.code,
+                proxy_to(self.listener),
+            )
+            .unwrap()
+        }
+
         pub(crate) fn close(self) {
             self.stop.store(true, Ordering::Release);
             self.serving.join().unwrap().unwrap();
@@ -358,7 +394,7 @@ pub(crate) mod tests {
         let north = ShopLab::open("North", 320, 240);
         let south = ShopLab::open("South", 480, 360);
         let _south_agent = south.pair(&hub);
-        let fleet = Arc::new(Fleet::new(hub.center_addr(), owner, None));
+        let fleet = Arc::new(Fleet::new(hub.center_addr(), owner, None, None));
         let desktop = Backend::Fleet(fleet.clone());
 
         fleet.join(north.shop.clone()).unwrap();
@@ -461,6 +497,7 @@ pub(crate) mod tests {
         SiteLinkConfig {
             hub: hub.center_addr(),
             fingerprint: None,
+            agent: None,
             shops: vec![north.shop.clone(), south.clone()],
         }
         .save(dir.path())
@@ -490,7 +527,7 @@ pub(crate) mod tests {
         let owner = OwnerToken::parse("fleet-mint-owner-token").unwrap();
         let hub = Hub::bind("127.0.0.1:0", "127.0.0.1:0", owner.clone()).unwrap();
         let north = ShopLab::open("North", 320, 240);
-        let fleet = Arc::new(Fleet::new(hub.center_addr(), owner, None));
+        let fleet = Arc::new(Fleet::new(hub.center_addr(), owner, None, None));
         let desktop = Backend::Fleet(fleet.clone());
         let dir = tempfile::tempdir().unwrap();
         let joining = Shop {
@@ -500,6 +537,7 @@ pub(crate) mod tests {
         SiteLinkConfig {
             hub: hub.center_addr(),
             fingerprint: None,
+            agent: None,
             shops: vec![joining.clone()],
         }
         .save(dir.path())
@@ -523,6 +561,7 @@ pub(crate) mod tests {
             Some(SiteLinkConfig {
                 hub: hub.center_addr(),
                 fingerprint: None,
+                agent: None,
                 shops: vec![joining, added],
             })
         );
@@ -530,21 +569,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_fleet_pinned_to_a_tls_hub_pairs_views_and_saves_a_shop() {
+    fn a_fleet_pinned_to_a_tls_hub_pairs_a_shop_by_its_invite_views_and_saves_it() {
         vms_media::init().unwrap();
         let owner = OwnerToken::parse("fleet-tls-owner-token").unwrap();
         let identity = HubIdentity::from_pem(&IdentityPem::generate().unwrap()).unwrap();
         let pin = identity.fingerprint();
         let hub = Hub::bind_tls("127.0.0.1:0", "127.0.0.1:0", owner.clone(), &identity).unwrap();
         let north = ShopLab::open("North", 320, 240);
-        let fleet = Arc::new(Fleet::new(hub.center_addr(), owner, Some(pin.clone())));
+        let fleet = Arc::new(Fleet::new(
+            hub.center_addr(),
+            owner,
+            Some(pin.clone()),
+            Some(hub.agent_addr()),
+        ));
         let desktop = Backend::Fleet(fleet.clone());
         let dir = tempfile::tempdir().unwrap();
 
         let (site, code) = fleet.mint(Duration::from_secs(600)).unwrap();
         assert_eq!(fleet.status(&site).unwrap(), LinkState::Pending);
-        let _agent =
-            Agent::connect(hub.agent_addr(), Some(pin), &code, proxy_to(north.listener)).unwrap();
+        let _agent = north.pair_with_invite(&fleet.invite(&code).unwrap());
         wait_until_online(&fleet, &site);
         let added = Shop {
             site,
@@ -560,10 +603,39 @@ pub(crate) mod tests {
             Some(SiteLinkConfig {
                 hub: hub.center_addr(),
                 fingerprint: Some(pin.as_str().to_owned()),
+                agent: Some(hub.agent_addr()),
                 shops: vec![added],
             })
         );
         north.close();
+    }
+
+    #[test]
+    fn a_fleet_invites_a_shop_only_with_both_the_hub_pin_and_its_agent_address() {
+        let owner = OwnerToken::parse("fleet-invite-owner-token").unwrap();
+        let pin = CertPin::parse(&"3f".repeat(32)).unwrap();
+        let agent: SocketAddr = "203.0.113.7:7700".parse().unwrap();
+        let code = Code::parse("K7Q2M9XD").unwrap();
+        let fleet = |pin: Option<&CertPin>, agent| {
+            Fleet::new(
+                "203.0.113.7:7701".parse().unwrap(),
+                owner.clone(),
+                pin.cloned(),
+                agent,
+            )
+        };
+
+        assert_eq!(
+            fleet(Some(&pin), Some(agent)).invite(&code),
+            Some(Invite {
+                hub_agent: agent,
+                pin: pin.clone(),
+                code: code.clone(),
+            })
+        );
+        assert_eq!(fleet(Some(&pin), None).invite(&code), None);
+        assert_eq!(fleet(None, Some(agent)).invite(&code), None);
+        assert_eq!(fleet(None, None).invite(&code), None);
     }
 
     fn wait_until_online(fleet: &Fleet, site: &SiteId) {

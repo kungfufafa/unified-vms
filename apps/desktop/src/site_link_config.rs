@@ -1,6 +1,6 @@
 //! The shops this desktop views over Site Link, kept across restarts. The hub address, its
-//! certificate's fingerprint and the shops go to a file in the data folder; the owner token
-//! goes to the secret store.
+//! certificate's fingerprint, the address shops dial and the shops go to a file in the data
+//! folder; the owner token goes to the secret store.
 
 use std::io;
 use std::net::SocketAddr;
@@ -23,6 +23,10 @@ pub struct SiteLinkConfig {
     /// pinned its hub has none.
     #[serde(default)]
     pub fingerprint: Option<String>,
+    /// The hub's agent address, which shops dial, for the invite a shop scans. It is
+    /// optional, and a file saved before shops scanned an invite has none.
+    #[serde(default)]
+    pub agent: Option<SocketAddr>,
     pub shops: Vec<Shop>,
 }
 
@@ -54,6 +58,7 @@ pub fn add_shop(fleet: &Fleet, shop: Shop, dir: &Path) -> VmsResult<()> {
     SiteLinkConfig {
         hub: fleet.hub(),
         fingerprint: fleet.fingerprint().map(str::to_owned),
+        agent: fleet.agent(),
         shops,
     }
     .save(dir)
@@ -100,17 +105,33 @@ pub fn hub_pin(hub: SocketAddr, fingerprint: Option<&str>) -> VmsResult<Option<C
     Ok(pin)
 }
 
-/// Saves `hub` and its `fingerprint`, keeping the saved shops, and `owner` when given, so
-/// the next launch opens the console. Nothing is saved unless [`hub_pin`] accepts the hub
-/// and the token parses.
+/// The hub's agent address that shops dial, `None` when `agent` is missing or empty. It needs
+/// no pin of its own: the invite a shop scans carries the hub's fingerprint beside it.
+pub fn agent_addr(agent: Option<&str>) -> VmsResult<Option<SocketAddr>> {
+    match agent.map(str::trim).filter(|agent| !agent.is_empty()) {
+        None => Ok(None),
+        Some(agent) => agent.parse().map(Some).map_err(|_| {
+            VmsError::Validation(
+                "Enter the shop connection address as address:port, e.g. 203.0.113.7:7700".into(),
+            )
+        }),
+    }
+}
+
+/// Saves `hub`, its `fingerprint` and the `agent` address shops dial, keeping the saved
+/// shops, and `owner` when given, so the next launch opens the console. Nothing is saved
+/// unless [`hub_pin`] accepts the hub, [`agent_addr`] the agent address, and the token
+/// parses.
 pub fn save_console(
     dir: &Path,
     store: &dyn SecretStore,
     hub: SocketAddr,
     fingerprint: Option<&str>,
+    agent: Option<&str>,
     owner: Option<&str>,
 ) -> VmsResult<()> {
     let pin = hub_pin(hub, fingerprint)?;
+    let agent = agent_addr(agent)?;
     if let Some(token) = owner {
         save_owner(store, token)?;
     }
@@ -118,6 +139,7 @@ pub fn save_console(
     SiteLinkConfig {
         hub,
         fingerprint: pin.as_ref().map(|pin| pin.as_str().to_owned()),
+        agent,
         shops,
     }
     .save(dir)
@@ -149,7 +171,7 @@ pub fn load_plan(dir: &Path, store: &dyn SecretStore) -> Option<FleetPlan> {
     let pin = hub_pin(config.hub, config.fingerprint.as_deref()).ok()?;
     let owner = load_owner(store)?;
     Some(FleetPlan {
-        fleet: Arc::new(Fleet::new(config.hub, owner, pin)),
+        fleet: Arc::new(Fleet::new(config.hub, owner, pin, config.agent)),
         shops: config.shops,
     })
 }
@@ -166,16 +188,23 @@ mod tests {
     /// `PIN` as `openssl x509 -fingerprint -sha256` prints it.
     const PIN_AS_OPENSSL_PRINTS_IT: &str = "3F:1C:9A:0E:3F:1C:9A:0E:3F:1C:9A:0E:3F:1C:9A:0E:3F:1C:9A:0E:3F:1C:9A:0E:3F:1C:9A:0E:3F:1C:9A:0E";
     const TOKEN: &str = "site-link-owner-token-1";
+    const AGENT: &str = "203.0.113.7:7700";
 
     #[test]
     fn config_round_trips_and_a_missing_or_corrupt_file_reads_as_none() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(SiteLinkConfig::load(dir.path()), None);
 
-        for fingerprint in [Some(PIN.to_owned()), None] {
+        for (fingerprint, agent) in [
+            (Some(PIN), Some(AGENT)),
+            (Some(PIN), Some("[2001:db8::1]:7700")),
+            (Some(PIN), None),
+            (None, None),
+        ] {
             let config = SiteLinkConfig {
                 hub: REMOTE.parse().unwrap(),
-                fingerprint,
+                fingerprint: fingerprint.map(str::to_owned),
+                agent: agent.map(|agent| agent.parse().unwrap()),
                 shops: vec![
                     Shop {
                         site: SiteId::new(),
@@ -209,6 +238,27 @@ mod tests {
             Some(SiteLinkConfig {
                 hub: REMOTE.parse().unwrap(),
                 fingerprint: None,
+                agent: None,
+                shops: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_config_saved_before_shops_scanned_an_invite_loads_without_an_agent_address() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(FILE),
+            format!("{{\"hub\": \"{REMOTE}\", \"fingerprint\": \"{PIN}\", \"shops\": []}}"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            SiteLinkConfig::load(dir.path()),
+            Some(SiteLinkConfig {
+                hub: REMOTE.parse().unwrap(),
+                fingerprint: Some(PIN.into()),
+                agent: None,
                 shops: Vec::new(),
             })
         );
@@ -223,7 +273,7 @@ mod tests {
         for fingerprint in [None, Some("not-a-fingerprint"), Some(&PIN[1..])] {
             assert!(
                 matches!(
-                    save_console(dir.path(), &store, remote, fingerprint, Some(TOKEN)),
+                    save_console(dir.path(), &store, remote, fingerprint, None, Some(TOKEN)),
                     Err(VmsError::Validation(_))
                 ),
                 "{fingerprint:?}"
@@ -233,7 +283,7 @@ mod tests {
         }
 
         let local = "127.0.0.1:7701".parse().unwrap();
-        save_console(dir.path(), &store, local, None, Some(TOKEN)).unwrap();
+        save_console(dir.path(), &store, local, None, None, Some(TOKEN)).unwrap();
         let saved = SiteLinkConfig::load(dir.path()).unwrap();
         assert_eq!((saved.hub, saved.fingerprint), (local, None));
 
@@ -243,10 +293,49 @@ mod tests {
             remote,
             Some(PIN_AS_OPENSSL_PRINTS_IT),
             None,
+            None,
         )
         .unwrap();
         let saved = SiteLinkConfig::load(dir.path()).unwrap();
         assert_eq!((saved.hub, saved.fingerprint), (remote, Some(PIN.into())));
+    }
+
+    #[test]
+    fn a_console_saves_the_shop_connection_address_only_when_it_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemorySecretStore::persistent_for_tests();
+        let remote = REMOTE.parse().unwrap();
+
+        for agent in ["not-an-address", "203.0.113.7", "hub.example:7700"] {
+            assert!(
+                matches!(
+                    save_console(
+                        dir.path(),
+                        &store,
+                        remote,
+                        Some(PIN),
+                        Some(agent),
+                        Some(TOKEN)
+                    ),
+                    Err(VmsError::Validation(_))
+                ),
+                "{agent:?}"
+            );
+            assert_eq!(SiteLinkConfig::load(dir.path()), None, "{agent:?}");
+            assert!(load_owner(&store).is_none(), "{agent:?}");
+        }
+
+        let save = |agent| {
+            save_console(dir.path(), &store, remote, Some(PIN), agent, Some(TOKEN)).unwrap();
+            SiteLinkConfig::load(dir.path()).unwrap().agent
+        };
+        assert_eq!(
+            save(Some(" 203.0.113.7:7700 ")),
+            Some(AGENT.parse().unwrap())
+        );
+        assert_eq!(save(Some("")), None);
+        assert_eq!(save(Some(AGENT)), Some(AGENT.parse().unwrap()));
+        assert_eq!(save(None), None);
     }
 
     #[test]
@@ -257,12 +346,14 @@ mod tests {
         let saved = |fingerprint: Option<&str>| SiteLinkConfig {
             hub: REMOTE.parse().unwrap(),
             fingerprint: fingerprint.map(str::to_owned),
+            agent: Some(AGENT.parse().unwrap()),
             shops: Vec::new(),
         };
 
         saved(Some(PIN)).save(dir.path()).unwrap();
         let plan = load_plan(dir.path(), &store).expect("a pinned hub opens");
         assert_eq!(plan.fleet.fingerprint(), Some(PIN));
+        assert_eq!(plan.fleet.agent(), Some(AGENT.parse().unwrap()));
 
         for fingerprint in [None, Some("not-a-fingerprint")] {
             saved(fingerprint).save(dir.path()).unwrap();
@@ -297,6 +388,7 @@ mod tests {
         let config = SiteLinkConfig {
             hub: "127.0.0.1:9".parse().unwrap(),
             fingerprint: None,
+            agent: None,
             shops: Vec::new(),
         };
 
