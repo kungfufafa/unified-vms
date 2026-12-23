@@ -17,6 +17,7 @@
 mod agent;
 mod center;
 mod code;
+mod forward;
 mod hub;
 mod proxy;
 mod wire;
@@ -24,6 +25,7 @@ mod wire;
 pub use agent::Agent;
 pub use center::dial_site;
 pub use code::{Code, InvalidCode};
+pub use forward::{SiteForward, forward_site};
 pub use hub::{Hub, LinkState};
 pub use proxy::proxy_to;
 pub use wire::{LinkError, Refusal};

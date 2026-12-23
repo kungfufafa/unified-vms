@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use vms_domain::SiteId;
 
-/// How long an idle accept loop sleeps between looks for a new peer or a dropped hub.
+/// How long an idle accept loop sleeps between looks for a new peer or a dropped owner.
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,14 +222,28 @@ impl Shared {
     }
 }
 
-fn serve_each(
+/// State an accept loop shares with every connection it serves.
+pub(crate) trait Listening: Send + Sync + 'static {
+    /// True once the owner is dropped, which ends the accept loop and closes its listener.
+    fn is_closed(&self) -> bool;
+}
+
+impl Listening for Shared {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+}
+
+/// Accepts on the non-blocking `listener` until `shared` is closed, and serves each
+/// connection with `serve` on a thread of its own.
+pub(crate) fn serve_each<S: Listening>(
     listener: TcpListener,
-    shared: &Arc<Shared>,
-    serve: fn(&Shared, TcpStream) -> io::Result<()>,
+    shared: &Arc<S>,
+    serve: fn(&S, TcpStream) -> io::Result<()>,
 ) -> JoinHandle<()> {
     let shared = Arc::clone(shared);
     thread::spawn(move || {
-        while !shared.closed.load(Ordering::Relaxed) {
+        while !shared.is_closed() {
             match listener.accept() {
                 Ok((conn, _)) if conn.set_nonblocking(false).is_ok() => {
                     let shared = Arc::clone(&shared);
