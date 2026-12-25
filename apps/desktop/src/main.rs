@@ -6,6 +6,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod account_panel;
+mod add_shop;
 mod alarm_history;
 mod alarms;
 mod assets;
@@ -35,6 +36,9 @@ mod root;
 mod settings_ui;
 mod setup_transfer;
 mod sidebar;
+mod site_fleet;
+mod site_link_config;
+mod site_link_setup;
 mod smartpss;
 mod telemetry;
 mod text_input;
@@ -168,6 +172,7 @@ fn reset_local_data(dir: &std::path::Path) -> Result<(), String> {
         "credentials.key",
         "gstreamer-registry.bin",
         "appearance",
+        site_link_config::FILE,
     ] {
         let path = dir.join(name);
         match std::fs::remove_file(&path) {
@@ -230,23 +235,39 @@ fn main() {
             dir.display()
         ));
     }
+    let store = vms_security::platform_store(&dir);
     let app = match std::env::var("UVMS_GATEWAY_URL") {
         Ok(address) => backend::Backend::Remote(Arc::new(
             gateway::Gateway::new(&address).unwrap_or_else(|e| fatal(e.to_string())),
         )),
         Err(std::env::VarError::NotPresent) => {
-            let db = Database::open(dir.join("vms.sqlite3"))
-                .unwrap_or_else(|e| fatal(format!("database: {e}")));
-            match db.fail_interrupted_exports() {
-                Ok(n) if n > 0 => tracing::warn!(count = n, "marked interrupted exports as failed"),
-                _ => {}
+            if let Some(plan) = site_link_config::load_plan(&dir, store.as_ref()) {
+                let fleet = plan.fleet.clone();
+                // Joining waits on the network, so the window opens without waiting for it.
+                std::thread::spawn(move || {
+                    for shop in plan.shops {
+                        if let Err(error) = fleet.join(shop) {
+                            tracing::warn!(%error, "cannot open a shop's Site Link port");
+                        }
+                    }
+                });
+                backend::Backend::Fleet(plan.fleet)
+            } else {
+                let db = Database::open(dir.join("vms.sqlite3"))
+                    .unwrap_or_else(|e| fatal(format!("database: {e}")));
+                match db.fail_interrupted_exports() {
+                    Ok(n) if n > 0 => {
+                        tracing::warn!(count = n, "marked interrupted exports as failed")
+                    }
+                    _ => {}
+                }
+                Arc::new(
+                    AppService::new(db, store.clone())
+                        .with_vendor_accounts()
+                        .with_diagnostics(diagnostics),
+                )
+                .into()
             }
-            Arc::new(
-                AppService::new(db, vms_security::platform_store(&dir))
-                    .with_vendor_accounts()
-                    .with_diagnostics(diagnostics),
-            )
-            .into()
         }
         Err(_) => fatal("UVMS_GATEWAY_URL is not valid text".into()),
     };
@@ -274,7 +295,7 @@ fn main() {
             };
             let app = app.clone();
             if let Err(e) = cx.open_window(options, |window, cx| {
-                cx.new(|cx| root::Root::new(app, window, cx))
+                cx.new(|cx| root::Root::new(app, dir, store, window, cx))
             }) {
                 fatal(format!("cannot open window: {e}"));
             }

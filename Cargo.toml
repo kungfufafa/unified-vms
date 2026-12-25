@@ -4,6 +4,7 @@ resolver = "3"
 members = [
     "apps/desktop",
     "apps/gateway",
+    "apps/sitelink",
     "crates/vms-domain",
     "crates/vms-application",
     "crates/vms-vendors",
@@ -12,6 +13,7 @@ members = [
     "crates/vms-storage",
     "crates/vms-security",
     "crates/vms-diagnostics",
+    "crates/vms-sitelink",
     "tools/vms-simulator",
     "tools/vms-bench",
     "tools/vms-doctor",
@@ -25,10 +27,12 @@ default-members = [
     "crates/vms-storage",
     "crates/vms-security",
     "crates/vms-diagnostics",
+    "crates/vms-sitelink",
     "tools/vms-simulator",
     "tools/vms-bench",
     "apps/desktop",
     "apps/gateway",
+    "apps/sitelink",
 ]
 
 [workspace.package]
@@ -47,6 +51,7 @@ vms-recording = { path = "crates/vms-recording" }
 vms-storage = { path = "crates/vms-storage" }
 vms-security = { path = "crates/vms-security" }
 vms-diagnostics = { path = "crates/vms-diagnostics" }
+vms-sitelink = { path = "crates/vms-sitelink" }
 
 # GPUI is pre-1.0: pin the exact tested release (ADR-002).
 gpui = "=0.2.2"

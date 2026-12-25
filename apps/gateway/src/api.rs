@@ -1,4 +1,5 @@
 use std::io::Read;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -9,7 +10,7 @@ use vms_application::{AppService, CredentialChange, DeviceCredential};
 use vms_domain::*;
 use vms_vendors::ProbeResult;
 
-use crate::{Gateway, auth, web};
+use crate::{Gateway, Origin, auth, web};
 
 pub(crate) mod connections;
 
@@ -172,7 +173,7 @@ fn same_origin(request: &Request) -> bool {
 }
 
 impl Gateway {
-    pub(crate) fn route(&self, request: &mut Request) -> Result<ResponseBox> {
+    pub(crate) fn route(&self, request: &mut Request, origin: Origin) -> Result<ResponseBox> {
         let url = request.url().to_owned();
         let (path, query) = url.split_once('?').unwrap_or((&url, ""));
         let method = request.method().clone();
@@ -206,6 +207,13 @@ impl Gateway {
                     health["permissions"] = permissions(&session.app);
                 }
                 return Ok(json_response(200, health));
+            }
+            // The tunnel is strictly read-only: no bootstrap, no privileged sign-in. The
+            // read-only owner at the chokepoint below already serves its reads. The agent
+            // dials from loopback, so the loopback check below would let the owner create
+            // the first administrator, and a failed sign-in changes the saved sign-in.
+            (Method::Post, "/api/bootstrap" | "/api/auth/login") if origin == Origin::SiteLink => {
+                return Err(ApiError::new(404, "Not found."));
             }
             (Method::Post, "/api/bootstrap" | "/api/auth/login") => {
                 let ip = request
@@ -282,6 +290,7 @@ impl Gateway {
         let session = self
             .sessions
             .get(request)
+            .or_else(|| (origin == Origin::SiteLink).then(|| Arc::clone(&self.read_only_owner)))
             .ok_or(VmsError::Unauthenticated)?;
         let app = &session.app;
         if path.starts_with("/api/connections/") {

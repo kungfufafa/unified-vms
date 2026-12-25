@@ -75,8 +75,27 @@ pub struct Gateway {
     drafts: Mutex<std::collections::HashMap<DeviceId, Draft>>,
     origin: String,
     http: ureq::Agent,
-    session: RwLock<Option<(SecretString, Catalog)>>,
+    session: RwLock<Option<(Auth, Catalog)>>,
     pub alarm_watch: Mutex<()>,
+}
+
+/// What a request presents to the gateway.
+#[derive(Clone, PartialEq)]
+enum Auth {
+    /// A sign-in's `uvms_session` cookie.
+    Cookie(SecretString),
+    /// Nothing: a Site Link listener serves a request without a sign-in as its read-only owner.
+    ReadOnly,
+}
+
+impl Auth {
+    /// The `Cookie` header this sends, empty for the read-only owner.
+    fn cookie(&self) -> &str {
+        match self {
+            Self::Cookie(cookie) => cookie.expose(),
+            Self::ReadOnly => "",
+        }
+    }
 }
 
 enum Draft {
@@ -195,15 +214,24 @@ impl Gateway {
         })
     }
 
+    /// Views the gateway behind the Site Link listener at `address` as its read-only owner,
+    /// with no sign-in. A listener that needs a sign-in refuses it as `Unauthenticated`.
+    pub fn connect_read_only(address: &str) -> VmsResult<Self> {
+        let mut gateway = Self::new(address)?;
+        let catalog = decode(gateway.request("/api/catalog", Some(&Auth::ReadOnly), None, None))?;
+        gateway.session = RwLock::new(Some((Auth::ReadOnly, catalog)));
+        Ok(gateway)
+    }
+
     pub fn origin(&self) -> &str {
         &self.origin
     }
 
-    fn cookie(&self) -> VmsResult<SecretString> {
+    fn auth(&self) -> VmsResult<Auth> {
         self.session
             .read()
             .ok()
-            .and_then(|state| state.as_ref().map(|(cookie, _)| cookie.clone()))
+            .and_then(|state| state.as_ref().map(|(auth, _)| auth.clone()))
             .ok_or(VmsError::Unauthenticated)
     }
 
@@ -260,7 +288,7 @@ impl Gateway {
         self.request_method(
             &Method::POST,
             "/api/diagnostics/export",
-            Some(&self.cookie()?),
+            Some(&self.auth()?),
             None,
             Some(Action::ManageDevice),
         )?
@@ -426,12 +454,12 @@ impl Gateway {
         path: Option<&str>,
         stop: &AtomicBool,
     ) -> VmsResult<ProbeResult> {
-        let cookie = self.cookie()?;
+        let auth = self.auth()?;
         let mut input = device_input(device, credential, None, path);
         let action = Some(Action::ManageDevice);
         if !self.supports_drafts(device.vendor) {
             let probe: Probe =
-                decode(self.request("/api/devices/test", Some(&cookie), Some(input), action))?;
+                decode(self.request("/api/devices/test", Some(&auth), Some(input), action))?;
             return Ok(probe.into());
         }
         // Names the test until its ticket is read, so whoever gives it up can release it even
@@ -451,7 +479,7 @@ impl Gateway {
         let sent = self.send(
             &Method::POST,
             "/api/connections/test",
-            Some(&cookie),
+            Some(&auth),
             Some(input),
         );
         // A refusal is final. Only an answer lost or unreadable can leave a draft behind.
@@ -460,13 +488,13 @@ impl Gateway {
             .is_ok_and(|response| !response.status().is_success());
         let response = decode::<Probe>(
             sent.map_err(|_| unreachable_gateway())
-                .and_then(|response| self.status(response, Some(&cookie), action)),
+                .and_then(|response| self.status(response, Some(&auth), action)),
         )
         .and_then(|mut probe| match probe.ticket.take() {
             Some(ticket) => Ok((SecretString::new(ticket), probe)),
             None => Err(VmsError::Protocol("Missing connection ticket.".into())),
         });
-        let same_session = self.cookie().is_ok_and(|current| cookie == current);
+        let same_session = self.auth().is_ok_and(|current| auth == current);
         let mut drafts = self.drafts.lock().map_err(|_| VmsError::Cancelled)?;
         if !drafts
             .get(&device.id)
@@ -525,7 +553,7 @@ impl Gateway {
     /// Releases a test this client gave up: by its attempt while the answer is outstanding,
     /// otherwise by its ticket.
     fn release(&self, draft: Draft) {
-        let Ok(cookie) = self.cookie() else { return };
+        let Ok(auth) = self.auth() else { return };
         let test = match draft {
             Draft::Testing(attempt) => json!({"attempt_id":attempt}),
             Draft::Ready { ticket, .. } => json!({"ticket":ticket.expose()}),
@@ -535,7 +563,7 @@ impl Gateway {
         let _ = std::thread::Builder::new().spawn(move || {
             let _ = http
                 .post(url)
-                .header("Cookie", cookie.expose())
+                .header("Cookie", auth.cookie())
                 .header("Content-Type", "application/json")
                 .send(test.to_string());
         });
@@ -710,7 +738,7 @@ impl Gateway {
         data: Option<Value>,
         action: Action,
     ) -> VmsResult<Response<ureq::Body>> {
-        self.request_method(method, path, Some(&self.cookie()?), data, Some(action))
+        self.request_method(method, path, Some(&self.auth()?), data, Some(action))
     }
 
     pub fn login(&self, username: &str, password: &str) -> VmsResult<Session> {
@@ -728,12 +756,11 @@ impl Gateway {
             .and_then(|h| h.strip_prefix("uvms_session="))
             .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
             .ok_or_else(|| VmsError::Protocol("Gateway did not issue a valid session.".into()))?;
-        let cookie = SecretString::new(format!("uvms_session={cookie}"));
-        let catalog: Catalog = match decode(self.request("/api/catalog", Some(&cookie), None, None))
-        {
+        let auth = Auth::Cookie(SecretString::new(format!("uvms_session={cookie}")));
+        let catalog: Catalog = match decode(self.request("/api/catalog", Some(&auth), None, None)) {
             Ok(catalog) => catalog,
             Err(error) => {
-                let _ = self.request("/api/auth/logout", Some(&cookie), Some(Value::Null), None);
+                let _ = self.request("/api/auth/logout", Some(&auth), Some(Value::Null), None);
                 return Err(error);
             }
         };
@@ -741,7 +768,7 @@ impl Gateway {
         *self
             .session
             .write()
-            .map_err(|_| VmsError::Unauthenticated)? = Some((cookie, catalog));
+            .map_err(|_| VmsError::Unauthenticated)? = Some((auth, catalog));
         Ok(Session {
             user,
             grants: Vec::new(),
@@ -759,10 +786,14 @@ impl Gateway {
     }
 
     fn start_logout(&self) -> Option<std::sync::mpsc::Receiver<()>> {
-        let (cookie, _) = self.session.write().ok()?.take()?;
+        let (auth, _) = self.session.write().ok()?.take()?;
         if let Ok(mut drafts) = self.drafts.lock() {
             drafts.clear();
         }
+        // A read-only view has no sign-in to end.
+        let Auth::Cookie(cookie) = auth else {
+            return None;
+        };
         let http = self.http.clone();
         let url = format!("{}/api/auth/logout", self.origin);
         let (done, finished) = std::sync::mpsc::channel();
@@ -779,13 +810,13 @@ impl Gateway {
     }
 
     pub fn refresh(&self) -> VmsResult<bool> {
-        let cookie = self.cookie()?;
-        let new = decode(self.request("/api/catalog", Some(&cookie), None, None))?;
+        let auth = self.auth()?;
+        let new = decode(self.request("/api/catalog", Some(&auth), None, None))?;
         let mut state = self
             .session
             .write()
             .map_err(|_| VmsError::Unauthenticated)?;
-        let Some((_, catalog)) = state.as_mut().filter(|(current, _)| current == &cookie) else {
+        let Some((_, catalog)) = state.as_mut().filter(|(current, _)| current == &auth) else {
             return Ok(false);
         };
         let changed = *catalog != new;
@@ -796,7 +827,7 @@ impl Gateway {
     fn request(
         &self,
         path: &str,
-        cookie: Option<&SecretString>,
+        auth: Option<&Auth>,
         data: Option<Value>,
         action: Option<Action>,
     ) -> VmsResult<Response<ureq::Body>> {
@@ -805,52 +836,52 @@ impl Gateway {
         } else {
             Method::GET
         };
-        self.request_method(&method, path, cookie, data, action)
+        self.request_method(&method, path, auth, data, action)
     }
 
     fn request_method(
         &self,
         method: &Method,
         path: &str,
-        cookie: Option<&SecretString>,
+        auth: Option<&Auth>,
         data: Option<Value>,
         action: Option<Action>,
     ) -> VmsResult<Response<ureq::Body>> {
         let response = self
-            .send(method, path, cookie, data)
+            .send(method, path, auth, data)
             .map_err(|_| unreachable_gateway())?;
-        self.status(response, cookie, action)
+        self.status(response, auth, action)
     }
 
     fn send(
         &self,
         method: &Method,
         path: &str,
-        cookie: Option<&SecretString>,
+        auth: Option<&Auth>,
         data: Option<Value>,
     ) -> Result<Response<ureq::Body>, ureq::Error> {
         let url = format!("{}{path}", self.origin);
-        let auth = cookie.map(SecretString::expose).unwrap_or_default();
+        let cookie = auth.map_or("", Auth::cookie);
         match data {
             Some(data) if *method == Method::PUT => self
                 .http
                 .put(url)
-                .header("Cookie", auth)
+                .header("Cookie", cookie)
                 .header("Content-Type", "application/json")
                 .send(data.to_string()),
             Some(data) => self
                 .http
                 .post(url)
-                .header("Cookie", auth)
+                .header("Cookie", cookie)
                 .header("Content-Type", "application/json")
                 .send(data.to_string()),
             None if *method == Method::POST => {
-                self.http.post(url).header("Cookie", auth).send_empty()
+                self.http.post(url).header("Cookie", cookie).send_empty()
             }
             None if *method == Method::DELETE => {
-                self.http.delete(url).header("Cookie", auth).call()
+                self.http.delete(url).header("Cookie", cookie).call()
             }
-            None => self.http.get(url).header("Cookie", auth).call(),
+            None => self.http.get(url).header("Cookie", cookie).call(),
         }
     }
 
@@ -858,7 +889,7 @@ impl Gateway {
     fn status(
         &self,
         mut response: Response<ureq::Body>,
-        cookie: Option<&SecretString>,
+        auth: Option<&Auth>,
         action: Option<Action>,
     ) -> VmsResult<Response<ureq::Body>> {
         let status = response.status().as_u16();
@@ -869,7 +900,7 @@ impl Gateway {
             if let Ok(mut state) = self.session.write()
                 && state
                     .as_ref()
-                    .is_some_and(|(active, _)| Some(active) == cookie)
+                    .is_some_and(|(active, _)| Some(active) == auth)
             {
                 *state = None;
             }
@@ -930,7 +961,7 @@ impl Gateway {
     pub fn source(&self, path: &str) -> VmsResult<MediaSource> {
         let uri = format!("{}{path}", self.origin);
         let request_uri = uri.clone();
-        let cookie = self.cookie()?;
+        let auth = self.auth()?;
         let http = self.http.clone();
         Ok(MediaSource::GatewayMjpeg {
             uri,
@@ -938,7 +969,7 @@ impl Gateway {
                 let timeout = Some(Duration::from_secs(10));
                 let response = http
                     .get(&request_uri)
-                    .header("Cookie", cookie.expose())
+                    .header("Cookie", auth.cookie())
                     .config()
                     .timeout_global(None)
                     .timeout_connect(timeout)
@@ -962,7 +993,7 @@ impl Gateway {
     pub fn search(&self, id: &ChannelId, range: TimeRange) -> VmsResult<Vec<RecordingSpan>> {
         decode(self.request(
             &range_path(id, "recordings", range),
-            Some(&self.cookie()?),
+            Some(&self.auth()?),
             None,
             Some(Action::ViewRecording),
         ))
@@ -984,7 +1015,7 @@ impl Gateway {
         };
         self.request(
             &format!("/api/channels/{id}/ptz"),
-            Some(&self.cookie()?),
+            Some(&self.auth()?),
             Some(json!({ "direction": direction, "action": "nudge" })),
             Some(Action::Ptz),
         )
@@ -994,7 +1025,7 @@ impl Gateway {
     pub fn request_snapshot(&self, id: &ChannelId, file: &str) -> VmsResult<()> {
         self.request(
             &format!("/api/channels/{id}/snapshot"),
-            Some(&self.cookie()?),
+            Some(&self.auth()?),
             Some(json!({ "file": file })),
             Some(Action::Snapshot),
         )
@@ -1009,7 +1040,7 @@ impl Gateway {
         };
         decode(self.request(
             path,
-            Some(&self.cookie()?),
+            Some(&self.auth()?),
             watch.map(|enabled| json!({ "enabled": enabled })),
             Some(Action::ViewLive),
         ))
@@ -1023,7 +1054,7 @@ impl Gateway {
     ) -> VmsResult<AlarmPage> {
         decode(self.request(
             "/api/alarms/history",
-            Some(&self.cookie()?),
+            Some(&self.auth()?),
             Some(json!({ "filter": filter, "cursor": cursor, "limit": limit })),
             Some(Action::ViewLive),
         ))
@@ -1032,7 +1063,7 @@ impl Gateway {
     pub fn acknowledge_alarm(&self, id: &AlarmId) -> VmsResult<StoredAlarm> {
         decode(self.request(
             "/api/alarms/acknowledge",
-            Some(&self.cookie()?),
+            Some(&self.auth()?),
             Some(json!({ "id": id })),
             Some(Action::ViewLive),
         ))
@@ -1041,7 +1072,7 @@ impl Gateway {
     pub fn notification_rules(&self, target: &NotificationTarget) -> VmsResult<NotificationRules> {
         decode(self.request(
             "/api/alarms/notification-rules",
-            Some(&self.cookie()?),
+            Some(&self.auth()?),
             Some(json!({ "target": target })),
             Some(Action::ManageDevice),
         ))
@@ -1050,7 +1081,7 @@ impl Gateway {
     pub fn device_health_settings(&self) -> VmsResult<DeviceHealthSettings> {
         decode(self.request(
             "/api/alarms/device-health",
-            Some(&self.cookie()?),
+            Some(&self.auth()?),
             None,
             Some(Action::ManageDevice),
         ))
@@ -1064,7 +1095,7 @@ impl Gateway {
         self.request_method(
             &Method::PUT,
             "/api/alarms/notification-rules",
-            Some(&self.cookie()?),
+            Some(&self.auth()?),
             Some(json!({ "target": target, "rules": rules })),
             Some(Action::ManageDevice),
         )
@@ -1075,7 +1106,7 @@ impl Gateway {
         self.request_method(
             &Method::PUT,
             "/api/alarms/device-health",
-            Some(&self.cookie()?),
+            Some(&self.auth()?),
             Some(json!(settings)),
             Some(Action::ManageDevice),
         )
@@ -1244,7 +1275,7 @@ mod tests {
                 unified_vms_gateway::Gateway::new(app, false, &data, &MemorySecretStore::default());
             let stop = Arc::new(AtomicBool::new(false));
             let flag = stop.clone();
-            let worker = thread::spawn(move || gateway.serve_until(server, &flag).unwrap());
+            let worker = thread::spawn(move || gateway.serve_until(server, None, &flag).unwrap());
             let recorder = recorder(0).unwrap();
             Lab {
                 vendor: synthetic,
@@ -1781,7 +1812,7 @@ mod tests {
         ));
         let denied = client.request(
             &range_path(&channel.id, "playback.mjpeg", range),
-            Some(&client.cookie().unwrap()),
+            Some(&client.auth().unwrap()),
             None,
             Some(Action::ViewRecording),
         );
@@ -1877,15 +1908,137 @@ mod tests {
             .stream(&channel.id, Want::Live(StreamQuality::Sub))
             .unwrap()
             .source;
-        let cookie = client.cookie().unwrap();
+        let auth = client.auth().unwrap();
         client.logout_before_close();
         assert!(matches!(
-            client.request("/api/catalog", Some(&cookie), None, None),
+            client.request("/api/catalog", Some(&auth), None, None),
             Err(VmsError::Unauthenticated)
         ));
         assert_stream_failure(expired, FailureKind::Authentication);
         stop.store(true, Ordering::Relaxed);
         server_worker.join().unwrap();
+    }
+
+    #[test]
+    fn site_link_viewer_watches_the_shop_without_signing_in() {
+        const ADMIN: &str = "Admin-password1!";
+        const CAMERA: &str = "Camera-password3!";
+        vms_media::init().unwrap();
+        let rtsp = vms_simulator::SimServer::start(&vms_simulator::SimConfig {
+            port: 0,
+            cameras: 1,
+            width: 320,
+            height: 240,
+            credentials: Some(("camera".into(), CAMERA.into())),
+            replay_secs: Some(3),
+            ..Default::default()
+        })
+        .unwrap();
+        let isapi = IsapiServer::start(IsapiConfig {
+            port: 0,
+            cameras: 1,
+            username: "camera".into(),
+            password: CAMERA.into(),
+        })
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppService::new(
+            Database::open(dir.path().join("shop.sqlite3")).unwrap(),
+            Arc::new(MemorySecretStore::default()),
+        );
+        app.bootstrap_admin("admin", "Admin", ADMIN).unwrap();
+        app.login("admin", ADMIN).unwrap();
+        let site = Site::new("Shop", "UTC").unwrap();
+        app.save_site(&site).unwrap();
+        let mut device = Device::new(
+            site.id.clone(),
+            "Shop recorder",
+            Vendor::Hikvision,
+            "127.0.0.1",
+        );
+        device.http_port = isapi.port;
+        device.rtsp_port = rtsp.port;
+        let credential = DeviceCredential::new("camera", CAMERA);
+        let probe = app.test_device(&device, Some(&credential), None).unwrap();
+        let channel = app
+            .add_device(None, &mut device, Some(&credential), &probe)
+            .unwrap()
+            .remove(0);
+
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let direct = format!("http://{}", server.server_addr());
+        let site_link = unified_vms_gateway::SiteLinkListener::bind("127.0.0.1:0").unwrap();
+        let tunnel = format!("http://{}", site_link.server_addr());
+        let gateway = unified_vms_gateway::Gateway::new(
+            app.isolated_session(),
+            false,
+            dir.path(),
+            &MemorySecretStore::default(),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let serving =
+            thread::spawn(move || gateway.serve_until(server, Some(site_link), &stopping));
+
+        assert!(matches!(
+            Gateway::connect_read_only(&direct),
+            Err(VmsError::Unauthenticated)
+        ));
+        let viewer = Arc::new(Gateway::connect_read_only(&tunnel).unwrap());
+        let desktop = Backend::Remote(viewer.clone());
+        let catalog = desktop.catalog().unwrap();
+        assert_eq!(catalog.sites, std::slice::from_ref(&site));
+        assert_eq!(catalog.devices[0].id, device.id);
+        assert_eq!(catalog.channels[&device.id][0].id, channel.id);
+        let user = desktop.current_user().unwrap();
+        assert_eq!(user.username, vms_application::READ_ONLY_OWNER);
+        assert_eq!(user.role, Role::Operator);
+        for action in [Action::ViewLive, Action::ViewRecording, Action::Snapshot] {
+            assert!(desktop.can_on_channel(&channel.id, action), "{action:?}");
+        }
+        assert!(!desktop.can_on_channel(&channel.id, Action::Ptz));
+        assert!(!desktop.can_connect_devices());
+        assert!(!desktop.can(Action::ViewAudit));
+
+        let live = desktop
+            .stream(&channel.id, Want::Live(StreamQuality::Sub))
+            .unwrap();
+        assert_frame(live.source);
+        let range = TimeRange::new(
+            Utc::now() - chrono::Duration::seconds(20),
+            Utc::now() - chrono::Duration::seconds(17),
+        )
+        .unwrap();
+        let (found, _) = desktop.search_recordings_with_attempts(&channel.id, range);
+        assert!(!found.unwrap().is_empty());
+        let playback = desktop.stream(&channel.id, Want::Play(range)).unwrap();
+        assert_frame(playback.source);
+
+        assert!(matches!(
+            desktop.create_site(Site::new("Other", "UTC").unwrap()),
+            Err(VmsError::PermissionDenied {
+                action: Action::ManageDevice,
+                ..
+            })
+        ));
+        assert!(matches!(
+            desktop.ptz_nudge(&channel.id, PtzMove::UP, Duration::from_millis(200)),
+            Err(VmsError::PermissionDenied {
+                action: Action::Ptz,
+                ..
+            })
+        ));
+        assert!(matches!(
+            desktop.export_diagnostics(),
+            Err(VmsError::PermissionDenied { .. })
+        ));
+        viewer.refresh().unwrap();
+        assert_eq!(viewer.catalog().unwrap().sites, [site]);
+
+        desktop.logout();
+        assert!(desktop.current_user().is_none());
+        stop.store(true, Ordering::Release);
+        serving.join().unwrap().unwrap();
     }
 
     #[test]
@@ -1898,7 +2051,7 @@ mod tests {
             .build()
             .into();
         *client.session.write().unwrap() = Some((
-            SecretString::new("fixture".to_string()),
+            Auth::Cookie(SecretString::new("fixture".to_string())),
             Catalog {
                 easy_connect: true,
                 p2p_available: false,

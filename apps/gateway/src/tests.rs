@@ -1175,7 +1175,7 @@ fn self_password_reset_keeps_only_the_callers_session() {
 }
 
 #[test]
-fn bootstrap_only_accepts_loopback_peers() {
+fn bootstrap_only_accepts_loopback_peers_on_the_direct_listener() {
     use tiny_http::{Header, Method, TestRequest};
 
     let f = Fixture::new();
@@ -1198,20 +1198,170 @@ fn bootstrap_only_accepts_loopback_peers() {
             .into()
     };
     let denied = gateway
-        .route(&mut request("192.0.2.10:2000"))
+        .route(&mut request("192.0.2.10:2000"), Origin::Direct)
         .err()
         .unwrap();
     assert_eq!(denied.response().status_code().0, 403);
     assert!(f.app.needs_bootstrap().unwrap());
+    let tunnelled = gateway
+        .route(&mut request("127.0.0.1:2000"), Origin::SiteLink)
+        .err()
+        .unwrap();
+    assert_eq!(tunnelled.response().status_code().0, 404);
+    assert!(f.app.needs_bootstrap().unwrap());
     assert_eq!(
         gateway
-            .route(&mut request("[::1]:2000"))
+            .route(&mut request("[::1]:2000"), Origin::Direct)
             .ok()
             .unwrap()
             .status_code()
             .0,
         201
     );
+}
+
+#[test]
+fn site_link_listener_serves_cameras_read_only_without_a_sign_in() {
+    let simulator = test_rtsp_camera();
+    vms_media::init().unwrap();
+    let f = Fixture::new();
+    let owner = f.bootstrap();
+    let admin = session(&owner);
+    let site = body(
+        f.post("/api/sites", json!({"name":"Shop","timezone":"UTC"}), admin),
+        201,
+    );
+    let camera = body(f.post("/api/devices", json!({
+        "site_id":site["id"], "name":"Entrance", "brand":"generic_rtsp", "mode":"local",
+        "host":"127.0.0.1", "rtsp_port":simulator.port, "live_path":"/ch1/main", "sub_path":"/ch1/sub"
+    }), admin), 201);
+    let (device, id) = (&camera["device"]["id"], &camera["channels"][0]["id"]);
+
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let direct = format!("http://{}", server.server_addr());
+    let site_link = SiteLinkListener::bind("127.0.0.1:0").unwrap();
+    let tunnel = format!("http://{}", site_link.server_addr());
+    let gateway = Gateway::new(
+        f.app.isolated_session(),
+        false,
+        &f.data_dir,
+        &MemorySecretStore::default(),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&stop);
+    let serving = thread::spawn(move || gateway.serve_until(server, Some(site_link), &stopping));
+    let get = |base: &str, path: &str, cookie: &str| {
+        f.http
+            .get(format!("{base}{path}"))
+            .header("Cookie", cookie)
+            .call()
+            .unwrap()
+    };
+    let post = |path: &str, data: Value| {
+        f.http
+            .post(format!("{tunnel}{path}"))
+            .header("Content-Type", "application/json")
+            .send(data.to_string())
+            .unwrap()
+    };
+
+    assert_eq!(get(&direct, "/api/catalog", "").status(), 401);
+    let catalog = body(get(&tunnel, "/api/catalog", ""), 200);
+    assert_eq!(catalog["user"]["username"], "site-link-owner");
+    assert_eq!(
+        catalog["actions"],
+        json!(["view_live", "view_recording", "snapshot"])
+    );
+    assert_eq!(catalog["devices"][0]["channels"][0]["channel"]["id"], *id);
+    let mut live = get(
+        &tunnel,
+        &format!(
+            "/api/channels/{}/stream.mjpeg?quality=sub",
+            id.as_str().unwrap()
+        ),
+        "",
+    );
+    assert_eq!(live.status(), 200);
+    let mut first = String::new();
+    BufReader::new(live.body_mut().as_reader())
+        .read_line(&mut first)
+        .unwrap();
+    assert_eq!(first, "--uvmsframe\r\n");
+    drop(live);
+
+    let channel = |operation: &str| format!("/api/channels/{}/{operation}", id.as_str().unwrap());
+    let refused = [
+        post("/api/sites", json!({"name":"Other","timezone":"UTC"})),
+        post(&channel("ptz"), json!({"direction":"up","action":"start"})),
+        post(
+            &channel("exports"),
+            json!({"start":"2026-01-01T00:00:00Z","end":"2026-01-01T00:01:00Z"}),
+        ),
+        get(&tunnel, "/api/users", ""),
+        get(&tunnel, "/api/audit", ""),
+        f.http
+            .delete(format!("{tunnel}/api/devices/{}", device.as_str().unwrap()))
+            .call()
+            .unwrap(),
+    ];
+    for response in refused {
+        assert_eq!(response.status(), 403);
+    }
+    let bootstrap = post(
+        "/api/bootstrap",
+        json!({"username":"tunnel","display_name":"Tunnel","password":ACCOUNT}),
+    );
+    assert_eq!(bootstrap.status(), 404);
+    let catalog = body(get(&tunnel, "/api/catalog", ""), 200);
+    assert_eq!(catalog["devices"].as_array().unwrap().len(), 1);
+
+    // No sign-in over the tunnel, and a failed one leaves the saved sign-in alone.
+    f.app.set_remembered_login("admin", ACCOUNT, true).unwrap();
+    for password in [ACCOUNT, "wrong-password"] {
+        let login = post(
+            "/api/auth/login",
+            json!({"username":"admin","password":password}),
+        );
+        assert_eq!(login.status(), 404);
+    }
+    assert!(f.app.remembered_login().unwrap().auto_login);
+    assert_eq!(
+        body(get(&tunnel, "/api/catalog", ""), 200)["user"]["username"],
+        "site-link-owner"
+    );
+
+    stop.store(true, Ordering::Release);
+    serving.join().unwrap().unwrap();
+}
+
+#[test]
+fn read_only_owner_session_outlives_a_sign_in() {
+    use tiny_http::{Header, TestRequest};
+
+    let f = Fixture::new();
+    f.bootstrap();
+    let app = f.app.isolated_session();
+    let user = app.login("admin", ACCOUNT).unwrap().user;
+    let sessions = auth::Sessions::default();
+    let token = sessions.issue(app, user.id);
+    let cookie = Header::from_bytes("Cookie", format!("uvms_session={token}")).unwrap();
+    let signed_in = sessions
+        .get(&TestRequest::new().with_header(cookie).into())
+        .unwrap();
+    let read_only_owner = auth::SessionInfo::read_only_owner(&f.app);
+
+    // A sign-in lasts 12 hours; a viewer at the center may watch for longer.
+    let later = std::time::Instant::now() + Duration::from_secs(13 * 60 * 60);
+    assert!(signed_in.fresh() && !signed_in.fresh_at(later));
+    assert!(read_only_owner.fresh() && read_only_owner.fresh_at(later));
+}
+
+#[test]
+fn site_link_listener_refuses_addresses_off_this_machine() {
+    for address in ["0.0.0.0:0", "[::]:0", "192.0.2.10:8090"] {
+        let refused = SiteLinkListener::bind(address).err().unwrap();
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+    }
 }
 
 #[test]
@@ -1933,7 +2083,7 @@ fn device_health_is_automatic_persisted_and_scoped_to_live_access() {
     );
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
-    let worker = thread::spawn(move || gateway.serve_until(health_server, &stopped).unwrap());
+    let worker = thread::spawn(move || gateway.serve_until(health_server, None, &stopped).unwrap());
     let access = |username| {
         f.http
             .post(format!("{health_base}/api/auth/login"))

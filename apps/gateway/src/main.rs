@@ -10,7 +10,7 @@ use std::{
     sync::atomic::AtomicBool,
 };
 use tracing_subscriber::prelude::*;
-use unified_vms_gateway::Gateway;
+use unified_vms_gateway::{Gateway, SiteLinkListener};
 use vms_application::AppService;
 use vms_storage::Database;
 use zeroize::{Zeroize, Zeroizing};
@@ -26,6 +26,9 @@ fn main() -> Result<(), StartupError> {
 
 fn run() -> Result<(), StartupError> {
     let mut listen = env::var("VMS_GATEWAY_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
+    let mut site_link = env::var("VMS_SITELINK_LISTEN")
+        .ok()
+        .filter(|address| !address.is_empty());
     let mut data_dir = vms_security::default_data_dir();
     let mut ephemeral = false;
     let mut secure_cookies = false;
@@ -40,6 +43,13 @@ fn run() -> Result<(), StartupError> {
                     .and_then(|value| value.into_string().ok())
                     .ok_or("--listen requires an address")?;
             }
+            Some("--site-link-listen") => {
+                site_link = Some(
+                    args.next()
+                        .and_then(|value| value.into_string().ok())
+                        .ok_or("--site-link-listen requires an address")?,
+                );
+            }
             Some("--data-dir") => data_dir = path_arg(&mut args, "--data-dir")?,
             Some("--ephemeral-secrets") => ephemeral = true,
             Some("--secure-cookies") => secure_cookies = true,
@@ -47,7 +57,7 @@ fn run() -> Result<(), StartupError> {
             Some("--tls-key") => tls_key = Some(path_arg(&mut args, "--tls-key")?),
             Some("--help" | "-h") => {
                 println!(
-                    "Usage: unified-vms-gateway [--listen ADDR] [--data-dir PATH] [--ephemeral-secrets] [--secure-cookies] [--tls-cert PEM --tls-key PEM]"
+                    "Usage: unified-vms-gateway [--listen ADDR] [--site-link-listen LOOPBACK_ADDR] [--data-dir PATH] [--ephemeral-secrets] [--secure-cookies] [--tls-cert PEM --tls-key PEM]"
                 );
                 return Ok(());
             }
@@ -60,6 +70,10 @@ fn run() -> Result<(), StartupError> {
         _ => return Err("--tls-cert and --tls-key must be supplied together".into()),
     };
     secure_cookies |= tls.is_some();
+    let site_link = site_link
+        .as_deref()
+        .map(SiteLinkListener::bind)
+        .transpose()?;
     let filter = ["ureq=info", "ureq_proto=off"]
         .into_iter()
         .filter_map(|directive| directive.parse().ok())
@@ -86,6 +100,9 @@ fn run() -> Result<(), StartupError> {
         None => (tiny_http::Server::http(&listen)?, "http"),
     };
     tracing::info!(name: "gateway.started", address = %server.server_addr(), scheme, "gateway listening");
+    if let Some(site_link) = &site_link {
+        tracing::info!(name: "gateway.site_link_started", address = %site_link.server_addr(), "Site Link listener serving cameras read-only without a sign-in");
+    }
     Gateway::new(
         AppService::new(db, secrets.clone())
             .with_vendor_accounts()
@@ -94,7 +111,7 @@ fn run() -> Result<(), StartupError> {
         &data_dir,
         secrets.as_ref(),
     )
-    .serve_until(server, &stopping)?;
+    .serve_until(server, site_link, &stopping)?;
     Ok(())
 }
 

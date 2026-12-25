@@ -7,11 +7,13 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use vms_domain::{Site, VmsError};
 
+use crate::add_shop::AddShop;
 use crate::device_wizard::{DeviceWizard, RemoveDevice};
 use crate::organize::LocationDialog;
 use crate::problem_text::{message, sentence};
 use crate::root::{Root, SidebarRow, input};
 use crate::setup_transfer::SetupTransfer;
+use crate::site_link_setup::SiteLinkSetup;
 use crate::text_input::{Edited, FocusNext, FocusPrev, TextInput};
 use crate::theme::*;
 
@@ -47,6 +49,10 @@ pub enum Dialog {
     Shortcuts,
     /// Erase local accounts, catalog data, and saved credentials to restart setup.
     ResetWorkstation(ResetWorkstation),
+    /// Add a shop to the Site Link fleet by a one-time code.
+    AddShop(Box<AddShop>),
+    /// The hub address and owner token the shop console opens with at the next launch.
+    SiteLink(Box<SiteLinkSetup>),
 }
 
 /// "Reset this computer?": typed confirmation gate before wiping local data.
@@ -89,6 +95,8 @@ impl Dialog {
             Dialog::Location(d) => vec![d.name.focus_handle(cx), d.filter.focus_handle(cx)],
             Dialog::Setup(s) => s.focus_order(cx),
             Dialog::ResetWorkstation(d) => vec![d.confirm.focus_handle(cx)],
+            Dialog::AddShop(d) => d.focus_order(cx),
+            Dialog::SiteLink(d) => d.focus_order(cx),
             Dialog::RemoveSite(_)
             | Dialog::RemoveDevice(_)
             | Dialog::Update
@@ -108,6 +116,8 @@ impl Dialog {
             Dialog::RemoveDevice(d) => d.removing.is_some(),
             Dialog::Setup(s) => s.busy(),
             Dialog::ResetWorkstation(d) => d.resetting.is_some(),
+            Dialog::AddShop(d) => d.adding(),
+            Dialog::SiteLink(d) => d.busy(),
         }
     }
 
@@ -122,12 +132,14 @@ impl Dialog {
             }
             Dialog::Setup(s) => s.forget_secrets(cx),
             Dialog::ResetWorkstation(d) => d.confirm.update(cx, |t, cx| t.set_text("", cx)),
+            Dialog::SiteLink(d) => d.token.update(cx, |t, cx| t.set_text("", cx)),
             Dialog::EditSite(_)
             | Dialog::RemoveSite(_)
             | Dialog::RemoveDevice(_)
             | Dialog::Location(_)
             | Dialog::Update
-            | Dialog::Shortcuts => {}
+            | Dialog::Shortcuts
+            | Dialog::AddShop(_) => {}
         }
     }
 }
@@ -377,7 +389,7 @@ fn cycle_focus(order: &[FocusHandle], fallback: &FocusHandle, forward: bool, win
 }
 
 /// A field with its error (if any) and a hint under the input.
-fn checked_field(
+pub(crate) fn checked_field(
     label_text: &'static str,
     input: &Entity<TextInput>,
     error: Option<&SharedString>,
@@ -477,6 +489,8 @@ impl Root {
             }
             Some(Dialog::Setup(_)) => self.confirm_setup(window, cx),
             Some(Dialog::ResetWorkstation(_)) => self.confirm_reset_workstation(window, cx),
+            Some(Dialog::AddShop(_)) => self.get_shop_code(window, cx),
+            Some(Dialog::SiteLink(_)) => self.save_site_link(window, cx),
             // Removing takes a click on the button.
             Some(
                 Dialog::RemoveSite(_)
@@ -501,6 +515,8 @@ impl Root {
             Dialog::Update => self.update_dialog_frame(cx),
             Dialog::Shortcuts => self.shortcuts_dialog_frame(cx),
             Dialog::ResetWorkstation(d) => self.reset_workstation_frame(d, cx),
+            Dialog::AddShop(d) => self.add_shop_frame(d, cx),
+            Dialog::SiteLink(d) => self.site_link_frame(d, cx),
         };
         Some(
             frame

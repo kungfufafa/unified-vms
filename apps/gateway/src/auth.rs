@@ -61,13 +61,41 @@ pub(crate) struct SessionInfo {
     pub(crate) alarms: crate::alarms::Hub,
     pub(crate) setup: Mutex<Option<crate::parity::SetupTicket>>,
     user_id: UserId,
-    expires: Instant,
+    /// `None` for the read-only owner's session, which never expires.
+    expires: Option<Instant>,
     revoked: AtomicBool,
 }
 
 impl SessionInfo {
+    fn new(app: AppService, user_id: UserId, expires: Option<Instant>) -> Self {
+        Self {
+            connections: Default::default(),
+            app: Arc::new(app),
+            alarms: crate::alarms::Hub::default(),
+            setup: Mutex::default(),
+            user_id,
+            expires,
+            revoked: AtomicBool::new(false),
+        }
+    }
+
+    /// The one session that every Site Link request without a sign-in shares. It is never in
+    /// [`Sessions`], so no token reaches it, and it never expires, so a viewer at the center
+    /// can watch for days.
+    pub(crate) fn read_only_owner(app: &AppService) -> Self {
+        Self::new(
+            app.read_only_owner_session(),
+            UserId::from_raw(vms_application::READ_ONLY_OWNER),
+            None,
+        )
+    }
+
     pub(crate) fn fresh(&self) -> bool {
-        !self.revoked.load(Ordering::Acquire) && Instant::now() < self.expires
+        self.fresh_at(Instant::now())
+    }
+
+    pub(crate) fn fresh_at(&self, now: Instant) -> bool {
+        !self.revoked.load(Ordering::Acquire) && self.expires.is_none_or(|expires| now < expires)
     }
 
     fn revoke(&self) {
@@ -88,15 +116,7 @@ impl Sessions {
         let token = hex::encode(bytes);
         self.0.write().insert(
             token.clone(),
-            Arc::new(SessionInfo {
-                connections: Default::default(),
-                app: Arc::new(app),
-                alarms: crate::alarms::Hub::default(),
-                setup: Mutex::default(),
-                user_id,
-                expires: Instant::now() + TTL,
-                revoked: AtomicBool::new(false),
-            }),
+            Arc::new(SessionInfo::new(app, user_id, Some(Instant::now() + TTL))),
         );
         token
     }

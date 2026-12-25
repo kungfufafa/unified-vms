@@ -12,13 +12,17 @@ use vms_domain::*;
 use vms_media::MediaSource;
 use vms_storage::AuditEvent;
 
-use crate::gateway::{Gateway, SetupTicket, range_path};
+use crate::gateway::{Catalog, Gateway, SetupTicket, range_path};
+use crate::site_fleet::Fleet;
 use crate::tile::{Stream, Want};
 
 #[derive(Clone)]
 pub enum Backend {
     Local(Arc<AppService>),
     Remote(Arc<Gateway>),
+    /// Many shops over Site Link, viewed as one catalog by the read-only owner. A channel's
+    /// operations go to the shop that serves it, which answers as a single gateway does.
+    Fleet(Arc<Fleet>),
 }
 
 pub enum OpenedSetup {
@@ -42,11 +46,34 @@ impl OpenedSetup {
     }
 }
 
+#[derive(Default)]
 pub struct WorkspaceCatalog {
     pub sites: Vec<Site>,
     pub devices: Vec<Device>,
     pub channels: HashMap<DeviceId, Vec<Channel>>,
     pub capabilities: HashMap<DeviceId, CapabilitySet>,
+}
+
+/// The catalogs side by side. Their ids are UUIDs, so ids from different gateways never collide.
+impl FromIterator<Catalog> for WorkspaceCatalog {
+    fn from_iter<I: IntoIterator<Item = Catalog>>(catalogs: I) -> Self {
+        let mut merged = Self::default();
+        for catalog in catalogs {
+            merged.sites.extend(catalog.sites);
+            for entry in catalog.devices {
+                let id = entry.device.id.clone();
+                merged.channels.insert(
+                    id.clone(),
+                    entry.channels.into_iter().map(|ch| ch.channel).collect(),
+                );
+                merged
+                    .capabilities
+                    .insert(id, CapabilitySet::new(entry.capabilities));
+                merged.devices.push(entry.device);
+            }
+        }
+        merged
+    }
 }
 
 impl From<Arc<AppService>> for Backend {
@@ -64,6 +91,7 @@ macro_rules! local_only {
                     Self::Remote(_) => Err(VmsError::Validation(
                         "This operation is not available in gateway mode.".into(),
                     )),
+                    Self::Fleet(_) => Err(view_only()),
                 }
             }
         )*
@@ -73,15 +101,22 @@ macro_rules! local_only {
 impl Backend {
     pub fn remote(&self) -> Option<&Arc<Gateway>> {
         match self {
-            Self::Local(_) => None,
+            Self::Local(_) | Self::Fleet(_) => None,
             Self::Remote(gateway) => Some(gateway),
+        }
+    }
+
+    pub fn fleet(&self) -> Option<&Arc<Fleet>> {
+        match self {
+            Self::Local(_) | Self::Remote(_) => None,
+            Self::Fleet(fleet) => Some(fleet),
         }
     }
 
     pub fn needs_bootstrap(&self) -> VmsResult<bool> {
         match self {
             Self::Local(app) => app.needs_bootstrap(),
-            Self::Remote(_) => Ok(false),
+            Self::Remote(_) | Self::Fleet(_) => Ok(false),
         }
     }
 
@@ -89,6 +124,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.login(user, password),
             Self::Remote(gateway) => gateway.login(user, password),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -96,6 +132,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.logout(),
             Self::Remote(gateway) => gateway.logout(),
+            Self::Fleet(_) => {}
         }
     }
 
@@ -103,20 +140,21 @@ impl Backend {
         match self {
             Self::Local(app) => app.current_user(),
             Self::Remote(gateway) => gateway.current_user(),
+            Self::Fleet(_) => Some(vms_application::read_only_owner()),
         }
     }
 
     pub fn remembered_login(&self) -> Option<RememberedLogin> {
         match self {
             Self::Local(app) => app.remembered_login(),
-            Self::Remote(_) => None,
+            Self::Remote(_) | Self::Fleet(_) => None,
         }
     }
 
     pub fn secret_backend(&self) -> &'static str {
         match self {
             Self::Local(app) => app.secret_backend(),
-            Self::Remote(_) => "Gateway",
+            Self::Remote(_) | Self::Fleet(_) => "Gateway",
         }
     }
 
@@ -124,6 +162,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.can(action),
             Self::Remote(gateway) => action == Action::ViewAudit && gateway.can(action),
+            Self::Fleet(_) => vms_application::READ_ONLY_OWNER_ACTIONS.contains(&action),
         }
     }
 
@@ -137,6 +176,9 @@ impl Backend {
             Self::Remote(gateway) => Network::Gateway {
                 p2p_available: gateway.p2p_available(),
             },
+            Self::Fleet(_) => Network::Gateway {
+                p2p_available: false,
+            },
         };
         methods(brand, network)
     }
@@ -148,6 +190,7 @@ impl Backend {
                 Ok(site)
             }
             Self::Remote(gateway) => gateway.create_site(&site),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -158,6 +201,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.account_panel(action),
             Self::Remote(gateway) => gateway.account_panel(action),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -165,6 +209,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.can(Action::ManageDevice),
             Self::Remote(gateway) => gateway.can(Action::ManageDevice),
+            Self::Fleet(_) => false,
         }
     }
 
@@ -172,6 +217,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.export_diagnostics(vms_diagnostics::Service::Desktop),
             Self::Remote(gateway) => gateway.export_diagnostics(),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -179,6 +225,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.can(Action::ManageUsers),
             Self::Remote(gateway) => gateway.can(Action::ManageUsers),
+            Self::Fleet(_) => false,
         }
     }
 
@@ -186,48 +233,33 @@ impl Backend {
         match self {
             Self::Local(app) => app.can_on_channel(id, action),
             Self::Remote(gateway) => action != Action::Export && gateway.can_on_channel(id, action),
+            Self::Fleet(fleet) => fleet
+                .route(id)
+                .is_ok_and(|gateway| Self::Remote(gateway).can_on_channel(id, action)),
         }
     }
 
     pub fn catalog(&self) -> VmsResult<WorkspaceCatalog> {
-        let mut channels = HashMap::new();
-        let mut capabilities = HashMap::new();
-        let (sites, devices) = match self {
+        match self {
             Self::Local(app) => {
+                let mut channels = HashMap::new();
+                let mut capabilities = HashMap::new();
                 let sites = app.sites()?;
                 let devices = app.devices(None)?;
                 for device in &devices {
                     channels.insert(device.id.clone(), app.channels(&device.id)?);
                     capabilities.insert(device.id.clone(), app.capabilities(&device.id)?);
                 }
-                (sites, devices)
+                Ok(WorkspaceCatalog {
+                    sites,
+                    devices,
+                    channels,
+                    capabilities,
+                })
             }
-            Self::Remote(gateway) => {
-                let catalog = gateway.catalog()?;
-                let devices = catalog
-                    .devices
-                    .into_iter()
-                    .map(|entry| {
-                        channels.insert(
-                            entry.device.id.clone(),
-                            entry.channels.into_iter().map(|ch| ch.channel).collect(),
-                        );
-                        capabilities.insert(
-                            entry.device.id.clone(),
-                            CapabilitySet::new(entry.capabilities),
-                        );
-                        entry.device
-                    })
-                    .collect();
-                (catalog.sites, devices)
-            }
-        };
-        Ok(WorkspaceCatalog {
-            sites,
-            devices,
-            channels,
-            capabilities,
-        })
+            Self::Remote(gateway) => Ok([gateway.catalog()?].into_iter().collect()),
+            Self::Fleet(fleet) => Ok(fleet.catalogs().into_iter().collect()),
+        }
     }
 
     pub fn stream(&self, id: &ChannelId, want: Want) -> VmsResult<Stream> {
@@ -278,6 +310,7 @@ impl Backend {
                     quality,
                 })
             }
+            Self::Fleet(fleet) => Self::Remote(fleet.route(id)?).stream(id, want),
         }
     }
 
@@ -285,6 +318,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.preview_stream(id, range).map(crate::tile::media_source),
             Self::Remote(gateway) => gateway.source(&range_path(id, "preview.mjpeg", range)),
+            Self::Fleet(fleet) => Self::Remote(fleet.route(id)?).preview_stream(id, range),
         }
     }
 
@@ -296,6 +330,10 @@ impl Backend {
         match self {
             Self::Local(app) => app.search_recordings_with_attempts(id, range),
             Self::Remote(gateway) => (gateway.search(id, range), 0),
+            Self::Fleet(fleet) => match fleet.route(id) {
+                Ok(gateway) => Self::Remote(gateway).search_recordings_with_attempts(id, range),
+                Err(error) => (Err(error), 0),
+            },
         }
     }
 
@@ -303,13 +341,14 @@ impl Backend {
         match self {
             Self::Local(app) => app.ptz_nudge(id, mv, duration),
             Self::Remote(gateway) => gateway.ptz(id, mv),
+            Self::Fleet(fleet) => Self::Remote(fleet.route(id)?).ptz_nudge(id, mv, duration),
         }
     }
 
     pub fn groups(&self) -> VmsResult<Vec<CameraGroup>> {
         match self {
             Self::Local(app) => app.groups(),
-            Self::Remote(_) => Ok(Vec::new()),
+            Self::Remote(_) | Self::Fleet(_) => Ok(Vec::new()),
         }
     }
 
@@ -317,6 +356,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.layouts(),
             Self::Remote(gateway) => gateway.layouts(),
+            Self::Fleet(_) => Ok(Vec::new()),
         }
     }
 
@@ -324,6 +364,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.save_layout(layout),
             Self::Remote(gateway) => gateway.save_layout(layout, create),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -331,6 +372,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.delete_layout(id),
             Self::Remote(gateway) => gateway.delete_layout(id),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -338,6 +380,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.audit_events(limit),
             Self::Remote(gateway) => gateway.audit_events(limit),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -345,6 +388,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.verify_audit_chain(),
             Self::Remote(gateway) => gateway.verify_audit_chain(),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -358,6 +402,7 @@ impl Backend {
                 .open_setup(file, passphrase)
                 .map(Box::new)
                 .map(OpenedSetup::Remote),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -371,6 +416,7 @@ impl Backend {
             (Self::Remote(gateway), OpenedSetup::Remote(opened)) => {
                 gateway.import_setup(opened, options)
             }
+            (Self::Fleet(_), _) => Err(view_only()),
             _ => Err(VmsError::Validation("Open the setup file again.".into())),
         }
     }
@@ -379,6 +425,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.secrets_ok(),
             Self::Remote(gateway) => gateway.secrets_ok(),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -389,6 +436,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.discover_devices(wait),
             Self::Remote(gateway) => gateway.discover_devices(),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -396,6 +444,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.probe_device(id),
             Self::Remote(gateway) => gateway.probe_device(id),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -425,6 +474,7 @@ impl Backend {
             Self::Remote(_) => Err(VmsError::Validation(
                 "Editing connections is not available in desktop gateway mode.".into(),
             )),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -439,16 +489,19 @@ impl Backend {
         match self {
             Self::Local(app) => app.preview_device(device, credential, probe, index, cancelled),
             Self::Remote(gateway) => gateway.preview_device(device, probe, index, cancelled),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
     pub fn discard_test(&self, device: &Device) {
-        if let Self::Remote(gateway) = self {
-            gateway.discard_test(&device.id);
-        } else if device.vendor.uses_p2p() {
-            let device = device.clone();
-            let _ =
-                std::thread::Builder::new().spawn(move || vms_vendors::discard_p2p_draft(&device));
+        match self {
+            Self::Remote(gateway) => gateway.discard_test(&device.id),
+            Self::Local(_) if device.vendor.uses_p2p() => {
+                let device = device.clone();
+                let _ = std::thread::Builder::new()
+                    .spawn(move || vms_vendors::discard_p2p_draft(&device));
+            }
+            Self::Local(_) | Self::Fleet(_) => {}
         }
     }
 
@@ -465,6 +518,7 @@ impl Backend {
             Self::Remote(gateway) => {
                 gateway.add_device(site, device, credential, probe, inventory_only)
             }
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -476,6 +530,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.inspect_device_certificate(draft, existing),
             Self::Remote(gateway) => gateway.inspect_device_certificate(draft, existing),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -490,6 +545,7 @@ impl Backend {
             Self::Remote(gateway) => {
                 gateway.change_device_certificate(draft, existing, Some(fingerprint))
             }
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -501,20 +557,21 @@ impl Backend {
         match self {
             Self::Local(app) => app.reset_device_certificate(draft, existing),
             Self::Remote(gateway) => gateway.change_device_certificate(draft, existing, None),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
     pub fn last_view(&self) -> VmsResult<Option<SavedLayout>> {
         match self {
             Self::Local(app) => app.last_view(),
-            Self::Remote(_) => Ok(None),
+            Self::Remote(_) | Self::Fleet(_) => Ok(None),
         }
     }
 
     pub fn save_last_view(&self, grid: GridSize, slots: &[Option<ChannelId>]) -> VmsResult<()> {
         match self {
             Self::Local(app) => app.save_last_view(grid, slots),
-            Self::Remote(_) => Ok(()),
+            Self::Remote(_) | Self::Fleet(_) => Ok(()),
         }
     }
 
@@ -527,6 +584,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.alarm_history(filter, cursor, limit),
             Self::Remote(app) => app.alarm_history(filter, cursor, limit),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -534,6 +592,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.acknowledge_alarm(id),
             Self::Remote(app) => app.acknowledge_alarm(id),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -541,6 +600,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.notification_rules(target),
             Self::Remote(app) => app.notification_rules(target),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -552,6 +612,7 @@ impl Backend {
         match self {
             Self::Local(app) => app.set_notification_rules(target, rules),
             Self::Remote(app) => app.set_notification_rules(target, rules),
+            Self::Fleet(_) => Err(view_only()),
         }
     }
 
@@ -582,4 +643,10 @@ impl Backend {
         fn watch_alarms(id: &DeviceId, stop: &AtomicBool, on: impl FnMut(AlarmWatch)) -> ();
         fn snapshot_taken(id: &ChannelId, file: &str) -> ();
     }
+}
+
+/// Why a linked shop refuses anything but viewing: the fleet views every shop as the
+/// read-only owner.
+fn view_only() -> VmsError {
+    VmsError::Validation("Linked sites can only be viewed from here.".into())
 }

@@ -7604,6 +7604,7 @@ dependencies = [
  "vms-media",
  "vms-security",
  "vms-simulator",
+ "vms-sitelink",
  "vms-storage",
  "vms-vendors",
 ]
@@ -7639,6 +7640,21 @@ dependencies = [
  "vms-simulator",
  "vms-storage",
  "vms-vendors",
+ "zeroize",
+]
+
+[[package]]
+name = "unified-vms-sitelink"
+version = "0.1.7"
+dependencies = [
+ "ctrlc",
+ "signal-hook",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "vms-domain",
+ "vms-security",
+ "vms-sitelink",
  "zeroize",
 ]
 
@@ -7981,6 +7997,22 @@ dependencies = [
  "vms-security",
  "vms-storage",
  "vms-vendors",
+]
+
+[[package]]
+name = "vms-sitelink"
+version = "0.1.7"
+dependencies = [
+ "hex",
+ "mio",
+ "parking_lot",
+ "rand 0.8.8",
+ "rcgen",
+ "rustls 0.23.48",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "vms-domain",
+ "zeroize",
 ]
 
 [[package]]

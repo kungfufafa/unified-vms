@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -188,6 +189,10 @@ pub struct Perms {
 
 pub struct Root {
     pub app: Backend,
+    /// Where this computer keeps its data, the Site Link shops included.
+    pub data_dir: PathBuf,
+    /// This computer's password store, where the shop console keeps its owner token.
+    pub secrets: Arc<dyn vms_security::SecretStore>,
     pub screen: Screen,
     /// No account exists yet: the sign-in card creates the first administrator.
     pub bootstrap: bool,
@@ -315,7 +320,13 @@ pub fn input(
 }
 
 impl Root {
-    pub fn new(app: impl Into<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        app: impl Into<Backend>,
+        data_dir: PathBuf,
+        secrets: Arc<dyn vms_security::SecretStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let app = app.into();
         let bootstrap = app.needs_bootstrap().unwrap_or(false);
         if let Some(gateway) = app.remote().cloned() {
@@ -341,6 +352,41 @@ impl Root {
                                 if matches!(result, Ok(true)) {
                                     root.reload();
                                 }
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        if let Some(fleet) = app.fleet().cloned() {
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    let Ok(active) = this.update_in(cx, |root, _, _| {
+                        root.screen == Screen::Main && !root.closing
+                    }) else {
+                        break;
+                    };
+                    if !active {
+                        continue;
+                    }
+                    let fleet = fleet.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            for (shop, _) in fleet.shops() {
+                                fleet.refresh(&shop.site);
+                            }
+                        })
+                        .await;
+                    if this
+                        .update_in(cx, |root, _, cx| {
+                            if root.screen == Screen::Main {
+                                root.reload();
                                 cx.notify();
                             }
                         })
@@ -483,8 +529,14 @@ impl Root {
             update: crate::update_ui::UpdateManager::new(),
             closing: false,
             app,
+            data_dir,
+            secrets,
         };
-        root.apply_remembered_login(true, window, cx);
+        if let Some(owner) = root.app.fleet().and(root.app.current_user()) {
+            root.show_main(&owner, window, cx);
+        } else {
+            root.apply_remembered_login(true, window, cx);
+        }
         root.start_startup_update_check(cx);
         root
     }

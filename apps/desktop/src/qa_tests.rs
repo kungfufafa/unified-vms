@@ -68,7 +68,9 @@ fn open_root_window(
     app: impl Into<crate::backend::Backend>,
     win_size: Size<Pixels>,
 ) -> (Entity<Root>, &mut VisualTestContext) {
-    let (view, vcx) = cx.add_window_view(|window, cx| Root::new(app, window, cx));
+    let secrets = Arc::new(MemorySecretStore::persistent_for_tests());
+    let (view, vcx) =
+        cx.add_window_view(|window, cx| Root::new(app, crate::data_dir(), secrets, window, cx));
     vcx.simulate_resize(win_size);
     let _ = vcx.refresh();
     vcx.run_until_parked();
@@ -114,6 +116,393 @@ async fn qa_gateway_fleet_does_not_treat_redacted_credentials_as_missing(cx: &mu
         assert!(root.device_needs_password(&root.devices[0]));
         assert_eq!(root.fleet_pulse().0, "0 cams · 0/1 OK · 1 attention");
     });
+}
+
+#[gpui::test]
+async fn qa_a_site_link_fleet_opens_on_the_workspace_without_signing_in(cx: &mut TestAppContext) {
+    let (_guard, _data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+
+    let fleet = Arc::new(crate::site_fleet::Fleet::new(
+        "127.0.0.1:9".parse().unwrap(),
+        vms_sitelink::OwnerToken::parse("fleet-start-in-main-ok").unwrap(),
+        None,
+        None,
+    ));
+    let (view, vcx) = open_root_window(
+        cx,
+        crate::backend::Backend::Fleet(fleet),
+        size(px(1440.), px(900.)),
+    );
+
+    view.read_with(vcx, |root, _| assert_eq!(root.screen, Screen::Main));
+    assert!(vcx.debug_bounds("login-form-col").is_none());
+}
+
+/// Opens Add shop from the sidebar and asks for a code for a shop named `name`.
+fn ask_for_shop_code(vcx: &mut VisualTestContext, win_size: Size<Pixels>, name: &str) {
+    let add = assert_bounds_within(vcx, "add-shop", win_size, 12.);
+    vcx.simulate_click(add.center(), Modifiers::none());
+    redraw(vcx);
+    vcx.simulate_input(name);
+    vcx.simulate_keystrokes("enter");
+    redraw(vcx);
+}
+
+/// The code the open Add shop dialog shows, and what its QR encodes, if it shows one.
+fn shown_pairing(
+    view: &Entity<Root>,
+    vcx: &mut VisualTestContext,
+) -> Option<(vms_sitelink::Code, String)> {
+    view.read_with(vcx, |root, _| match &root.dialog {
+        Some(Dialog::AddShop(d)) => match &d.stage {
+            crate::add_shop::Stage::Pairing(pairing) => {
+                Some((pairing.code.clone(), pairing.scan()))
+            }
+            crate::add_shop::Stage::Naming { .. } => None,
+        },
+        _ => None,
+    })
+}
+
+/// The code the open Add shop dialog shows, if it shows one.
+fn shown_shop_code(view: &Entity<Root>, vcx: &mut VisualTestContext) -> Option<vms_sitelink::Code> {
+    shown_pairing(view, vcx).map(|(code, _)| code)
+}
+
+#[gpui::test]
+async fn qa_a_fleet_adds_the_shop_that_pairs_with_the_code_it_shows(cx: &mut TestAppContext) {
+    use crate::add_shop::{CODE_TTL, POLL, Problem};
+    use crate::site_fleet::Shop;
+    use crate::site_link_config::SiteLinkConfig;
+    use vms_sitelink::LinkState;
+
+    let (_guard, data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+    let owner = vms_sitelink::OwnerToken::parse("fleet-add-shop-owner").unwrap();
+    let hub = vms_sitelink::Hub::bind("127.0.0.1:0", "127.0.0.1:0", owner.clone()).unwrap();
+    let north = crate::site_fleet::tests::ShopLab::open("North", 320, 240);
+    let fleet = Arc::new(crate::site_fleet::Fleet::new(
+        hub.center_addr(),
+        owner,
+        None,
+        None,
+    ));
+    let win_size = size(px(1440.), px(900.));
+    let (view, vcx) = open_root_window(cx, crate::backend::Backend::Fleet(fleet.clone()), win_size);
+    assert!(vcx.debug_bounds("shop-0").is_none());
+
+    ask_for_shop_code(vcx, win_size, "Somewhere else");
+    let (dismissed, scan) = shown_pairing(&view, vcx).expect("a code");
+    assert_eq!(
+        scan,
+        dismissed.as_str(),
+        "a plaintext fleet's QR is the code alone"
+    );
+    let qr = vcx.debug_bounds("shop-qr").expect("a QR");
+    assert_eq!(qr.size.width, qr.size.height);
+    assert!(vcx.debug_bounds("shop-code").is_some());
+    vcx.simulate_keystrokes("escape");
+    redraw(vcx);
+    view.read_with(vcx, |root, _| assert!(root.dialog.is_none()));
+
+    ask_for_shop_code(vcx, win_size, "North");
+    let expired = shown_shop_code(&view, vcx).expect("a code");
+    vcx.executor().advance_clock(CODE_TTL);
+    redraw(vcx);
+    view.read_with(vcx, |root, _| match &root.dialog {
+        Some(Dialog::AddShop(d)) => assert!(matches!(d.problem, Some(Problem::Expired))),
+        _ => panic!("the dialog closed when its code expired"),
+    });
+    assert_eq!(shown_shop_code(&view, vcx), None);
+
+    vcx.simulate_keystrokes("enter");
+    redraw(vcx);
+    let code = shown_shop_code(&view, vcx).expect("a new code");
+    assert_ne!(code, expired);
+    let _agent = north.pair_with_code(&hub, &code);
+    vcx.executor().advance_clock(POLL);
+    redraw(vcx);
+
+    let shops = fleet.shops();
+    let [(Shop { name, .. }, LinkState::Online)] = shops.as_slice() else {
+        panic!("{shops:?}");
+    };
+    assert_eq!(name, "North");
+    view.read_with(vcx, |root, _| {
+        assert!(root.dialog.is_none());
+        assert!(root.devices.iter().any(|device| device.id == north.device));
+    });
+    assert!(vcx.debug_bounds("shop-0").is_some());
+    let saved = SiteLinkConfig::load(&data_dir).expect("the shop is saved");
+    assert_eq!(saved.hub, hub.center_addr());
+    assert_eq!(saved.shops, [shops[0].0.clone()]);
+
+    let _late = north.pair_with_code(&hub, &dismissed);
+    vcx.executor().advance_clock(POLL);
+    redraw(vcx);
+    assert_eq!(fleet.shops().len(), 1);
+    assert_eq!(SiteLinkConfig::load(&data_dir).unwrap().shops.len(), 1);
+    north.close();
+}
+
+#[gpui::test]
+async fn qa_a_pinned_fleet_shows_one_scan_that_pairs_its_shop_over_tls(cx: &mut TestAppContext) {
+    use crate::add_shop::POLL;
+    use crate::site_fleet::Shop;
+    use crate::site_link_config::SiteLinkConfig;
+    use vms_sitelink::{Hub, HubIdentity, IdentityPem, Invite, LinkState, OwnerToken};
+
+    let (_guard, data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+    let owner = OwnerToken::parse("fleet-invite-shop-owner").unwrap();
+    let identity = HubIdentity::from_pem(&IdentityPem::generate().unwrap()).unwrap();
+    let pin = identity.fingerprint().clone();
+    let hub = Hub::bind_tls("127.0.0.1:0", "127.0.0.1:0", owner.clone(), &identity).unwrap();
+    let north = crate::site_fleet::tests::ShopLab::open("North", 320, 240);
+    let fleet = Arc::new(crate::site_fleet::Fleet::new(
+        hub.center_addr(),
+        owner,
+        Some(pin.clone()),
+        Some(hub.agent_addr()),
+    ));
+    let win_size = size(px(1440.), px(900.));
+    let (view, vcx) = open_root_window(cx, crate::backend::Backend::Fleet(fleet.clone()), win_size);
+
+    ask_for_shop_code(vcx, win_size, "North");
+    let (code, scan) = shown_pairing(&view, vcx).expect("a code");
+    assert_eq!(
+        scan,
+        format!(
+            "sitelink://v1/{}/{}/{}",
+            hub.agent_addr(),
+            pin.as_str(),
+            code.as_str()
+        )
+    );
+    assert!(vcx.debug_bounds("shop-qr").is_some());
+    assert!(vcx.debug_bounds("shop-code").is_some());
+
+    let _agent = north.pair_with_invite(&Invite::parse(&scan).unwrap());
+    vcx.executor().advance_clock(POLL);
+    redraw(vcx);
+
+    let shops = fleet.shops();
+    let [(Shop { name, .. }, LinkState::Online)] = shops.as_slice() else {
+        panic!("{shops:?}");
+    };
+    assert_eq!(name, "North");
+    view.read_with(vcx, |root, _| {
+        assert!(root.dialog.is_none());
+        assert!(root.devices.iter().any(|device| device.id == north.device));
+    });
+    let saved = SiteLinkConfig::load(&data_dir).expect("the shop is saved");
+    assert_eq!(saved.agent, Some(hub.agent_addr()));
+    assert_eq!(saved.shops, [shops[0].0.clone()]);
+    north.close();
+}
+
+#[gpui::test]
+async fn qa_an_empty_fleet_asks_for_its_first_shop(cx: &mut TestAppContext) {
+    use crate::site_fleet::Shop;
+
+    let (_guard, _data_dir) = TestDataGuard::new();
+    init_app_context(cx);
+    let fleet = Arc::new(crate::site_fleet::Fleet::new(
+        "127.0.0.1:9".parse().unwrap(),
+        vms_sitelink::OwnerToken::parse("fleet-first-shop-owner").unwrap(),
+        None,
+        None,
+    ));
+    let win_size = size(px(1440.), px(900.));
+    let (view, vcx) = open_root_window(cx, crate::backend::Backend::Fleet(fleet.clone()), win_size);
+
+    assert!(vcx.debug_bounds("no-cameras-assigned").is_none());
+    let add = assert_bounds_within(vcx, "first-shop", win_size, 12.);
+    vcx.simulate_click(add.center(), Modifiers::none());
+    redraw(vcx);
+    view.read_with(vcx, |root, _| {
+        assert!(matches!(root.dialog, Some(Dialog::AddShop(_))));
+    });
+
+    vcx.simulate_keystrokes("escape");
+    fleet
+        .join(Shop {
+            site: SiteId::new(),
+            name: "North".into(),
+        })
+        .unwrap();
+    view.update(vcx, |_, cx| cx.notify());
+    redraw(vcx);
+    assert!(vcx.debug_bounds("no-cameras-assigned").is_some());
+}
+
+const HUB_PIN: &str = "3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e3f1c9a0e";
+
+/// Types `hub`, `fingerprint`, `token` and the shop connection address `agent` into the open
+/// shop console settings and presses Enter.
+fn enter_site_link(
+    view: &Entity<Root>,
+    vcx: &mut VisualTestContext,
+    hub: &str,
+    fingerprint: &str,
+    token: &str,
+    agent: &str,
+) {
+    with_root(view, vcx, |root, _, cx| {
+        let Some(Dialog::SiteLink(d)) = &root.dialog else {
+            panic!("the shop console settings are not open");
+        };
+        d.hub.update(cx, |t, cx| t.set_text(hub.to_string(), cx));
+        d.fingerprint
+            .update(cx, |t, cx| t.set_text(fingerprint.to_string(), cx));
+        d.token
+            .update(cx, |t, cx| t.set_text(token.to_string(), cx));
+        d.agent
+            .update(cx, |t, cx| t.set_text(agent.to_string(), cx));
+    });
+    vcx.simulate_keystrokes("enter");
+    redraw(vcx);
+}
+
+/// A fresh install's window and its password store.
+fn fresh_install(
+    cx: &mut TestAppContext,
+    win_size: Size<Pixels>,
+) -> (Entity<Root>, &mut VisualTestContext, Arc<dyn SecretStore>) {
+    init_app_context(cx);
+    let app = Arc::new(AppService::new(
+        Database::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::persistent_for_tests()),
+    ));
+    let (view, vcx) = open_root_window(cx, app, win_size);
+    let secrets = view.read_with(vcx, |root, _| {
+        assert!(root.bootstrap);
+        root.secrets.clone()
+    });
+    (view, vcx, secrets)
+}
+
+#[gpui::test]
+async fn qa_a_fresh_install_saves_the_shop_console_for_its_next_launch(cx: &mut TestAppContext) {
+    use crate::site_link_config::{SiteLinkConfig, load_owner, load_plan};
+
+    let (_guard, data_dir) = TestDataGuard::new();
+    let win_size = size(px(1440.), px(900.));
+    let (view, vcx, secrets) = fresh_install(cx, win_size);
+    let hub = "203.0.113.7:7443";
+    let agent = "203.0.113.7:7700";
+
+    let open = assert_bounds_within(vcx, "first-run-console", win_size, 12.);
+    vcx.simulate_click(open.center(), Modifiers::none());
+    redraw(vcx);
+    let typed_pin = format!(" {} ", HUB_PIN.to_uppercase());
+    enter_site_link(
+        &view,
+        vcx,
+        hub,
+        &typed_pin,
+        "site-link-owner-token-1",
+        &format!(" {agent} "),
+    );
+
+    let plan = load_plan(&data_dir, secrets.as_ref()).expect("the next launch opens the console");
+    assert_eq!(plan.fleet.hub(), hub.parse().unwrap());
+    assert_eq!(plan.fleet.fingerprint(), Some(HUB_PIN));
+    assert_eq!(plan.fleet.agent(), Some(agent.parse().unwrap()));
+    assert!(plan.shops.is_empty());
+    assert!(vcx.debug_bounds("site-link-reopen").is_some());
+    view.read_with(vcx, |root, _| assert!(root.app.fleet().is_none()));
+
+    vcx.simulate_keystrokes("escape");
+    redraw(vcx);
+    vcx.simulate_click(open.center(), Modifiers::none());
+    redraw(vcx);
+    view.read_with(vcx, |root, cx| match &root.dialog {
+        Some(Dialog::SiteLink(d)) => {
+            assert_eq!(d.hub.read(cx).text(), hub);
+            assert_eq!(d.fingerprint.read(cx).text(), HUB_PIN);
+            assert_eq!(d.agent.read(cx).text(), agent);
+            assert!(d.token.read(cx).text().is_empty());
+            assert!(d.token_saved);
+        }
+        _ => panic!("the shop console settings did not open again"),
+    });
+    for step in ["site-link-leave", "site-link-leave-confirm"] {
+        let button = vcx.debug_bounds(step).expect(step);
+        vcx.simulate_click(button.center(), Modifiers::none());
+        redraw(vcx);
+    }
+
+    assert_eq!(SiteLinkConfig::load(&data_dir), None);
+    assert!(load_owner(secrets.as_ref()).is_none());
+    assert!(vcx.debug_bounds("site-link-reopen").is_some());
+}
+
+#[gpui::test]
+async fn qa_a_shop_console_with_a_bad_hub_fingerprint_token_or_shop_address_saves_nothing(
+    cx: &mut TestAppContext,
+) {
+    use crate::site_link_config::{SiteLinkConfig, load_owner};
+    use crate::site_link_setup::Stage;
+
+    let (_guard, data_dir) = TestDataGuard::new();
+    let (view, vcx, secrets) = fresh_install(cx, size(px(1440.), px(900.)));
+    with_root(&view, vcx, |root, window, cx| {
+        root.open_site_link(window, cx)
+    });
+
+    let token = "site-link-owner-token-1";
+    let agent = "203.0.113.7:7700";
+    for (hub, fingerprint, token, agent, bad) in [
+        ("not-an-address", HUB_PIN, token, agent, "hub"),
+        ("203.0.113.7:7443", "", token, agent, "fingerprint"),
+        (
+            "203.0.113.7:7443",
+            "not-a-fingerprint",
+            token,
+            agent,
+            "fingerprint",
+        ),
+        (
+            "127.0.0.1:7701",
+            "not-a-fingerprint",
+            token,
+            "",
+            "fingerprint",
+        ),
+        ("203.0.113.7:7443", HUB_PIN, "too-short", agent, "token"),
+        ("203.0.113.7:7443", HUB_PIN, "", agent, "token"),
+        (
+            "203.0.113.7:7443",
+            HUB_PIN,
+            token,
+            "not-an-address",
+            "agent",
+        ),
+        ("203.0.113.7:7443", HUB_PIN, token, "203.0.113.7", "agent"),
+    ] {
+        enter_site_link(&view, vcx, hub, fingerprint, token, agent);
+        view.read_with(vcx, |root, _| match &root.dialog {
+            Some(Dialog::SiteLink(d)) => {
+                let case = format!("{hub} {fingerprint:?} {token:?} {agent:?}");
+                assert!(matches!(d.stage, Stage::Editing), "{case}");
+                let shown: Vec<_> = [
+                    ("hub", &d.hub_error),
+                    ("fingerprint", &d.fingerprint_error),
+                    ("token", &d.token_error),
+                    ("agent", &d.agent_error),
+                ]
+                .into_iter()
+                .filter_map(|(field, error)| error.is_some().then_some(field))
+                .collect();
+                assert_eq!(shown, [bad], "{case}");
+            }
+            _ => panic!("the shop console settings closed"),
+        });
+        assert_eq!(SiteLinkConfig::load(&data_dir), None);
+        assert!(load_owner(secrets.as_ref()).is_none());
+    }
 }
 
 fn redraw(vcx: &mut VisualTestContext) {
